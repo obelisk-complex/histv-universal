@@ -25,3 +25,33 @@ pub trait EventSink: Send + Sync {
     fn toast(&self, message: &str);
     fn post_batch(&self, action: &str, countdown: u32);
 }
+
+/// Bidirectional batch control interface for cancellation, overwrite policy,
+/// and HW fallback policy. Unlike `EventSink` (one-way output), this trait
+/// handles interactive decisions and mutable state.
+///
+/// The GUI implements this by locking `Mutex<BatchState>` and using the
+/// existing emit-and-poll pattern for prompts. The CLI implements it with
+/// `AtomicBool` fields (signal-handler-safe) and TTY prompts or flag-based
+/// defaults.
+pub trait BatchControl: Send + Sync {
+    // ── Cancellation / pause ───────────────────────────────────
+    fn should_cancel_current(&self) -> bool;
+    fn should_cancel_all(&self) -> bool;
+    fn is_paused(&self) -> bool;
+    fn clear_cancel_current(&self);
+
+    // ── Overwrite policy ───────────────────────────────────────
+    fn overwrite_always(&self) -> bool;
+    fn set_overwrite_always(&self);
+    /// Prompt the user about an overwrite conflict.
+    /// Returns "yes" | "no" | "always" | "cancel".
+    fn overwrite_prompt(&self, path: &str) -> String;
+
+    // ── HW fallback policy ─────────────────────────────────────
+    fn hw_fallback_offered(&self) -> bool;
+    fn set_hw_fallback_offered(&self);
+    /// Prompt the user about falling back to software encoding.
+    /// Returns "yes" | "no".
+    fn fallback_prompt(&self, filename: &str) -> String;
+}

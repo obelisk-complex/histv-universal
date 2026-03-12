@@ -1,21 +1,27 @@
 pub mod events;
-mod encoder;
-mod ffmpeg;
-mod probe;
+pub mod encoder;
+pub mod ffmpeg;
+pub mod probe;
 pub mod queue;
+pub mod remote;
+pub mod disk_monitor;
+pub mod staging;
 
 #[cfg(feature = "custom-protocol")]
 mod config;
 #[cfg(feature = "custom-protocol")]
 mod tauri_sink;
 #[cfg(feature = "custom-protocol")]
+mod tauri_batch_control;
+#[cfg(feature = "custom-protocol")]
 mod themes;
 
+#[cfg(feature = "custom-protocol")]
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub use encoder::EncoderInfo;
-pub use events::EventSink;
+pub use events::{EventSink, BatchControl};
 pub use probe::ProbeResult;
 pub use queue::{AddResult, BatchState, QueueItem, QueueItemStatus};
 
@@ -297,15 +303,155 @@ mod gui_commands {
         settings: serde_json::Value,
     ) -> Result<(), String> {
         let state_arc = state.inner().clone();
-        let sink: Arc<dyn EventSink> = Arc::new(tauri_sink::TauriSink::new(app.clone()));
+        let sink = Arc::new(tauri_sink::TauriSink::new(app.clone()));
 
-        // The overwrite-prompt and fallback-prompt events need to go through the
-        // AppHandle directly since they are GUI-specific prompt triggers, not
-        // generic EventSink output. We handle this by having the TauriSink's
-        // queue_item_updated emit the overwrite-prompt and fallback-prompt events
-        // when it sees the special status prefix. This is a temporary bridge
-        // until BatchControl is implemented in Phase 3.
-        encoder::start_batch_encode(sink, state_arc, settings).await
+        // Parse settings from the frontend JSON
+        let output_mode = settings["outputMode"]
+            .as_str()
+            .unwrap_or("folder")
+            .to_string();
+
+        let raw_output_folder = settings["outputFolder"]
+            .as_str()
+            .unwrap_or("output")
+            .to_string();
+
+        // Resolve relative output paths (AppImage fix)
+        let output_folder = if std::path::Path::new(&raw_output_folder).is_relative() {
+            let base = encoder::resolve_base_dir();
+            let resolved = base.join(&raw_output_folder);
+            sink.log(&format!(
+                "[batch] Resolved relative output '{}' to '{}'",
+                raw_output_folder, resolved.display()
+            ));
+            resolved.to_string_lossy().to_string()
+        } else {
+            raw_output_folder
+        };
+
+        let batch_settings = encoder::BatchSettings {
+            output_folder,
+            output_container: settings["outputContainer"]
+                .as_str().unwrap_or("mkv").to_string(),
+            output_mode,
+            threshold: settings["targetBitrate"]
+                .as_f64().unwrap_or(5.0),
+            qp_i: settings["qpI"].as_u64().unwrap_or(20) as u32,
+            qp_p: settings["qpP"].as_u64().unwrap_or(22) as u32,
+            crf_val: settings["crf"].as_u64().unwrap_or(20) as u32,
+            rate_control_mode: settings["rateControlMode"]
+                .as_str().unwrap_or("QP").to_string(),
+            video_encoder: settings["videoEncoder"]
+                .as_str().unwrap_or("libx265").to_string(),
+            codec_family: settings["codecFamily"]
+                .as_str().unwrap_or("HEVC").to_string(),
+            audio_encoder: settings["audioEncoder"]
+                .as_str().unwrap_or("ac3").to_string(),
+            audio_cap: settings["audioBitrateCap"]
+                .as_u64().unwrap_or(640) as u32,
+            pix_fmt: settings["pixFmt"]
+                .as_str().unwrap_or("yuv420p").to_string(),
+            delete_source: settings["deleteSource"]
+                .as_bool().unwrap_or(false),
+            save_log: settings["saveLog"]
+                .as_bool().unwrap_or(false),
+            post_command: None, // GUI uses post-batch action events instead
+        };
+
+        let show_toast = settings["showToast"].as_bool().unwrap_or(false);
+        let post_action = settings["postAction"]
+            .as_str().unwrap_or("None").to_string();
+        let post_countdown: u32 = settings["postCountdown"]
+            .as_u64().unwrap_or(0) as u32;
+
+        // Validate output folder (only in folder mode)
+        if batch_settings.output_mode == "folder" {
+            let out_path = std::path::Path::new(&batch_settings.output_folder);
+            if !out_path.exists() {
+                std::fs::create_dir_all(out_path)
+                    .map_err(|e| format!("Could not create output folder '{}': {e}", batch_settings.output_folder))?;
+            }
+            let test_path = out_path.join(".histv_write_test");
+            std::fs::write(&test_path, b"")
+                .map_err(|e| format!("Output folder '{}' is not writable: {e}", batch_settings.output_folder))?;
+            let _ = std::fs::remove_file(&test_path);
+        }
+
+        // Reset batch state and set running
+        {
+            let mut b = state_arc.batch.lock().await;
+            b.running = true;
+            b.cancel_current = false;
+            b.cancel_all = false;
+            b.paused = false;
+            b.overwrite_always = false;
+            b.hw_fallback_offered = false;
+            b.overwrite_response = None;
+            b.fallback_response = None;
+        }
+
+        // Clone the pending queue items out for the encoding loop
+        let mut queue_items: Vec<queue::QueueItem> = {
+            let q = state_arc.queue.lock().await;
+            q.clone()
+        };
+
+        if !queue_items.iter().any(|item| item.status == queue::QueueItemStatus::Pending) {
+            let mut b = state_arc.batch.lock().await;
+            b.running = false;
+            return Err("No pending files in the queue.".into());
+        }
+
+        // Create batch control wrapping the GUI's shared state
+        let batch_ctrl = Arc::new(
+            tauri_batch_control::GuiBatchControl::new(
+                state_arc.clone(),
+                app.clone(),
+            )
+        );
+
+        // Spawn the encoding loop in the background
+        let state_for_task = state_arc.clone();
+        let sink_for_task = sink.clone();
+        tokio::spawn(async move {
+            let (done, failed, skipped, _was_cancelled) =
+                encoder::run_encode_loop(
+                    sink_for_task.as_ref(),
+                    batch_ctrl.as_ref(),
+                    &mut queue_items,
+                    &batch_settings,
+                ).await;
+
+            // Sync queue statuses back to the shared state
+            {
+                let mut q = state_for_task.queue.lock().await;
+                for (i, item) in queue_items.iter().enumerate() {
+                    if i < q.len() {
+                        q[i].status = item.status.clone();
+                    }
+                }
+            }
+
+            // GUI-specific post-batch actions
+            if show_toast {
+                sink_for_task.toast(&format!(
+                    "Done: {}  Failed: {}  Skipped: {}",
+                    done, failed, skipped
+                ));
+            }
+
+            if post_action != "None" {
+                sink_for_task.post_batch(&post_action, post_countdown);
+            }
+
+            // Mark batch as finished
+            {
+                let mut b = state_for_task.batch.lock().await;
+                b.running = false;
+            }
+        });
+
+        Ok(())
     }
 
     #[tauri::command]

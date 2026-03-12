@@ -11,7 +11,7 @@ pub struct AppConfig {
     pub theme: String,
     pub output_folder: String,
     pub output_container: String, // "mkv" | "mp4"
-    pub output_next_to_input: bool,
+    pub output_mode: String, // "folder" | "beside" | "replace"
     pub overwrite: bool,
     pub delete_source: bool,
     pub save_log: bool,
@@ -38,7 +38,7 @@ impl Default for AppConfig {
             theme: "Default Dark".to_string(),
             output_folder: "output".to_string(),
             output_container: "mkv".to_string(),
-            output_next_to_input: false,
+            output_mode: "folder".to_string(),
             overwrite: false,
             delete_source: false,
             save_log: false,
