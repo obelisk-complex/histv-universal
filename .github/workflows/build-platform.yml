@@ -58,7 +58,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ inputs.ref }}
           fetch-depth: 1 # build needs only the tip commit, not full history
@@ -145,7 +145,7 @@ jobs:
           bash tools/ffmpeg/verify.sh ffmpeg-bin "$PLATFORM"
 
       - name: Install Rust ${{ env.RUST_VERSION }}
-        uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
+        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ inputs.target }}
@@ -170,7 +170,7 @@ jobs:
 
       - name: Cache Tauri CLI binary
         id: cache-tauri-cli
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-tauri
           key: tauri-cli-${{ env.TAURI_CLI_VERSION }}-${{ runner.os }}
