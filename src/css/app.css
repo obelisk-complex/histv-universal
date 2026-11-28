@@ -45,10 +45,9 @@
   box-shadow: revert; border-radius: revert;
 }
 
-/* Density: the Doublet type and space scales are kept, on a 13px root (the
-   size this layout and its breakpoints were built around). Body is the md
-   step, table data and controls sm, labels xs. */
-html { font-size: 13px; }
+/* Density: the Doublet type and space scales are kept, on a 15px root. Body is
+   the md step, table data and controls sm, labels xs. */
+html { font-size: 15px; }
 html, body {
   height: 100%;
   overflow: hidden;
@@ -123,7 +122,7 @@ body {
   appearance: none; width: 100%; text-align: left;
   display: flex; align-items: center; gap: var(--dx-space-2);
   margin: var(--dx-space-5) 0 var(--dx-space-2); padding: var(--dx-space-2) 0;
-  background: transparent; border: none; border-top: var(--dx-hairline) solid var(--dx-line);
+  color: var(--dx-text); background: transparent; border: none; border-top: var(--dx-hairline) solid var(--dx-line);
   cursor: pointer; transition: color var(--ease);
 }
 #advanced-toggle:hover { color: var(--dx-text); }
@@ -154,8 +153,8 @@ body {
 .form-row select, .settings-footer select {
   flex: 1 1 0; font-family: var(--dx-font-sans); padding-right: 26px;
   background-image:
-    linear-gradient(45deg, transparent 50%, var(--dx-text-muted) 50%),
-    linear-gradient(135deg, var(--dx-text-muted) 50%, transparent 50%);
+    linear-gradient(45deg, transparent 50%, var(--dx-text) 50%),
+    linear-gradient(135deg, var(--dx-text) 50%, transparent 50%);
   background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
   background-size: 5px 5px, 5px 5px; background-repeat: no-repeat;
 }
@@ -192,7 +191,7 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 .rc-toggle { display: inline-flex; border: var(--dx-hairline) solid var(--dx-line-strong); border-radius: var(--dx-radius); overflow: hidden; flex-shrink: 0; }
 .rc-toggle button {
   appearance: none; height: calc(var(--ctl-h) - 2px); padding: 0 var(--dx-space-3);
-  font: 500 var(--dx-text-sm) / 1 var(--dx-font-mono); color: var(--dx-text-muted);
+  font: 500 var(--dx-text-sm) / 1 var(--dx-font-mono); color: var(--dx-text);
   background: transparent; border: none; cursor: pointer; transition: background-color var(--ease), color var(--ease);
 }
 .rc-toggle button:not(:last-child) { border-right: var(--dx-hairline) solid var(--dx-line); }
@@ -239,7 +238,7 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
   position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
   width: 24px; height: 44px; z-index: 5; padding: 0;
   display: flex; align-items: center; justify-content: center;
-  background: var(--dx-surface-bright); color: var(--dx-text-muted);
+  background: var(--dx-surface-bright); color: var(--dx-text);
   border: var(--dx-hairline) solid var(--dx-line-strong); border-radius: var(--dx-radius);
   font-size: 9px; line-height: 1; cursor: pointer;
   transition: color var(--ease), border-color var(--ease);
@@ -251,7 +250,9 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 /* ═══ Workspace: queue (#left-panel, visually right) ═══ */
 #left-panel { flex: 1 1 auto; min-width: 340px; display: flex; flex-direction: column; min-height: 0; background: var(--dx-cloth); }
 
-.panel-header { display: flex; align-items: baseline; gap: var(--dx-space-3); padding: var(--dx-space-4) var(--dx-space-5) var(--dx-space-3); flex-shrink: 0; }
+/* The top padding sets the heading's cap line level with the cap line of .rail-brand (set by
+   .rail-scroll's padding and the brand's own line box); it is reset where the rail stacks above. */
+.panel-header { display: flex; align-items: baseline; gap: var(--dx-space-3); padding: 1.6rem var(--dx-space-5) var(--dx-space-3); flex-shrink: 0; }
 .ws-title { white-space: nowrap; flex-shrink: 0; }
 .queue-summary { margin-left: auto; text-align: right; font: var(--dx-text-sm) / 1.4 var(--dx-font-mono); color: var(--dx-text-muted); }
 
@@ -270,7 +271,7 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 #queue-table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
 #queue-table thead { position: sticky; top: 0; z-index: 2; }
 #queue-table th {
-  position: relative; background: var(--dx-cloth); color: var(--dx-text-muted); text-align: left;
+  position: relative; background: var(--dx-cloth); color: var(--dx-text); text-align: left;
   font: 500 var(--dx-text-xs) / 1.4 var(--dx-font-mono); letter-spacing: var(--dx-tracking-label); text-transform: uppercase;
   padding: var(--dx-space-2); border-bottom: var(--dx-hairline) solid var(--dx-line-strong);
   white-space: normal; overflow: hidden; vertical-align: bottom; user-select: none;
@@ -279,7 +280,9 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 /* Two columns get a floor so their content never clips; the rest share evenly.
    Dragging a header edge still overrides these. */
 #queue-table th:nth-child(4) { width: 112px; }                /* "Output size (est.)" wraps to two lines; floor keeps the tooltip icon visible */
-#queue-table th:nth-child(9) { width: 112px; }                /* the widest status badge */
+#queue-table th:nth-child(5) { width: 100px; }                /* "RESOLUTION" and "3840x2160" at the 15px root */
+#queue-table th:nth-child(9) { width: 129px; }                /* the widest status badge */
+#queue-table th:nth-child(8) { width: 126px; }                /* "6/18Mbps (VBR)" */
 #queue-table th:nth-child(3), #queue-table td:nth-child(3),
 #queue-table th:nth-child(4), #queue-table td:nth-child(4),
 #queue-table th:nth-child(7), #queue-table td:nth-child(7),
@@ -373,7 +376,7 @@ tr.status-cancelled .status-badge { background: var(--dx-warn-wash); color: var(
 
 #bottom-panel-toggle {
   display: inline-flex; align-items: center; gap: var(--dx-space-2); flex-shrink: 0; height: var(--ctl-h); padding: 0 var(--dx-space-3);
-  font: 500 var(--dx-text-xs) / 1 var(--dx-font-mono); letter-spacing: var(--dx-tracking-label); text-transform: uppercase; color: var(--dx-text-muted);
+  font: 500 var(--dx-text-xs) / 1 var(--dx-font-mono); letter-spacing: var(--dx-tracking-label); text-transform: uppercase; color: var(--dx-text);
   background: transparent; border: var(--dx-hairline) solid var(--dx-line-strong); border-radius: var(--dx-radius);
   cursor: pointer; transition: color var(--ease), border-color var(--ease), background-color var(--ease);
 }
@@ -385,7 +388,7 @@ tr.status-cancelled .status-badge { background: var(--dx-warn-wash); color: var(
 #log-panel { flex: 1 1 auto; display: flex; flex-direction: column; min-width: 0; }
 #log-panel-header { display: flex; align-items: center; gap: var(--dx-space-2); flex-shrink: 0; padding: var(--dx-space-1) var(--dx-space-5); background: var(--dx-surface); border-top: var(--dx-hairline) solid var(--dx-line); border-bottom: var(--dx-hairline) solid var(--dx-line); }
 .log-filters { display: flex; gap: var(--dx-space-1); flex-wrap: wrap; }
-.log-filter-btn { appearance: none; padding: var(--dx-space-1) var(--dx-space-2); font: 500 var(--dx-text-xs) / 1.4 var(--dx-font-mono); letter-spacing: var(--dx-tracking-label); text-transform: uppercase; color: var(--dx-text-muted); background: transparent; border: none; border-radius: var(--dx-radius-sm); cursor: pointer; transition: color var(--ease), background-color var(--ease); }
+.log-filter-btn { appearance: none; padding: var(--dx-space-1) var(--dx-space-2); font: 500 var(--dx-text-xs) / 1.4 var(--dx-font-mono); letter-spacing: var(--dx-tracking-label); text-transform: uppercase; color: var(--dx-text); background: transparent; border: none; border-radius: var(--dx-radius-sm); cursor: pointer; transition: color var(--ease), background-color var(--ease); }
 .log-filter-btn:hover { color: var(--dx-text); background: var(--dx-thread-wash); }
 .log-filter-btn.active { color: var(--dx-text); box-shadow: inset 0 calc(-1 * var(--dx-seam)) 0 var(--dx-thread-line); }
 
@@ -415,7 +418,7 @@ tr.status-cancelled .status-badge { background: var(--dx-warn-wash); color: var(
 .modal-buttons { display: flex; gap: var(--dx-space-2); justify-content: flex-end; flex-wrap: wrap; }
 .preflight-table { width: 100%; border-collapse: collapse; margin-top: var(--dx-space-1); }
 .preflight-table thead tr { border-bottom: var(--dx-hairline) solid var(--dx-line-strong); }
-.preflight-table th { text-align: left; font: 500 var(--dx-text-xs) / 1.4 var(--dx-font-mono); text-transform: uppercase; letter-spacing: var(--dx-tracking-label); color: var(--dx-text-muted); padding: var(--dx-space-2); }
+.preflight-table th { text-align: left; font: 500 var(--dx-text-xs) / 1.4 var(--dx-font-mono); text-transform: uppercase; letter-spacing: var(--dx-tracking-label); color: var(--dx-text); padding: var(--dx-space-2); }
 .preflight-table td { padding: var(--dx-space-2); border-bottom: var(--dx-hairline) solid var(--dx-line); color: var(--dx-text); }
 
 /* ═══ Context menu ═══ */
@@ -439,11 +442,16 @@ tr.status-cancelled .status-badge { background: var(--dx-warn-wash); color: var(
    RESPONSIVE
    ═══════════════════════════════════════════════════════════════════════════ */
 
-/* Medium: tighten rail, drop the two bitrate columns */
-@media (max-width: 1040px) {
-  :root { --rail-w: 316px; }
+/* Medium: drop the two bitrate columns (1210px is where all eight columns fit
+   their content at the 15px root) */
+@media (max-width: 1210px) {
   #queue-table th:nth-child(7), #queue-table td:nth-child(7),
   #queue-table th:nth-child(8), #queue-table td:nth-child(8) { display: none; }
+}
+
+/* Medium: tighten rail */
+@media (max-width: 1040px) {
+  :root { --rail-w: 316px; }
   #status-strip-bars { width: 168px; }
 }
 
@@ -457,6 +465,7 @@ tr.status-cancelled .status-badge { background: var(--dx-warn-wash); color: var(
   }
   #right-panel.collapsed { flex-basis: 0; max-height: 0; border-bottom: 0; }
   .rail-scroll { padding: var(--dx-space-4); }
+  .panel-header { padding-top: var(--dx-space-4); }
   .rail-brand { margin-bottom: var(--dx-space-3); }
   #profile-list { flex-direction: row; flex-wrap: nowrap; overflow-x: auto; padding-bottom: var(--dx-space-1); }  /* swipeable row, no orphan card */
   .profile-card { flex: 0 0 230px; }

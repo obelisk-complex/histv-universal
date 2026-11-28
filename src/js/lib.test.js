@@ -301,6 +301,58 @@ describe('deriveDoubletTokens', () => {
     });
   }
 
+  const GROUNDS = ['dx-cloth', 'dx-surface-dim', 'dx-surface', 'dx-surface-bright'];
+
+  for (const theme of themes) {
+    it(`${theme.name}: text is lifted past its seed and muted text reads clearly`, () => {
+      const t = fns.deriveDoubletTokens(theme.colors);
+      const cr = fns.contrastRatio;
+      const seed = theme.colors.text;
+      assert.ok(cr(t['dx-text'], t['dx-cloth']) > cr(seed, t['dx-cloth']), `text ${t['dx-text']} against seed ${seed}`);
+      assert.ok(cr(t['dx-text-muted'], t['dx-cloth']) >= 9, `muted on cloth: ${cr(t['dx-text-muted'], t['dx-cloth']).toFixed(2)}`);
+      for (const g of GROUNDS) {
+        assert.ok(cr(t['dx-text-muted'], t[g]) >= 5.5, `muted on ${g}: ${cr(t['dx-text-muted'], t[g]).toFixed(2)}`);
+      }
+      // Primary and secondary text stay distinguishable.
+      const gap = cr(t['dx-text'], t['dx-cloth']) - cr(t['dx-text-muted'], t['dx-cloth']);
+      assert.ok(gap >= 2, `text and muted are ${gap.toFixed(2)} apart in contrast`);
+    });
+  }
+
+  it('keeps the hairline where it was: it derives from the unlifted text', () => {
+    const colors = { background: '#101014', surface: '#24242B', text: '#E6E6EA', primary: '#0A6CFF' };
+    const t = fns.deriveDoubletTokens(colors);
+    assert.equal(t['dx-line'], fns.blendHex('#E6E6EA', '#101014', 0.14));
+  });
+
+  it('lifts a dim explicit text-muted override to 9:1 on the cloth', () => {
+    const colors = { background: '#101014', surface: '#24242B', text: '#E6E6EA', primary: '#0A6CFF', 'text-muted': '#666666' };
+    const t = fns.deriveDoubletTokens(colors);
+    assert.ok(fns.contrastRatio(t['dx-text-muted'], '#101014') >= 9);
+  });
+
+  it('flips the lift on a light ground: text goes darker, muted stays 9:1', () => {
+    const t = fns.deriveDoubletTokens({ background: '#FFFFFF', surface: '#E0E0E0', text: '#1E1E1E', primary: '#0078D7' });
+    assert.ok(fns.relLuminance(t['dx-text']) < fns.relLuminance('#1E1E1E'));
+    assert.ok(fns.contrastRatio(t['dx-text-muted'], '#FFFFFF') >= 9);
+  });
+
+  // The four built-in pairings are literal tokens, so the same floors are checked on the file.
+  it('doublet-tokens.css pairings meet the same text and muted floors', () => {
+    const css = fs.readFileSync(path.join(__dirname, '..', 'css', 'doublet-tokens.css'), 'utf8');
+    const blocks = [...css.matchAll(/\/\* (\w+) \*\/\s*:root(?:\[[^\]]+\])?\s*\{([^}]*)\}/g)];
+    assert.equal(blocks.length, 4);
+    for (const [, name, body] of blocks) {
+      const v = {};
+      for (const m of body.matchAll(/--(dx-[\w-]+):\s*(#[0-9A-Fa-f]{6})/g)) v[m[1]] = m[2];
+      const cr = fns.contrastRatio;
+      assert.ok(cr(v['dx-text'], v['dx-cloth']) >= 14, `${name} text on cloth`);
+      assert.ok(cr(v['dx-text-muted'], v['dx-cloth']) >= 9, `${name} muted on cloth`);
+      for (const g of GROUNDS) assert.ok(cr(v['dx-text-muted'], v[g]) >= 5.5, `${name} muted on ${g}`);
+      assert.ok(cr(v['dx-text'], v['dx-cloth']) - cr(v['dx-text-muted'], v['dx-cloth']) >= 2, `${name} text against muted`);
+    }
+  });
+
   it('Jessica Dark thread line keeps the primary hue and chroma', () => {
     const jessica = themes.find(t => t.name === 'Jessica Dark');
     const t = fns.deriveDoubletTokens(jessica.colors);
@@ -442,12 +494,15 @@ describe('deriveClassicTokens', () => {
 describe('Doublet pairings under Classic', () => {
   // app.js gives each pairing its six seed colours so Classic can derive from
   // them; they must stay equal to the pairing blocks in doublet-tokens.css.
+  // The one exception is text: the blocks hold the lifted text, so the seed
+  // must derive to it (checked below).
   const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '..', 'css', 'doublet-tokens.css'), 'utf8');
   const literal = /const DOUBLET_THEMES = (\[[\s\S]*?\n\s*\]);/.exec(app);
   assert.ok(literal, 'DOUBLET_THEMES not found in app.js');
   const pairings = new Function(`return ${literal[1]};`)();
-  const seedToken = { background: 'cloth', surface: 'surface', text: 'text', primary: 'thread', success: 'success', error: 'error' };
+  const seedToken = { background: 'cloth', surface: 'surface', primary: 'thread', success: 'success', error: 'error' };
+  const fns = loadColourFns();
 
   for (const p of pairings) {
     it(`${p.name} seeds match doublet-tokens.css`, () => {
@@ -458,6 +513,17 @@ describe('Doublet pairings under Classic', () => {
         assert.ok(m, `${p.pairing} has no --dx-${token}`);
         assert.equal(p.colors[key].toUpperCase(), m[1].toUpperCase(), `${p.pairing} ${key}`);
       }
+    });
+
+    it(`${p.name} text and muted tokens are what the derivation gives`, () => {
+      const block = new RegExp(`/\\* ${p.pairing} \\*/\\s*:root[^{]*\\{([^}]*)\\}`).exec(css);
+      const v = {};
+      for (const m of block[1].matchAll(/--(dx-[\w-]+):\s*(#[0-9A-Fa-f]{6})/g)) v[m[1]] = m[2].toUpperCase();
+      const t = fns.deriveDoubletTokens({
+        ...p.colors, 'surface-dim': v['dx-surface-dim'], 'surface-bright': v['dx-surface-bright'], 'row-info': v['dx-thread-wash'],
+      });
+      assert.equal(t['dx-text'].toUpperCase(), v['dx-text'], `${p.pairing} text`);
+      assert.equal(t['dx-text-muted'].toUpperCase(), v['dx-text-muted'], `${p.pairing} muted`);
     });
   }
 });

@@ -495,11 +495,17 @@
 
     // Six seeds in, the full --dx-* colour set out. Neutral text and line
     // tokens are moved toward white (black on a light ground) until they reach
-    // 4.5:1 / 3:1 on every ground they sit on. Chromatic tokens (thread line,
-    // success, error, warn) change OKLCH lightness only, so hue and chroma
-    // survive. Explicit overrides in the theme JSON are used as the starting
-    // point instead of the derived value.
+    // 4.5:1 / 3:1 on every ground they sit on. Text is then lifted a further
+    // 45% of the way to that pole, and muted text is held to 9:1 on the
+    // cloth and 5.5:1 on every ground, so button labels, column headers and
+    // dropdowns read clearly. Chromatic tokens (thread line, success, error,
+    // warn) change OKLCH lightness only, so hue and chroma survive. Explicit
+    // overrides in the theme JSON are used as the starting point instead of
+    // the derived value.
     function deriveDoubletTokens(c) {
+      const TEXT_LIFT = 0.45;        // share of the way from the ensured text colour to the pole
+      const MUTED_ON_CLOTH = 9;      // muted text contrast on the cloth
+      const MUTED_ON_GROUNDS = 5.5;   // muted text contrast on every ground
       const pick = (...keys) => {
         for (const k of keys) { const h = hex6(c[k]); if (h) return h; }
         return null;
@@ -531,7 +537,8 @@
       const warnWash      = pick('row-cancelled')    || wash(warn);
 
       const grounds = [cloth, surfaceDim, surface, surfaceBright, threadWash];
-      const text = ensure(pick('text', 'base-content') || '#E6E6EA', grounds, 4.5);
+      const baseText = ensure(pick('text', 'base-content') || '#E6E6EA', grounds, 4.5);
+      const text = blendHex(pole, baseText, TEXT_LIFT);
 
       return {
         'dx-cloth': cloth,
@@ -542,9 +549,11 @@
         'dx-error': error,
         'dx-surface-dim': surfaceDim,
         'dx-surface-bright': surfaceBright,
-        'dx-text-muted': ensure(pick('text-muted', 'secondary') || blendHex(text, cloth, 0.6), grounds, 4.5),
-        'dx-line': blendHex(text, cloth, 0.14),
-        'dx-line-strong': ensure(blendHex(text, cloth, 0.45), grounds, 3),
+        'dx-text-muted': ensure(ensure(pick('text-muted', 'secondary') || blendHex(text, cloth, 0.75),
+          [cloth], MUTED_ON_CLOTH), grounds, MUTED_ON_GROUNDS),
+        // Rules and borders stay derived from the theme's own text colour, not the lifted one.
+        'dx-line': blendHex(baseText, cloth, 0.14),
+        'dx-line-strong': ensure(blendHex(baseText, cloth, 0.45), grounds, 3),
         'dx-thread-line': ensureHue(pick('accent') || thread, grounds, 3),
         'dx-thread-deep': blendHex(thread, cloth, 0.5),
         'dx-thread-wash': threadWash,
