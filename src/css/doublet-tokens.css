@@ -1,5 +1,7 @@
 /* Doublet tokens v0.6, vendored for HISTV: dark blocks only, spectrum and spark tokens removed.
    Source of truth is the Doublet archive (seeds.json, build/generate.py); re-vendor, do not hand-edit values.
+   HISTV change: --dx-text and --dx-text-muted of each pairing are lifted to what deriveDoubletTokens() in
+   app.js gives for them (lib.test.js checks this); re-apply after re-vendoring.
    User themes (THEMES.md) override these at runtime from applyTheme() in app.js. */
 :root {
   /* Type. Self-host the named faces or let the stack fall back; never a font CDN. */
@@ -29,13 +31,13 @@
   color-scheme: dark;
   --dx-cloth: #0A0D13;
   --dx-surface: #12161F;
-  --dx-text: #E9EAEE;
+  --dx-text: #F3F3F6;
   --dx-thread: #1F6FFF;
   --dx-success: #2FD07A;
   --dx-error: #FF4D4D;
   --dx-surface-dim: #0E1119;
   --dx-surface-bright: #20242D;
-  --dx-text-muted: #919499;
+  --dx-text-muted: #B9BABD;
   --dx-line: #272A30;
   --dx-line-strong: #6E7076;
   --dx-thread-line: #1F6FFF;
@@ -55,13 +57,13 @@
   color-scheme: dark;
   --dx-cloth: #16121E;
   --dx-surface: #201A2B;
-  --dx-text: #ECE8F2;
+  --dx-text: #F5F2F8;
   --dx-thread: #FF6A00;
   --dx-success: #2FD07A;
   --dx-error: #FF4D4D;
   --dx-surface-dim: #1B1624;
   --dx-surface-bright: #2E2839;
-  --dx-text-muted: #9995A1;
+  --dx-text-muted: #BDBAC2;
   --dx-line: #322E3B;
   --dx-line-strong: #77737F;
   --dx-thread-line: #FF6A00;
@@ -81,13 +83,13 @@
   color-scheme: dark;
   --dx-cloth: #0F1620;
   --dx-surface: #18212E;
-  --dx-text: #E8EAF0;
+  --dx-text: #F2F3F7;
   --dx-thread: #FF6A00;
   --dx-success: #2FD07A;
   --dx-error: #FF4D4D;
   --dx-surface-dim: #131B27;
   --dx-surface-bright: #262F3B;
-  --dx-text-muted: #9398A0;
+  --dx-text-muted: #B9BCC1;
   --dx-line: #2C323D;
   --dx-line-strong: #777C85;
   --dx-thread-line: #FF6A00;
@@ -107,13 +109,13 @@
   color-scheme: dark;
   --dx-cloth: #0E0F12;
   --dx-surface: #181A1F;
-  --dx-text: #E6E8EC;
+  --dx-text: #F1F2F5;
   --dx-thread: #C9CFD8;
   --dx-success: #2FD07A;
   --dx-error: #FF4D4D;
   --dx-surface-dim: #131418;
   --dx-surface-bright: #25282D;
-  --dx-text-muted: #929397;
+  --dx-text-muted: #B8B9BC;
   --dx-line: #2A2B2F;
   --dx-line-strong: #6F7174;
   --dx-thread-line: #C9CFD8;

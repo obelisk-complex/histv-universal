@@ -56,7 +56,8 @@ That's all you need. Save it as a `.json` file in the `themes/` folder, restart 
 From your 6 colours, the app computes:
 
 - **Surface steps** - a dimmer variant (between surface and background) and a brighter variant
-- **Muted text** - your text colour blended 60% over the background
+- **Text** - your text colour, then moved 45% of the way toward white (black on a light background), so button labels, column headers and dropdowns read clearly
+- **Muted text** - that text colour blended 75% over the background, then adjusted until it reaches 9:1 on the background and 5.5:1 on every surface
 - **Hairlines** - a faint line for dividers and a stronger one for control borders, both blended from text and background
 - **Accent line** - your primary, made lighter (darker on a light background) until it is visible against every surface; hue and chroma are kept
 - **Washes** - primary, success, error and amber at 12% over the background, used behind the selected row and the status badges
@@ -94,7 +95,7 @@ Power users can override any derived value by adding extra keys to the `colors` 
 |-----|-------------------|
 | `surface-dim` | Blend of surface toward background |
 | `surface-bright` | Surface lightened (dark themes) or darkened (light themes) |
-| `text-muted` | Text blended 60% over background |
+| `text-muted` | Text blended 75% over background, kept at 9:1 on the background |
 | `accent` | Primary. Used for lines, focus and progress; the Start button fill stays `primary`. |
 | `row-info` | Selected-row and hover wash: primary at 12% over background |
 | `row-done` | Done badge wash: success at 12% over background |

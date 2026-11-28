@@ -11,9 +11,9 @@
     "windows": [
       {
         "title": "Honey, I Shrunk The Vids v3.0.0-dev.0",
-        "width": 1100,
+        "width": 1260,
         "height": 915,
-        "minWidth": 910,
+        "minWidth": 950,
         "minHeight": 780,
         "center": true,
         "resizable": true,
