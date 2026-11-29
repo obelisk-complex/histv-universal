@@ -83,4 +83,5 @@ jobs:
           files: release-assets/**/*
           generate_release_notes: true
           draft: false
-          prerelease: false
+          # A tag with a suffix (v3.0.0-dev.0, v2.5.10-beta.1) is a pre-release, so it never becomes Latest.
+          prerelease: ${{ contains(github.ref_name, '-') }}
