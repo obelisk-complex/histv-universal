@@ -70,3 +70,9 @@ glib = { version = "0.18", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Forks kept in vendor/ (register: vendor/REGISTER.md). urlpattern 0.3.0 is held
+# by tauri-utils; the fork swaps the five unmaintained unic-* crates for
+# unicode-ident. Delete the patch when nothing resolves urlpattern 0.3.0.
+[patch.crates-io]
+urlpattern = { path = "vendor/urlpattern" }

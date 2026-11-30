@@ -184,6 +184,29 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
 
+      - name: Vendored forks keep a licence file
+        working-directory: src-tauri
+        run: |
+          status=0
+          for dir in vendor/*/; do
+            if ! find "$dir" -maxdepth 1 -type f \( -iname 'LICENSE*' -o -iname 'LICENCE*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' \) | grep -q .; then
+              echo "::error::${dir} has no licence file (add the upstream LICENSE or COPYRIGHT)"
+              status=1
+            fi
+          done
+          exit $status
+
+      # Cargo only warns about a [patch] that nothing uses, and records it in
+      # the lockfile; an unused fork would silently stay in the repository.
+      - name: No unused [patch] entries
+        working-directory: src-tauri
+        run: |
+          if grep -q 'patch.unused' Cargo.lock; then
+            echo "::error::Cargo.lock has a [[patch.unused]] entry: delete the matching vendor/<name> and its [patch.crates-io] line (see vendor/REGISTER.md)"
+            grep -n -A3 'patch.unused' Cargo.lock
+            exit 1
+          fi
+
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
