@@ -1114,13 +1114,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/fxhash/fxhash-0.2.1.crate",
-    "sha256": "c31b6d751ae2c7f11320402d34e41349dd1016f8d5d45e48c4312bc8625af50c",
-    "dest": "cargo/vendor",
-    "dest-filename": "fxhash-0.2.1.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/gdk/gdk-0.18.2.crate",
     "sha256": "d9f245958c627ac99d8e529166f9823fb3b838d1d41fd2b297af3075093c2691",
     "dest": "cargo/vendor",
@@ -1181,13 +1174,6 @@
     "sha256": "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8",
     "dest": "cargo/vendor",
     "dest-filename": "gethostname-1.1.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/getrandom/getrandom-0.1.16.crate",
-    "sha256": "8fc3cb4d91f53b50155bdcfd23f6a4c39ae1969c2ae85982b135750cccaf5fce",
-    "dest": "cargo/vendor",
-    "dest-filename": "getrandom-0.1.16.crate"
   },
   {
     "type": "file",
@@ -2108,13 +2094,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/phf/phf-0.8.0.crate",
-    "sha256": "3dfb61232e34fcb633f43d12c58f83c1df82962dcdfa565a4e866ffc17dafe12",
-    "dest": "cargo/vendor",
-    "dest-filename": "phf-0.8.0.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/phf/phf-0.10.1.crate",
     "sha256": "fabbf1ead8a5bcbc20f5f8b939ee3f5b0f6f281b6ad3468b84656b658b455259",
     "dest": "cargo/vendor",
@@ -2136,13 +2115,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/phf_codegen/phf_codegen-0.8.0.crate",
-    "sha256": "cbffee61585b0411840d3ece935cce9cb6321f01c45477d30066498cd5e1a815",
-    "dest": "cargo/vendor",
-    "dest-filename": "phf_codegen-0.8.0.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/phf_codegen/phf_codegen-0.11.3.crate",
     "sha256": "aef8048c789fa5e851558d709946d6d79a8ff88c0440c587967f8e94bfb1216a",
     "dest": "cargo/vendor",
@@ -2154,13 +2126,6 @@
     "sha256": "49aa7f9d80421bca176ca8dbfebe668cc7a2684708594ec9f3c0db0805d5d6e1",
     "dest": "cargo/vendor",
     "dest-filename": "phf_codegen-0.13.1.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/phf_generator/phf_generator-0.8.0.crate",
-    "sha256": "17367f0cc86f2d25802b2c26ee58a7b23faeccf78a396094c13dced0d0182526",
-    "dest": "cargo/vendor",
-    "dest-filename": "phf_generator-0.8.0.crate"
   },
   {
     "type": "file",
@@ -2196,13 +2161,6 @@
     "sha256": "812f032b54b1e759ccd5f8b6677695d5268c588701effba24601f6932f8269ef",
     "dest": "cargo/vendor",
     "dest-filename": "phf_macros-0.13.1.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/phf_shared/phf_shared-0.8.0.crate",
-    "sha256": "c00cf8b9eafe68dde5e9eaa2cef8ee84a9336a47d566ec55ca16589633b65af7",
-    "dest": "cargo/vendor",
-    "dest-filename": "phf_shared-0.8.0.crate"
   },
   {
     "type": "file",
@@ -2437,13 +2395,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/rand/rand-0.7.3.crate",
-    "sha256": "6a6b1679d49b24bbfe0c803429aa1874472f50d9b363131f0e89fc356b544d03",
-    "dest": "cargo/vendor",
-    "dest-filename": "rand-0.7.3.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/rand/rand-0.8.8.crate",
     "sha256": "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c",
     "dest": "cargo/vendor",
@@ -2465,13 +2416,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/rand_chacha/rand_chacha-0.2.2.crate",
-    "sha256": "f4c8ed856279c9737206bf725bf36935d8666ead7aa69b52be55af369d193402",
-    "dest": "cargo/vendor",
-    "dest-filename": "rand_chacha-0.2.2.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/rand_chacha/rand_chacha-0.3.1.crate",
     "sha256": "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88",
     "dest": "cargo/vendor",
@@ -2483,13 +2427,6 @@
     "sha256": "d3022b5f1df60f26e1ffddd6c66e8aa15de382ae63b3a0c1bfc0e4d3e3f325cb",
     "dest": "cargo/vendor",
     "dest-filename": "rand_chacha-0.9.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/rand_core/rand_core-0.5.1.crate",
-    "sha256": "90bde5296fc891b0cef12a6d03ddccc162ce7b2aff54160af9338f8d40df6d19",
-    "dest": "cargo/vendor",
-    "dest-filename": "rand_core-0.5.1.crate"
   },
   {
     "type": "file",
@@ -2511,20 +2448,6 @@
     "sha256": "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69",
     "dest": "cargo/vendor",
     "dest-filename": "rand_core-0.10.1.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/rand_hc/rand_hc-0.2.0.crate",
-    "sha256": "ca3129af7b92a17112d59ad498c6f81eaf463253766b90396d39ea7a39d6613c",
-    "dest": "cargo/vendor",
-    "dest-filename": "rand_hc-0.2.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/rand_pcg/rand_pcg-0.2.1.crate",
-    "sha256": "16abd0c1b639e9eb4d7c50c0b8100b0d0f849be2349829c740fe8e6eb4816429",
-    "dest": "cargo/vendor",
-    "dest-filename": "rand_pcg-0.2.1.crate"
   },
   {
     "type": "file",
@@ -2756,13 +2679,6 @@
     "sha256": "6ce2691df843ecc5d231c0b14ece2acc3efb62c0a398c7e1d875f3983ce020e3",
     "dest": "cargo/vendor",
     "dest-filename": "security-framework-sys-2.17.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/selectors/selectors-0.24.0.crate",
-    "sha256": "0c37578180969d00692904465fb7f6b3d50b9a2b952b87c23d0e2e5cb5013416",
-    "dest": "cargo/vendor",
-    "dest-filename": "selectors-0.24.0.crate"
   },
   {
     "type": "file",
@@ -3673,13 +3589,6 @@
     "sha256": "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e",
     "dest": "cargo/vendor",
     "dest-filename": "want-0.3.1.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/wasi/wasi-0.9.0+wasi-snapshot-preview1.crate",
-    "sha256": "cccddf32554fecc6acb585f82a32a72e28b48f8c4c1883ddfeeeaa96f7d8e519",
-    "dest": "cargo/vendor",
-    "dest-filename": "wasi-0.9.0+wasi-snapshot-preview1.crate"
   },
   {
     "type": "file",
