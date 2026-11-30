@@ -215,7 +215,7 @@ jobs:
           retention-days: 30
 
   macos:
-    runs-on: macos-14 # Apple Silicon (arm64) - native build, fixes the Rosetta defect
+    runs-on: macos-15 # Apple Silicon (arm64) - native build, fixes the Rosetta defect
     steps:
       - name: Install build tooling
         run: |
