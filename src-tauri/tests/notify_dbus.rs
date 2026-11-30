@@ -269,7 +269,10 @@ fn parse(args: &[String]) -> Notify {
         if l.starts_with("   ") && !l.starts_with("    ") && l.trim() != "]" {
             groups.push(vec![l.trim()]);
         } else {
-            groups.last_mut().expect("continuation before argument").push(l.trim());
+            groups
+                .last_mut()
+                .expect("continuation before argument")
+                .push(l.trim());
         }
     }
     assert_eq!(groups.len(), 8, "Notify has 8 arguments: {args:?}");
@@ -312,7 +315,13 @@ impl Notify {
     /// Stable rendering: the test binary's own name (app name and
     /// `auto_icon`) is replaced, so a changed Cargo hash does not matter.
     fn render(&self, exe: &str) -> String {
-        let sub = |s: &str| if s == exe { "<exe>".to_string() } else { s.to_string() };
+        let sub = |s: &str| {
+            if s == exe {
+                "<exe>".to_string()
+            } else {
+                s.to_string()
+            }
+        };
         format!(
             "app_name: {}\nreplaces_id: {}\nicon: {}\nsummary: {}\nbody: {}\nactions: {:?}\nhints: {:?}\ntimeout: {}\n",
             sub(&self.app_name),
@@ -359,7 +368,8 @@ fn compare_golden(sections: &[(&str, String)]) {
         std::fs::write(GOLDEN, &rendered).expect("write golden");
         return;
     }
-    let want = std::fs::read_to_string(GOLDEN).expect("read golden (HISTV_BUS_UPDATE_GOLDEN=1 writes it)");
+    let want =
+        std::fs::read_to_string(GOLDEN).expect("read golden (HISTV_BUS_UPDATE_GOLDEN=1 writes it)");
     assert_eq!(rendered, want, "recorded Notify call differs from {GOLDEN}");
 }
 
