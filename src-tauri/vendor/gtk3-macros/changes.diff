@@ -1,0 +1,302 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -48,13 +48,12 @@
+ name = "gtk3_macros"
+ path = "src/lib.rs"
+ proc-macro = true
++# HISTV: the doc test reads src/composite_template.ui, which the crate excludes.
++doctest = false
+ 
+ [dependencies.proc-macro-crate]
+ version = "1.0"
+ 
+-[dependencies.proc-macro-error]
+-version = "1.0"
+-
+ [dependencies.proc-macro2]
+ version = "1.0"
+ 
+@@ -67,3 +66,15 @@
+ 
+ [dev-dependencies.gtk]
+ version = "0.18"
++
++[dev-dependencies.trybuild2]
++version = "1.1"
++
++[[test]]
++name = "abort"
++path = "tests/abort.rs"
++
++# HISTV: the dev-dependency `gtk` resolves gtk3-macros from the registry; this
++# makes it (and the trybuild2 projects, which copy this section) use this fork.
++[patch.crates-io]
++gtk3-macros = { path = "." }
+--- a/src/composite_template_derive.rs
++++ b/src/composite_template_derive.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::{abort_call_site, abort_span};
+ use proc_macro2::TokenStream;
+-use proc_macro_error::{abort, abort_call_site};
+ use quote::quote;
+ use syn::Data;
+ 
+@@ -29,7 +29,7 @@
+     let crate_ident = crate_ident_new();
+     let attributed_fields = match parse_fields(fields) {
+         Ok(fields) => fields,
+-        Err(err) => abort!(err.span(), err.to_string()),
++        Err(err) => abort_span!(err.span(), "{}", err),
+     };
+ 
+     let recurse = attributed_fields.iter().map(|field| match field.attr.ty {
+--- a/src/diag.rs
++++ b/src/diag.rs
+@@ -0,0 +1,161 @@
++// Error reporting for the proc macros in this crate, replacing the unmaintained
++// `proc-macro-error` crate (RUSTSEC-2024-0370). Modelled on proc-macro-error 1.0.4
++// (Copyright (c) 2019-2020 CreepySkeleton, MIT OR Apache-2.0): `abort_span!` and
++// `abort_call_site!` stop the macro and turn the message into a `compile_error!`
++// that points at the offending span; `entry` wraps each macro entry point.
++//
++// An abort stores the finished `compile_error!` tokens in a thread-local slot and
++// unwinds with a private marker payload (a `Span` is `!Send`, so it cannot travel
++// in a panic payload). `catch` turns the marker back into the stored tokens and
++// re-raises any other panic untouched.
++
++use proc_macro2::{Span, TokenStream};
++use std::cell::RefCell;
++use std::panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe};
++
++struct AbortNow;
++
++thread_local! {
++    static PENDING: RefCell<Option<TokenStream>> = const { RefCell::new(None) };
++}
++
++fn raise(error: syn::Error) -> ! {
++    PENDING.with(|pending| *pending.borrow_mut() = Some(error.into_compile_error()));
++    panic_any(AbortNow)
++}
++
++/// Aborts with `message` at a single span.
++pub(crate) fn abort_at(span: Span, message: String) -> ! {
++    raise(syn::Error::new(span, message))
++}
++
++pub(crate) fn call_site() -> Span {
++    Span::call_site()
++}
++
++/// Runs `body`; if it aborts, returns `on_abort` applied to the stored error tokens.
++pub(crate) fn catch<T>(body: impl FnOnce() -> T, on_abort: impl FnOnce(TokenStream) -> T) -> T {
++    PENDING.with(|pending| pending.borrow_mut().take());
++    match catch_unwind(AssertUnwindSafe(body)) {
++        Ok(value) => value,
++        Err(payload) => match payload.downcast::<AbortNow>() {
++            Ok(_) => on_abort(
++                PENDING
++                    .with(|pending| pending.borrow_mut().take())
++                    .unwrap_or_default(),
++            ),
++            Err(payload) => resume_unwind(payload),
++        },
++    }
++}
++
++/// Wraps a macro entry point: an abort inside `body` becomes a `compile_error!`.
++pub(crate) fn entry(body: impl FnOnce() -> proc_macro::TokenStream) -> proc_macro::TokenStream {
++    catch(body, Into::into)
++}
++
++/// `abort_span!(span, "message {}", arg)`: `span` is a `Span`.
++macro_rules! abort_span {
++    ($span:expr, $msg:expr $(,)?) => {
++        $crate::diag::abort_at($span, ($msg).to_string())
++    };
++    ($span:expr, $fmt:expr, $($arg:expr),+ $(,)?) => {
++        $crate::diag::abort_at($span, format!($fmt, $($arg),+))
++    };
++}
++
++/// `abort_call_site!("message {}", arg)`.
++macro_rules! abort_call_site {
++    ($msg:expr $(,)?) => {
++        $crate::diag::abort_at($crate::diag::call_site(), ($msg).to_string())
++    };
++    ($fmt:expr, $($arg:expr),+ $(,)?) => {
++        $crate::diag::abort_at($crate::diag::call_site(), format!($fmt, $($arg),+))
++    };
++}
++
++pub(crate) use {abort_call_site, abort_span};
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use proc_macro2::TokenTree;
++
++    fn aborted(body: impl FnOnce() -> TokenStream) -> TokenStream {
++        catch(body, |errors| errors)
++    }
++
++    /// The text inside the `compile_error!` of an abort, unescaped.
++    fn message(errors: TokenStream) -> String {
++        let mut messages = Vec::new();
++        for tree in errors {
++            if let TokenTree::Group(group) = tree {
++                for inner in group.stream() {
++                    if let TokenTree::Literal(lit) = inner {
++                        let text = lit.to_string();
++                        let lit: syn::LitStr = syn::parse_str(&text).unwrap();
++                        messages.push(lit.value());
++                    }
++                }
++            }
++        }
++        assert_eq!(messages.len(), 1, "one compile_error! expected");
++        messages.remove(0)
++    }
++
++    fn is_compile_error(errors: &TokenStream) -> bool {
++        errors.to_string().contains("compile_error")
++    }
++
++    #[test]
++    fn no_abort_returns_the_value() {
++        assert_eq!(catch(|| 7, |_| 0), 7);
++    }
++
++    #[test]
++    fn abort_with_span() {
++        let errors = aborted(|| abort_span!(Span::call_site(), "`{}`: no fields", "a.b"));
++        assert!(is_compile_error(&errors));
++        assert_eq!(message(errors), "`a.b`: no fields");
++    }
++
++    #[test]
++    fn abort_call_site_with_and_without_arguments() {
++        let errors = aborted(|| abort_call_site!("only supports enums"));
++        assert_eq!(message(errors), "only supports enums");
++        let errors = aborted(|| abort_call_site!("{}: needs #[template(...)]", "oops"));
++        assert_eq!(message(errors), "oops: needs #[template(...)]");
++    }
++
++    #[test]
++    fn abort_stops_the_body() {
++        let mut reached = false;
++        let _ = aborted(|| {
++            abort_call_site!("stop");
++            #[allow(unreachable_code)]
++            {
++                reached = true;
++                TokenStream::new()
++            }
++        });
++        assert!(!reached);
++    }
++
++    #[test]
++    fn other_panics_propagate_unchanged() {
++        let outcome = catch_unwind(|| aborted(|| panic!("boom")));
++        let payload = outcome.expect_err("the panic must propagate");
++        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
++    }
++
++    #[test]
++    fn a_stale_error_does_not_leak_into_the_next_call() {
++        // An abort that nothing caught leaves its tokens in the slot.
++        let _ = catch_unwind(|| abort_call_site!("stale"));
++        assert!(PENDING.with(|pending| pending.borrow().is_some()));
++        let _ = catch(TokenStream::new, |errors| errors);
++        assert!(PENDING.with(|pending| pending.borrow().is_none()));
++        let errors = aborted(|| abort_call_site!("fresh"));
++        assert_eq!(message(errors), "fresh");
++    }
++}
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,11 +1,15 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++// HISTV: Cargo hides lints for registry crates but not for this path copy; these
++// two fields were already unread upstream.
++#![allow(dead_code)]
++
+ mod attribute_parser;
+ mod composite_template_derive;
++mod diag;
+ mod util;
+ 
+ use proc_macro::TokenStream;
+-use proc_macro_error::proc_macro_error;
+ use syn::{parse_macro_input, DeriveInput};
+ 
+ /// Derive macro for using a composite template in a widget.
+@@ -81,9 +85,10 @@
+ /// # fn main() {}
+ /// ```
+ #[proc_macro_derive(CompositeTemplate, attributes(template, template_child))]
+-#[proc_macro_error]
+ pub fn composite_template_derive(input: TokenStream) -> TokenStream {
+-    let input = parse_macro_input!(input as DeriveInput);
+-    let gen = composite_template_derive::impl_composite_template(&input);
+-    gen.into()
++    crate::diag::entry(|| {
++        let input = parse_macro_input!(input as DeriveInput);
++        let gen = composite_template_derive::impl_composite_template(&input);
++        gen.into()
++    })
+ }
+--- a/tests/abort.rs
++++ b/tests/abort.rs
+@@ -0,0 +1,47 @@
++// HISTV: end-to-end compile-fail cases for the diagnostics in src/diag.rs, one
++// per kind of abort. The expected text includes the `-->` location and the
++// underline, so the span of each error is pinned as well as the message.
++//
++// These only test the fork when `gtk` resolves gtk3-macros to it, which the
++// `[patch.crates-io]` entry in Cargo.toml arranges (trybuild2 copies it).
++
++const CASES: &[(&str, &str, &str)] = &[
++    (
++        "call_site_no_template",
++        "#[derive(gtk::CompositeTemplate)] struct W {}",
++        r#"error: Missing 'template' attribute: derive(CompositeTemplate) requires #[template(...)] to specify 'file', 'resource', or 'string'
++ --> call_site_no_template.rs:1:10
++  |
++1 | #[derive(gtk::CompositeTemplate)] struct W {}
++  |          ^^^^^^^^^^^^^^^^^^^^^^
++"#,
++    ),
++    (
++        "call_site_not_a_struct",
++        "#[derive(gtk::CompositeTemplate)] #[template(string = \"x\")] enum W { A }",
++        r#"error: derive(CompositeTemplate) only supports structs
++ --> call_site_not_a_struct.rs:1:10
++  |
++1 | #[derive(gtk::CompositeTemplate)] #[template(string = "x")] enum W { A }
++  |          ^^^^^^^^^^^^^^^^^^^^^^
++"#,
++    ),
++    (
++        "span_repeated_argument",
++        "#[derive(gtk::CompositeTemplate)]\n#[template(string = \"x\")]\nstruct W {\n    #[template_child(id = \"a\", id = \"b\")]\n    a: gtk::subclass::prelude::TemplateChild<gtk::Label>,\n}",
++        r#"error: two instances of the same attribute argument, each argument must be specified only once
++ --> span_repeated_argument.rs:4:5
++  |
++4 |     #[template_child(id = "a", id = "b")]
++  |     ^
++"#,
++    ),
++];
++
++#[test]
++fn aborts_are_reported_at_the_right_place() {
++    let t = trybuild2::TestCases::new();
++    for (name, source, expected) in CASES {
++        t.compile_fail_inline_check_sub(name, &format!("{source}\nfn main() {{}}"), expected);
++    }
++}

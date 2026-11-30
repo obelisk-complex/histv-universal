@@ -87,6 +87,20 @@ jobs:
         with:
           fetch-depth: 1
 
+      # glib-macros and gtk3-macros have glib / gtk dev-dependencies: the same
+      # GLib and GTK development packages as the Linux GUI build in ci.yml.
+      - name: Install GTK / WebKit system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
       - name: Install Rust ${{ env.RUST_VERSION }}
         uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
         with:
@@ -95,7 +109,10 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          workspaces: src-tauri/vendor/urlpattern
+          workspaces: |
+            src-tauri/vendor/urlpattern
+            src-tauri/vendor/glib-macros
+            src-tauri/vendor/gtk3-macros
           save-if: false
 
       - name: Fork test suites
