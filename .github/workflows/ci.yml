@@ -42,6 +42,25 @@ jobs:
       - name: Check ffmpeg pins agree
         run: bash tools/ffmpeg/check-pins.sh
 
+  # cargo-sources.json feeds the Flatpak build; fail when it no longer matches
+  # the lockfile (Dependabot bumps Cargo.lock without regenerating it).
+  sources-drift:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+
+      - name: Check cargo-sources.json matches Cargo.lock
+        run: |
+          python3 tools/generate-cargo-sources.py src-tauri/Cargo.lock "$RUNNER_TEMP/regen.json"
+          diff -q cargo-sources.json "$RUNNER_TEMP/regen.json"
+
   test:
     # Not on pull requests: it needs nothing a Linux dev machine lacks.
     if: github.event_name != 'pull_request' && github.event_name != 'schedule'
@@ -142,6 +161,12 @@ jobs:
       - name: Cargo check (all targets)
         working-directory: src-tauri
         run: cargo check --features ${{ matrix.features }} --all-targets
+
+      # The release pipeline builds the CLI with this feature set. `--all-targets`
+      # does not compile with it (main.rs calls run(), gated on custom-protocol).
+      - name: Cargo check (CLI-only, release feature set)
+        working-directory: src-tauri
+        run: cargo check --no-default-features --features cli --lib --bin histv-cli
 
   # Scan the locked dependency tree for known RustSec advisories. Runs in
   # parallel with the test/check jobs so it doesn't add to the critical path.
