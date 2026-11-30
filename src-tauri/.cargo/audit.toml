@@ -1,0 +1,21 @@
+# cargo-audit configuration, read from ./.cargo/audit.toml relative to the
+# directory `cargo audit` runs in (CI: working-directory src-tauri).
+#
+# Every ignore below is backed by a guard step in the `audit` job of
+# .github/workflows/ci.yml. If a guard fails, fix the cause; do not delete the
+# guard. An advisory that is not listed here still fails or warns as usual.
+
+[advisories]
+ignore = [
+  # chrono is unmaintained (informational). The only Cargo.lock entry is the
+  # optional dependency of serde_with, which no build graph compiles.
+  # Guard: "chrono is in no build graph" fails if chrono is ever compiled.
+  "RUSTSEC-2026-0543",
+
+  # glib 0.18.5: unsound `VariantStrIter` iterator impls (fixed in glib >= 0.20).
+  # The GTK 3 stack (Tauri 2 on Linux) holds glib 0.18; HISTV code never
+  # iterates a string-array variant (`VariantStrIter`, `Variant::array_iter_str`).
+  # Guard: "No glib VariantStrIter use in HISTV sources" greps src/ and tests/.
+  # Remove this entry once Tauri moves to the gtk 0.20 stack.
+  "RUSTSEC-2024-0429",
+]
