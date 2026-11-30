@@ -3578,41 +3578,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/unic-char-property/unic-char-property-0.9.0.crate",
-    "sha256": "a8c57a407d9b6fa02b4795eb81c5b6652060a15a7903ea981f3d723e6c0be221",
-    "dest": "cargo/vendor",
-    "dest-filename": "unic-char-property-0.9.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/unic-char-range/unic-char-range-0.9.0.crate",
-    "sha256": "0398022d5f700414f6b899e10b8348231abf9173fa93144cbc1a43b9793c1fbc",
-    "dest": "cargo/vendor",
-    "dest-filename": "unic-char-range-0.9.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/unic-common/unic-common-0.9.0.crate",
-    "sha256": "80d7ff825a6a654ee85a63e80f92f054f904f21e7d12da4e22f9834a4aaa35bc",
-    "dest": "cargo/vendor",
-    "dest-filename": "unic-common-0.9.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/unic-ucd-ident/unic-ucd-ident-0.9.0.crate",
-    "sha256": "e230a37c0381caa9219d67cf063aa3a375ffed5bf541a452db16e744bdab6987",
-    "dest": "cargo/vendor",
-    "dest-filename": "unic-ucd-ident-0.9.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/unic-ucd-version/unic-ucd-version-0.9.0.crate",
-    "sha256": "96bd2f2237fe450fcd0a1d2f5f4e91711124f7857ba2e964247776ebeeb7b0c4",
-    "dest": "cargo/vendor",
-    "dest-filename": "unic-ucd-version-0.9.0.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.24.crate",
     "sha256": "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75",
     "dest": "cargo/vendor",
@@ -3659,13 +3624,6 @@
     "sha256": "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a",
     "dest": "cargo/vendor",
     "dest-filename": "url-2.5.9.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/urlpattern/urlpattern-0.3.0.crate",
-    "sha256": "70acd30e3aa1450bc2eece896ce2ad0d178e9c079493819301573dae3c37ba6d",
-    "dest": "cargo/vendor",
-    "dest-filename": "urlpattern-0.3.0.crate"
   },
   {
     "type": "file",

@@ -75,3 +75,54 @@ jobs:
       - name: local_time tests
         working-directory: src-tauri
         run: cargo test --no-default-features --features cli --lib local_time -- --nocapture
+
+  # Each vendored fork's own test suite, standalone and locked. The forks stay
+  # out of a workspace so their dev-dependencies do not enter src-tauri/Cargo.lock.
+  fork-tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: src-tauri/vendor/urlpattern
+          save-if: false
+
+      - name: Fork test suites
+        working-directory: src-tauri/vendor
+        run: |
+          for manifest in */Cargo.toml; do
+            dir=$(dirname "$manifest")
+            echo "::group::cargo test --locked ($dir)"
+            (cd "$dir" && cargo test --locked)
+            echo "::endgroup::"
+          done
+
+  # Each fork against the original it was taken from: the .crate is re-fetched,
+  # its sha256 checked against UPSTREAM.md, and the diff hunks compared with
+  # changes.diff.
+  fork-provenance:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+
+      - name: Fork provenance
+        working-directory: src-tauri/vendor
+        run: |
+          for upstream in */UPSTREAM.md; do
+            ./fork-provenance.sh check "$(dirname "$upstream")"
+          done
