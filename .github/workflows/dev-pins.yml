@@ -144,3 +144,53 @@ jobs:
           for upstream in */UPSTREAM.md; do
             ./fork-provenance.sh check "$(dirname "$upstream")"
           done
+
+  # Desktop notifications reach a D-Bus bus: tests/notify_dbus.rs replays the
+  # notification plugin's notify-rust calls against a private dbus-daemon and
+  # compares the recorded Notify call with tests/notify_dbus.golden. The test
+  # builds the crate with its default features, so it needs the same GTK and
+  # WebKit packages as the Linux GUI build in ci.yml.
+  dbus-recording:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+
+      - name: Install D-Bus and GTK / WebKit system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            dbus \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libgtk-3-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: src-tauri
+          save-if: false
+
+      # The test fails closed if DBUS_SESSION_BUS_ADDRESS is set, so a runner
+      # session bus can never be the one it talks to.
+      - name: Notify recording test
+        working-directory: src-tauri
+        run: |
+          set -o pipefail
+          env -u DBUS_SESSION_BUS_ADDRESS HISTV_BUS_TEST=1 \
+            cargo test --locked --test notify_dbus -- --nocapture 2>&1 | tee "$RUNNER_TEMP/notify_dbus.log"
+          # A skip notice means the test did not exercise the bus.
+          ! grep -q '^skipped:' "$RUNNER_TEMP/notify_dbus.log"
+          grep -q 'test notify_reaches_the_bus ... ok' "$RUNNER_TEMP/notify_dbus.log"
