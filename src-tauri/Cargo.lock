@@ -1946,6 +1946,7 @@ dependencies = [
  "hdr10plus",
  "hevc_parser",
  "indicatif",
+ "libc",
  "proptest",
  "regex",
  "reqwest",

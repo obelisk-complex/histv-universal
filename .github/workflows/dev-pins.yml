@@ -1,0 +1,77 @@
+# Proofs for the 3.0.0-dev dependency work. Runs only on pushes to the
+# throwaway branch ci/dev-pins: workflow_dispatch needs the file on the default
+# branch, and main stays untouched until 3.0.
+name: Dev pins
+
+on:
+  push:
+    branches: [ci/dev-pins]
+
+permissions:
+  contents: read
+
+env:
+  RUST_VERSION: "1.93.1"
+
+jobs:
+  # local_time.rs against chrono (transition commit only) under a non-UTC
+  # system zone, on the three release platforms.
+  parity:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 1
+
+      - name: Set a non-UTC system zone (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo "before: $(date '+%Z %z')"
+          sudo timedatectl set-timezone Australia/Lord_Howe || sudo ln -sf /usr/share/zoneinfo/Australia/Lord_Howe /etc/localtime
+          date '+%Z %z'
+          test "$(date +%z)" != "+0000"
+
+      - name: Set a non-UTC system zone (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          echo "before: $(date '+%Z %z')"
+          sudo systemsetup -settimezone Australia/Lord_Howe || true
+          if [ "$(date +%z)" = "+0000" ]; then
+            sudo ln -sf /usr/share/zoneinfo/Australia/Lord_Howe /etc/localtime
+          fi
+          date '+%Z %z'
+          test "$(date +%z)" != "+0000"
+
+      - name: Set a non-UTC system zone (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Write-Output "before: $(tzutil /g)"
+          tzutil /s "Lord Howe Standard Time"
+          if ($LASTEXITCODE -ne 0) { throw "tzutil failed" }
+          $zone = tzutil /g
+          Write-Output "after: $zone"
+          if ($zone -ne "Lord Howe Standard Time") { throw "zone not applied: $zone" }
+
+      - name: Install Rust ${{ env.RUST_VERSION }}
+        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        with:
+          workspaces: src-tauri
+          save-if: false
+
+      - name: local_time tests
+        working-directory: src-tauri
+        run: cargo test --no-default-features --features cli --lib local_time -- --nocapture

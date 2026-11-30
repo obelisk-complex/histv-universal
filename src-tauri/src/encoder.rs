@@ -4381,10 +4381,7 @@ async fn run_encode_loop_impl(
     // Open the log file at batch start and append each line as it's produced,
     // instead of buffering all lines in a Vec<String>.
     let mut log_writer: Option<std::io::BufWriter<std::fs::File>> = if save_log {
-        let log_filename = format!(
-            "encode_log_{}.txt",
-            chrono::Local::now().format("%Y%m%d_%H%M%S")
-        );
+        let log_filename = format!("encode_log_{}.txt", crate::local_time::now().compact());
         let log_path = std::path::Path::new(&settings.output_folder).join(&log_filename);
         match std::fs::File::create(&log_path) {
             Ok(f) => {
@@ -5953,10 +5950,7 @@ pub type SharedStderrLog = Arc<std::sync::Mutex<std::io::BufWriter<std::fs::File
 pub fn open_stderr_log(output_dir: &std::path::Path) -> Option<SharedStderrLog> {
     let log_dir = output_dir.join("ffmpeg_logs");
     let _ = std::fs::create_dir_all(&log_dir);
-    let filename = format!(
-        "ffmpeg_stderr_{}.log",
-        chrono::Local::now().format("%Y%m%d_%H%M%S")
-    );
+    let filename = format!("ffmpeg_stderr_{}.log", crate::local_time::now().compact());
     let file = std::fs::File::create(log_dir.join(filename)).ok()?;
     Some(Arc::new(std::sync::Mutex::new(std::io::BufWriter::new(
         file,
@@ -6128,7 +6122,7 @@ pub fn spawn_stderr_reader(
                     w,
                     "\n=== ffmpeg stderr [{}] [{}] ===",
                     label,
-                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                    crate::local_time::now().log_stamp(),
                 );
             }
         }
