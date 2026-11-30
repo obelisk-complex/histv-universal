@@ -3,7 +3,7 @@
 Each directory here is a crate that HISTV owns a copy of, wired in through
 `[patch.crates-io]` in `src-tauri/Cargo.toml`. Every fork holds its upstream
 licence file, `UPSTREAM.md` (crate, version, `.crate` sha256) and `changes.diff`
-(`diff -ruN` against the unpacked original).
+(per-file unified diffs against the unpacked original).
 
 | Item | Upstream | Removal or revisit trigger | Owner | Next review |
 |---|---|---|---|---|

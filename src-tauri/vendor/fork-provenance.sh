@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Provenance of a vendored fork: vendor/<name>/UPSTREAM.md records the crate,
-# version and .crate sha256; vendor/<name>/changes.diff is `diff -ruN` of the
+# version and .crate sha256; vendor/<name>/changes.diff is per-file `diff -uN` (sorted) of the
 # unpacked original against the fork.
 #
 #   fork-provenance.sh check <name>   re-fetch the original, verify the sha256,
@@ -33,8 +33,17 @@ mkdir "$work/a" "$work/b"
 tar xzf "$work/orig.crate" --strip-components=1 -C "$work/a"
 (cd "$fork" && tar cf - --exclude=./UPSTREAM.md --exclude=./changes.diff --exclude=./Cargo.lock --exclude=./target .) | tar xf - -C "$work/b"
 
-# diff exits 1 when the trees differ, which is the expected case.
-(cd "$work" && diff -ruN a b > "$work/fresh.diff") || [ $? -eq 1 ]
+# One `diff -uN` per file in sorted order: `diff -r` walks directories in
+# filesystem order, which differs between machines. diff exits 1 when a file
+# differs, which is the expected case.
+(
+  cd "$work"
+  export LC_ALL=C
+  { (cd a && find . -type f); (cd b && find . -type f); } | sed 's|^\./||' | sort -u |
+    while IFS= read -r f; do
+      diff -uN "a/$f" "b/$f" || [ $? -eq 1 ]
+    done > "$work/fresh.diff"
+)
 strip() { grep -v -e '^--- ' -e '^+++ ' "$1"; }
 
 case "$mode" in
