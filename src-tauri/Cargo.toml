@@ -63,6 +63,12 @@ dovi = ["dep:dolby_vision", "dep:hdr10plus", "dep:hevc_parser"]
 proptest = "1"
 serial_test = "3"
 
+# tests/notify_dbus.rs replays the notification plugin's notify-rust calls.
+# Same version range and default features as tauri-plugin-notification, so the
+# lockfile does not grow.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+notify-rust = "4.11"
+
 # GTK 3 (Linux only): program name, see set_gtk_program_name in lib.rs. glib is
 # already in the lockfile through gtk, so this adds no new crate.
 [target.'cfg(target_os = "linux")'.dependencies]

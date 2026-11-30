@@ -1,0 +1,20 @@
+[histv]
+app_name: <exe>
+replaces_id: uint32 0
+icon: <exe>
+summary: Honey, I Shrunk The Vids
+body: Batch complete: 3 done, 0 failed
+actions: []
+hints: []
+timeout: int32 -1
+
+[icon_and_sound]
+app_name: <exe>
+replaces_id: uint32 0
+icon: histv-icon
+summary: Honey, I Shrunk The Vids
+body: Batch complete: 3 done, 0 failed
+actions: []
+hints: ["string \"sound-name\" variant string \"message-new-instant\""]
+timeout: int32 -1
+
