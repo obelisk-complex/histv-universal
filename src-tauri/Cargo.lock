@@ -1918,6 +1918,7 @@ dependencies = [
  "hevc_parser",
  "indicatif",
  "libc",
+ "notify-rust",
  "proptest",
  "regex",
  "reqwest",
