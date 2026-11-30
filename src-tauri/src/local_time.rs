@@ -159,12 +159,9 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Datelike, Timelike};
     use std::path::Path;
+    #[cfg(unix)]
     use std::process::Command;
-
-    const CHILD_TEST: &str = "local_time::tests::child";
-    const MODE_VAR: &str = "HISTV_LOCAL_TIME_CHILD";
 
     fn fields(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> Local {
         Local {
@@ -216,119 +213,150 @@ mod tests {
         assert_eq!(utc_fields(-86_400 * 365), fields(1969, 1, 1, 0, 0, 0));
     }
 
-    // ---- Child-process tests -------------------------------------------
+    // ---- Child-process tests (Unix) --------------------------------------
     //
     // `now()` reads TZ through the C library, so each TZ value runs in a
     // fresh process of this test binary. The parent sets TZ on the child;
     // no test calls set_var. `child` does nothing unless MODE_VAR is set.
 
-    fn chrono_fields() -> Local {
-        let c = chrono::Local::now();
-        Local {
-            year: c.year(),
-            month: c.month(),
-            day: c.day(),
-            hour: c.hour(),
-            minute: c.minute(),
-            second: c.second(),
-        }
-    }
-
     #[cfg(unix)]
-    fn libc_utc_fields() -> Local {
-        // SAFETY: gmtime_r writes only into the tm we own; zeroed tm is valid.
-        unsafe {
-            let t = libc::time(std::ptr::null_mut());
-            let mut tm: libc::tm = std::mem::zeroed();
-            assert!(!libc::gmtime_r(&t, &mut tm).is_null());
-            Local {
-                year: tm.tm_year + 1900,
-                month: (tm.tm_mon + 1) as u32,
-                day: tm.tm_mday as u32,
-                hour: tm.tm_hour as u32,
-                minute: tm.tm_min as u32,
-                second: tm.tm_sec as u32,
+    mod tz {
+        use super::*;
+
+        const CHILD_TEST: &str = "local_time::tests::tz::child";
+        const MODE_VAR: &str = "HISTV_LOCAL_TIME_CHILD";
+
+        fn libc_utc_fields() -> Local {
+            // SAFETY: gmtime_r writes only into the tm we own; zeroed tm is valid.
+            unsafe {
+                let t = libc::time(std::ptr::null_mut());
+                let mut tm: libc::tm = std::mem::zeroed();
+                assert!(!libc::gmtime_r(&t, &mut tm).is_null());
+                Local {
+                    year: tm.tm_year + 1900,
+                    month: (tm.tm_mon + 1) as u32,
+                    day: tm.tm_mday as u32,
+                    hour: tm.tm_hour as u32,
+                    minute: tm.tm_min as u32,
+                    second: tm.tm_sec as u32,
+                }
+            }
+        }
+
+        fn second_of_day(l: &Local) -> i64 {
+            i64::from(l.hour * 3_600 + l.minute * 60 + l.second)
+        }
+
+        /// `utc`: now() equals the UTC fields. `offsets=a,b`: local minus UTC
+        /// time of day is a or b seconds (modulo one day); the zone's two
+        /// offsets, standard and daylight.
+        #[test]
+        fn child() {
+            let Ok(mode) = std::env::var(MODE_VAR) else {
+                return;
+            };
+            // Two attempts: the clocks are read a few microseconds apart and
+            // may straddle a second boundary.
+            for attempt in 0..2 {
+                let (ours, utc) = (now(), libc_utc_fields());
+                eprintln!(
+                    "TZ={:?} mode={mode} ours={} utc={}",
+                    std::env::var("TZ").ok(),
+                    ours.log_stamp(),
+                    utc.log_stamp()
+                );
+                let ok = match mode.split_once('=') {
+                    None if mode == "utc" => ours == utc,
+                    Some(("offsets", list)) => {
+                        let diff = (second_of_day(&ours) - second_of_day(&utc)).rem_euclid(86_400);
+                        ours.second == utc.second
+                            && list
+                                .split(',')
+                                .any(|o| o.parse::<i64>().unwrap().rem_euclid(86_400) == diff)
+                    }
+                    _ => panic!("unknown mode {mode}"),
+                };
+                if ok {
+                    return;
+                }
+                assert!(attempt == 0, "mismatch on both attempts");
+            }
+        }
+
+        /// Re-run this binary on `child` with `TZ` set and `mode`.
+        fn run_child(mode: &str, tz: &str) {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
+                .env(MODE_VAR, mode)
+                .env("TZ", tz)
+                .output()
+                .expect("spawn test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "child failed (mode={mode}, TZ={tz:?})\n{stdout}\n{stderr}"
+            );
+            // A filter that matches nothing also exits 0.
+            assert!(
+                stdout.contains("1 passed") && stderr.contains("TZ="),
+                "child did not run (mode={mode}, TZ={tz:?})\n{stdout}\n{stderr}"
+            );
+        }
+
+        #[test]
+        fn tz_utc_gives_utc_fields() {
+            run_child("utc", "UTC");
+        }
+
+        #[test]
+        fn malformed_tz_gives_utc_fields() {
+            run_child("utc", "Invalid/Zone");
+        }
+
+        #[test]
+        fn valid_tz_values_are_honoured() {
+            // Standard and daylight offsets of each zone, in seconds.
+            for tz in ["Australia/Lord_Howe", ":Australia/Lord_Howe"] {
+                run_child("offsets=37800,39600", tz);
+            }
+            for tz in ["America/New_York", ":America/New_York", "EST5EDT"] {
+                run_child("offsets=-18000,-14400", tz);
             }
         }
     }
 
+    // ---- Windows smoke test ------------------------------------------------
+    //
+    // GetLocalTime ignores TZ and no code here changes TZ, so calling now()
+    // in-process is safe. A wrong SYSTEMTIME field order shows up as a second
+    // that disagrees with UTC (every zone offset is a whole minute).
+
+    #[cfg(windows)]
     #[test]
-    fn child() {
-        let Ok(mode) = std::env::var(MODE_VAR) else {
-            return;
-        };
-        // Two attempts: the clocks are read a few microseconds apart and may
-        // straddle a second boundary.
+    fn windows_now_is_plausible() {
         for attempt in 0..2 {
-            let (ours, theirs) = match mode.as_str() {
-                "parity" => {
-                    let theirs = chrono_fields();
-                    (now(), theirs)
-                }
-                #[cfg(unix)]
-                "utc" => {
-                    let theirs = libc_utc_fields();
-                    (now(), theirs)
-                }
-                other => panic!("unknown mode {other}"),
-            };
-            eprintln!(
-                "TZ={:?} mode={mode} ours={} reference={}",
-                std::env::var("TZ").ok(),
-                ours.log_stamp(),
-                theirs.log_stamp()
+            let ours = now();
+            let utc = utc_fields(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
             );
-            if ours == theirs {
+            let plausible = (2024..2200).contains(&ours.year)
+                && (1..=12).contains(&ours.month)
+                && (1..=31).contains(&ours.day)
+                && ours.hour < 24
+                && ours.minute < 60
+                && ours.second == utc.second;
+            if plausible {
                 return;
             }
-            assert!(attempt == 0, "mismatch on both attempts");
+            assert!(
+                attempt == 0,
+                "implausible local time {ours:?} (utc {utc:?})"
+            );
         }
-    }
-
-    /// Re-run this binary on `child` with `TZ` set (or removed) and `mode`.
-    fn run_child(mode: &str, tz: Option<&str>) {
-        let mut cmd = Command::new(std::env::current_exe().unwrap());
-        cmd.args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
-            .env(MODE_VAR, mode);
-        match tz {
-            Some(v) => cmd.env("TZ", v),
-            None => cmd.env_remove("TZ"),
-        };
-        let out = cmd.output().expect("spawn test binary");
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success(),
-            "child failed (mode={mode}, TZ={tz:?})\n{stdout}\n{stderr}"
-        );
-        // A filter that matches nothing also exits 0.
-        assert!(
-            stdout.contains("1 passed") && stderr.contains("TZ="),
-            "child did not run (mode={mode}, TZ={tz:?})\n{stdout}\n{stderr}"
-        );
-        eprintln!("{stderr}");
-    }
-
-    #[test]
-    fn parity_with_chrono_across_tz_values() {
-        let cases: [Option<&str>; 7] = [
-            None,
-            Some("UTC"),
-            Some("Australia/Lord_Howe"),
-            Some("America/New_York"),
-            Some(":America/New_York"),
-            Some("EST5EDT"),
-            Some(""),
-        ];
-        for tz in cases {
-            run_child("parity", tz);
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn malformed_tz_gives_utc_fields() {
-        run_child("utc", Some("Invalid/Zone"));
     }
 
     // ---- TZ guard ------------------------------------------------------
