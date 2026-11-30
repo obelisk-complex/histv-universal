@@ -8,6 +8,8 @@ licence file, `UPSTREAM.md` (crate, version, `.crate` sha256) and `changes.diff`
 | Item | Upstream | Removal or revisit trigger | Owner | Next review |
 |---|---|---|---|---|
 | `vendor/urlpattern` | 0.3.0 | Nothing resolves urlpattern 0.3.0 any more (Tauri upgrade) | Mac User | next Tauri minor release, or 2027-05-29 if sooner |
+| `vendor/glib-macros` | 0.18.5 | Tauri on gtk 0.19 / glib 0.22 (nothing resolves glib-macros 0.18.5) | Linux User | next Tauri minor release, or 2027-05-29 if sooner |
+| `vendor/gtk3-macros` | 0.18.2 | Tauri on gtk 0.19 (nothing resolves gtk3-macros 0.18.2) | Linux User | next Tauri minor release, or 2027-05-29 if sooner |
 
 ## Checks
 
@@ -20,6 +22,7 @@ licence file, `UPSTREAM.md` (crate, version, `.crate` sha256) and `changes.diff`
 - Dependabot does not track a path package, and `cargo audit` skips lockfile packages whose source is not the default registry, so an advisory filed against a forked crate is not reported while the fork stays.
 - `cargo-sources.json` has no entry for a fork; the Flatpak build reads it from the repository checkout (`type: dir`). Regenerate the file with `tools/generate-cargo-sources.py` after every `Cargo.lock` change.
 - A fork's lints are not capped by Cargo, so its warnings show in every build.
+- `glib-macros` and `gtk3-macros` carry a `[patch.crates-io]` entry for themselves in their own `Cargo.toml`: their `glib` / `gtk` dev-dependencies would otherwise resolve the registry copy, and the end-to-end cases in `tests/abort.rs` would test the original. Cargo ignores the entry when HISTV builds the fork as a dependency.
 
 ## Adding or removing a fork
 

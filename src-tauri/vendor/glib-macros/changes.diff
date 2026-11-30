@@ -1,0 +1,745 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -36,9 +36,6 @@
+ [dependencies.proc-macro-crate]
+ version = "2.0"
+ 
+-[dependencies.proc-macro-error]
+-version = "1.0"
+-
+ [dependencies.proc-macro2]
+ version = "1.0"
+ 
+@@ -57,3 +54,8 @@
+ 
+ [dev-dependencies.trybuild2]
+ version = "1.1"
++
++# HISTV: the dev-dependency `glib` resolves glib-macros from the registry; this
++# makes it (and the trybuild2 projects, which copy this section) use this fork.
++[patch.crates-io]
++glib-macros = { path = "." }
+--- a/src/boxed_derive.rs
++++ b/src/boxed_derive.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use proc_macro2::{Ident, TokenStream};
+-use proc_macro_error::abort_call_site;
+ use quote::quote;
+ 
+ use crate::utils::{crate_ident_new, parse_nested_meta_items, NestedMetaItem};
+--- a/src/closure.rs
++++ b/src/closure.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::{abort, abort_span};
+ use proc_macro2::{Ident, Span, TokenStream};
+-use proc_macro_error::abort;
+ use quote::{quote, ToTokens, TokenStreamExt};
+ use syn::{ext::IdentExt, spanned::Spanned, Token};
+ 
+@@ -131,7 +131,7 @@
+                 );
+             }
+             if name.to_string().contains('.') {
+-                abort!(
++                abort_span!(
+                     name.span(),
+                     "`{}`: Field accesses are not allowed as is, you must rename it!",
+                     name
+@@ -162,7 +162,7 @@
+                 let capture = input.parse::<Capture>()?;
+                 if capture.kind == CaptureKind::Watch {
+                     if let Some(existing) = captures.iter().find(|c| c.kind == CaptureKind::Watch) {
+-                        abort!(
++                        abort_span!(
+                             capture.start,
+                             "Only one `@watch` capture is allowed per closure";
+                             note = existing.start => "Previous `@watch` found here"
+--- a/src/derived_properties_attribute.rs
++++ b/src/derived_properties_attribute.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use proc_macro2::TokenStream;
+-use proc_macro_error::abort_call_site;
+ use quote::quote;
+ 
+ pub const WRONG_PLACE_MSG: &str =
+--- a/src/diag.rs
++++ b/src/diag.rs
+@@ -0,0 +1,238 @@
++// Error reporting for the proc macros in this crate, replacing the unmaintained
++// `proc-macro-error` crate (RUSTSEC-2024-0370). Modelled on proc-macro-error 1.0.4
++// (Copyright (c) 2019-2020 CreepySkeleton, MIT OR Apache-2.0): `abort!` and its
++// siblings stop the macro and turn the message into a `compile_error!` that points
++// at the offending tokens; `entry` wraps each macro entry point.
++//
++// An abort stores the finished `compile_error!` tokens in a thread-local slot and
++// unwinds with a private marker payload (a `Span` is `!Send`, so it cannot travel
++// in a panic payload). `catch` turns the marker back into the stored tokens and
++// re-raises any other panic untouched.
++
++use proc_macro2::{Span, TokenStream};
++use quote::ToTokens;
++use std::cell::RefCell;
++use std::panic::{catch_unwind, panic_any, resume_unwind, AssertUnwindSafe};
++
++struct AbortNow;
++
++thread_local! {
++    static PENDING: RefCell<Option<TokenStream>> = const { RefCell::new(None) };
++}
++
++fn raise(error: syn::Error) -> ! {
++    PENDING.with(|pending| *pending.borrow_mut() = Some(error.into_compile_error()));
++    panic_any(AbortNow)
++}
++
++/// Aborts with `message` spanning the first to the last token of `tokens`.
++pub(crate) fn abort_tokens<T: ToTokens>(tokens: T, message: String) -> ! {
++    raise(syn::Error::new_spanned(tokens, message))
++}
++
++/// Aborts with `message` at a single span.
++pub(crate) fn abort_at(span: Span, message: String) -> ! {
++    raise(syn::Error::new(span, message))
++}
++
++/// Aborts with `message` at a single span and a note below it. The text is laid
++/// out as proc-macro-error did: message, blank line, `  = note: ...`, blank line.
++pub(crate) fn abort_at_with_note(span: Span, message: String, note: String) -> ! {
++    fn with_newline(mut s: String) -> String {
++        if !s.ends_with('\n') {
++            s.push('\n');
++        }
++        s
++    }
++    let message = format!(
++        "{}\n  = note: {}\n",
++        with_newline(message),
++        with_newline(note)
++    );
++    raise(syn::Error::new(span, message))
++}
++
++pub(crate) fn call_site() -> Span {
++    Span::call_site()
++}
++
++/// Runs `body`; if it aborts, returns `on_abort` applied to the stored error tokens.
++pub(crate) fn catch<T>(body: impl FnOnce() -> T, on_abort: impl FnOnce(TokenStream) -> T) -> T {
++    PENDING.with(|pending| pending.borrow_mut().take());
++    match catch_unwind(AssertUnwindSafe(body)) {
++        Ok(value) => value,
++        Err(payload) => match payload.downcast::<AbortNow>() {
++            Ok(_) => on_abort(
++                PENDING
++                    .with(|pending| pending.borrow_mut().take())
++                    .unwrap_or_default(),
++            ),
++            Err(payload) => resume_unwind(payload),
++        },
++    }
++}
++
++/// Wraps a macro entry point: an abort inside `body` becomes a `compile_error!`.
++pub(crate) fn entry(body: impl FnOnce() -> proc_macro::TokenStream) -> proc_macro::TokenStream {
++    catch(body, Into::into)
++}
++
++/// `abort!(tokens, "message {}", arg)`: `tokens` is anything `ToTokens`.
++macro_rules! abort {
++    ($tokens:expr, $msg:expr $(,)?) => {
++        $crate::diag::abort_tokens(&$tokens, ($msg).to_string())
++    };
++    ($tokens:expr, $fmt:expr, $($arg:expr),+ $(,)?) => {
++        $crate::diag::abort_tokens(&$tokens, format!($fmt, $($arg),+))
++    };
++}
++
++/// `abort_span!(span, "message {}", arg)` or
++/// `abort_span!(span, "message"; note = note_span => "note")`: `span` is a `Span`.
++/// The span of a note is not used, as with proc-macro-error on stable.
++macro_rules! abort_span {
++    ($span:expr, $msg:expr; note = $note_span:expr => $note:expr $(,)?) => {{
++        let _ = $note_span;
++        $crate::diag::abort_at_with_note($span, ($msg).to_string(), ($note).to_string())
++    }};
++    ($span:expr, $msg:expr $(,)?) => {
++        $crate::diag::abort_at($span, ($msg).to_string())
++    };
++    ($span:expr, $fmt:expr, $($arg:expr),+ $(,)?) => {
++        $crate::diag::abort_at($span, format!($fmt, $($arg),+))
++    };
++}
++
++/// `abort_call_site!("message {}", arg)`.
++macro_rules! abort_call_site {
++    ($msg:expr $(,)?) => {
++        $crate::diag::abort_at($crate::diag::call_site(), ($msg).to_string())
++    };
++    ($fmt:expr, $($arg:expr),+ $(,)?) => {
++        $crate::diag::abort_at($crate::diag::call_site(), format!($fmt, $($arg),+))
++    };
++}
++
++pub(crate) use {abort, abort_call_site, abort_span};
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use proc_macro2::TokenTree;
++    use quote::quote;
++
++    fn aborted(body: impl FnOnce() -> TokenStream) -> TokenStream {
++        catch(body, |errors| errors)
++    }
++
++    /// The text inside the `compile_error!` of an abort, unescaped.
++    fn message(errors: TokenStream) -> String {
++        let mut messages = Vec::new();
++        for tree in errors {
++            if let TokenTree::Group(group) = tree {
++                for inner in group.stream() {
++                    if let TokenTree::Literal(lit) = inner {
++                        let text = lit.to_string();
++                        let lit: syn::LitStr = syn::parse_str(&text).unwrap();
++                        messages.push(lit.value());
++                    }
++                }
++            }
++        }
++        assert_eq!(messages.len(), 1, "one compile_error! expected");
++        messages.remove(0)
++    }
++
++    fn is_compile_error(errors: &TokenStream) -> bool {
++        errors.to_string().contains("compile_error")
++    }
++
++    #[test]
++    fn no_abort_returns_the_value() {
++        assert_eq!(catch(|| 7, |_| 0), 7);
++    }
++
++    #[test]
++    fn abort_with_tokens() {
++        let value = quote!(some::path);
++        let errors = aborted(|| abort!(value, "bad `{}`", "thing"));
++        assert!(is_compile_error(&errors));
++        assert_eq!(message(errors), "bad `thing`");
++    }
++
++    #[test]
++    fn abort_with_tokens_and_plain_message() {
++        let value = quote!(a b c);
++        let errors = aborted(|| abort!(value, "plain {} text"));
++        assert_eq!(message(errors), "plain {} text");
++    }
++
++    #[test]
++    fn abort_with_tokens_and_trailing_comma() {
++        let value = quote!(x);
++        let errors = aborted(|| abort!(value, "n = {}", 3,));
++        assert_eq!(message(errors), "n = 3");
++    }
++
++    #[test]
++    fn abort_with_span() {
++        let errors = aborted(|| abort_span!(Span::call_site(), "`{}`: no fields", "a.b"));
++        assert!(is_compile_error(&errors));
++        assert_eq!(message(errors), "`a.b`: no fields");
++    }
++
++    #[test]
++    fn abort_with_note() {
++        let errors = aborted(|| {
++            abort_span!(
++                Span::call_site(),
++                "Only one `@watch` capture is allowed per closure";
++                note = Span::call_site() => "Previous `@watch` found here"
++            )
++        });
++        assert_eq!(
++            message(errors),
++            "Only one `@watch` capture is allowed per closure\n\n  = note: Previous `@watch` found here\n\n"
++        );
++    }
++
++    #[test]
++    fn abort_call_site_with_and_without_arguments() {
++        let errors = aborted(|| abort_call_site!("only supports enums"));
++        assert_eq!(message(errors), "only supports enums");
++        let errors = aborted(|| abort_call_site!("{}: needs #[template(...)]", "oops"));
++        assert_eq!(message(errors), "oops: needs #[template(...)]");
++    }
++
++    #[test]
++    fn abort_stops_the_body() {
++        let mut reached = false;
++        let _ = aborted(|| {
++            abort_call_site!("stop");
++            #[allow(unreachable_code)]
++            {
++                reached = true;
++                TokenStream::new()
++            }
++        });
++        assert!(!reached);
++    }
++
++    #[test]
++    fn other_panics_propagate_unchanged() {
++        let outcome = catch_unwind(|| aborted(|| panic!("boom")));
++        let payload = outcome.expect_err("the panic must propagate");
++        assert_eq!(payload.downcast_ref::<&str>(), Some(&"boom"));
++    }
++
++    #[test]
++    fn a_stale_error_does_not_leak_into_the_next_call() {
++        // An abort that nothing caught leaves its tokens in the slot.
++        let _ = catch_unwind(|| abort_call_site!("stale"));
++        assert!(PENDING.with(|pending| pending.borrow().is_some()));
++        let _ = catch(TokenStream::new, |errors| errors);
++        assert!(PENDING.with(|pending| pending.borrow().is_none()));
++        let errors = aborted(|| abort_call_site!("fresh"));
++        assert_eq!(message(errors), "fresh");
++    }
++}
+--- a/src/enum_derive.rs
++++ b/src/enum_derive.rs
+@@ -1,8 +1,8 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use heck::{ToKebabCase, ToUpperCamelCase};
+ use proc_macro2::TokenStream;
+-use proc_macro_error::abort_call_site;
+ use quote::{quote, quote_spanned};
+ use syn::{punctuated::Punctuated, spanned::Spanned, token::Comma, Data, Ident, Variant};
+ 
+--- a/src/error_domain_derive.rs
++++ b/src/error_domain_derive.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use proc_macro2::TokenStream;
+-use proc_macro_error::abort_call_site;
+ use quote::quote;
+ use syn::Data;
+ 
+--- a/src/flags_attribute.rs
++++ b/src/flags_attribute.rs
+@@ -1,8 +1,8 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use heck::{ToKebabCase, ToUpperCamelCase};
+ use proc_macro2::TokenStream;
+-use proc_macro_error::abort_call_site;
+ use quote::{quote, quote_spanned};
+ use syn::{
+     punctuated::Punctuated, spanned::Spanned, token::Comma, Attribute, Data, DeriveInput, Ident,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,7 @@
+ mod clone;
+ mod closure;
+ mod derived_properties_attribute;
++mod diag;
+ mod downgrade_derive;
+ mod enum_derive;
+ mod error_domain_derive;
+@@ -19,7 +20,6 @@
+ 
+ use flags_attribute::AttrInput;
+ use proc_macro::TokenStream;
+-use proc_macro_error::proc_macro_error;
+ use syn::{parse_macro_input, DeriveInput};
+ use utils::{parse_nested_meta_items_from_stream, NestedMetaItem};
+ 
+@@ -283,9 +283,8 @@
+ /// }
+ /// ```
+ #[proc_macro]
+-#[proc_macro_error]
+ pub fn clone(item: TokenStream) -> TokenStream {
+-    clone::clone_inner(item)
++    crate::diag::entry(|| clone::clone_inner(item))
+ }
+ 
+ /// Macro for creating a [`Closure`] object. This is a wrapper around [`Closure::new`] that
+@@ -423,9 +422,8 @@
+ /// assert_eq!(closure.invoke::<String>(&[]), "Hello Moon!");
+ /// ```
+ #[proc_macro]
+-#[proc_macro_error]
+ pub fn closure(item: TokenStream) -> TokenStream {
+-    closure::closure_inner(item, "new")
++    crate::diag::entry(|| closure::closure_inner(item, "new"))
+ }
+ 
+ /// The same as [`closure!`](crate::closure!) but uses [`Closure::new_local`] as a constructor.
+@@ -434,9 +432,8 @@
+ ///
+ /// [`Closure::new_local`]: ../glib/closure/struct.Closure.html#method.new_local
+ #[proc_macro]
+-#[proc_macro_error]
+ pub fn closure_local(item: TokenStream) -> TokenStream {
+-    closure::closure_inner(item, "new_local")
++    crate::diag::entry(|| closure::closure_inner(item, "new_local"))
+ }
+ 
+ /// Derive macro for register a rust enum in the glib type system and derive the
+@@ -461,11 +458,12 @@
+ ///
+ /// [`glib::Value`]: ../glib/value/struct.Value.html
+ #[proc_macro_derive(Enum, attributes(enum_type, enum_value))]
+-#[proc_macro_error]
+ pub fn enum_derive(input: TokenStream) -> TokenStream {
+-    let input = parse_macro_input!(input as DeriveInput);
+-    let gen = enum_derive::impl_enum(&input);
+-    gen.into()
++    crate::diag::entry(|| {
++        let input = parse_macro_input!(input as DeriveInput);
++        let gen = enum_derive::impl_enum(&input);
++        gen.into()
++    })
+ }
+ 
+ /// Attribute macro for defining flags using the `bitflags` crate.
+@@ -499,22 +497,23 @@
+ ///
+ /// [`glib::Value`]: ../glib/value/struct.Value.html
+ #[proc_macro_attribute]
+-#[proc_macro_error]
+ pub fn flags(attr: TokenStream, item: TokenStream) -> TokenStream {
+-    let mut name = NestedMetaItem::<syn::LitStr>::new("name")
+-        .required()
+-        .value_required();
++    crate::diag::entry(|| {
++        let mut name = NestedMetaItem::<syn::LitStr>::new("name")
++            .required()
++            .value_required();
+ 
+-    if let Err(e) = parse_nested_meta_items_from_stream(attr.into(), &mut [&mut name]) {
+-        return e.to_compile_error().into();
+-    }
++        if let Err(e) = parse_nested_meta_items_from_stream(attr.into(), &mut [&mut name]) {
++            return e.to_compile_error().into();
++        }
+ 
+-    let attr_meta = AttrInput {
+-        enum_name: name.value.unwrap(),
+-    };
+-    let input = parse_macro_input!(item as DeriveInput);
+-    let gen = flags_attribute::impl_flags(attr_meta, &input);
+-    gen.into()
++        let attr_meta = AttrInput {
++            enum_name: name.value.unwrap(),
++        };
++        let input = parse_macro_input!(item as DeriveInput);
++        let gen = flags_attribute::impl_flags(attr_meta, &input);
++        gen.into()
++    })
+ }
+ 
+ /// Derive macro for defining a GLib error domain and its associated
+@@ -536,11 +535,12 @@
+ ///
+ /// [`ErrorDomain`]: ../glib/error/trait.ErrorDomain.html
+ #[proc_macro_derive(ErrorDomain, attributes(error_domain))]
+-#[proc_macro_error]
+ pub fn error_domain_derive(input: TokenStream) -> TokenStream {
+-    let input = parse_macro_input!(input as DeriveInput);
+-    let gen = error_domain_derive::impl_error_domain(&input);
+-    gen.into()
++    crate::diag::entry(|| {
++        let input = parse_macro_input!(input as DeriveInput);
++        let gen = error_domain_derive::impl_error_domain(&input);
++        gen.into()
++    })
+ }
+ 
+ /// Derive macro for defining a [`BoxedType`]`::type_` function and
+@@ -565,11 +565,12 @@
+ /// [`BoxedType`]: ../glib/subclass/boxed/trait.BoxedType.html
+ /// [`glib::Value`]: ../glib/value/struct.Value.html
+ #[proc_macro_derive(Boxed, attributes(boxed_type))]
+-#[proc_macro_error]
+ pub fn boxed_derive(input: TokenStream) -> TokenStream {
+-    let input = parse_macro_input!(input as DeriveInput);
+-    let gen = boxed_derive::impl_boxed(&input);
+-    gen.into()
++    crate::diag::entry(|| {
++        let input = parse_macro_input!(input as DeriveInput);
++        let gen = boxed_derive::impl_boxed(&input);
++        gen.into()
++    })
+ }
+ 
+ /// Derive macro for defining a [`SharedType`]`::get_type` function and
+@@ -599,11 +600,12 @@
+ /// [`SharedType`]: ../glib/subclass/shared/trait.SharedType.html
+ /// [`glib::Value`]: ../glib/value/struct.Value.html
+ #[proc_macro_derive(SharedBoxed, attributes(shared_boxed_type))]
+-#[proc_macro_error]
+ pub fn shared_boxed_derive(input: TokenStream) -> TokenStream {
+-    let input = parse_macro_input!(input as DeriveInput);
+-    let gen = shared_boxed_derive::impl_shared_boxed(&input);
+-    gen.into()
++    crate::diag::entry(|| {
++        let input = parse_macro_input!(input as DeriveInput);
++        let gen = shared_boxed_derive::impl_shared_boxed(&input);
++        gen.into()
++    })
+ }
+ 
+ /// Macro for boilerplate of [`ObjectSubclass`] implementations.
+@@ -636,13 +638,14 @@
+ ///
+ /// [`ObjectSubclass`]: ../glib/subclass/types/trait.ObjectSubclass.html
+ #[proc_macro_attribute]
+-#[proc_macro_error]
+ pub fn object_subclass(_attr: TokenStream, item: TokenStream) -> TokenStream {
+-    use proc_macro_error::abort_call_site;
+-    match syn::parse::<syn::ItemImpl>(item) {
+-        Ok(input) => object_subclass_attribute::impl_object_subclass(&input).into(),
+-        Err(_) => abort_call_site!(object_subclass_attribute::WRONG_PLACE_MSG),
+-    }
++    crate::diag::entry(|| {
++        use crate::diag::abort_call_site;
++        match syn::parse::<syn::ItemImpl>(item) {
++            Ok(input) => object_subclass_attribute::impl_object_subclass(&input).into(),
++            Err(_) => abort_call_site!(object_subclass_attribute::WRONG_PLACE_MSG),
++        }
++    })
+ }
+ 
+ /// Macro for boilerplate of [`ObjectInterface`] implementations.
+@@ -661,13 +664,14 @@
+ ///
+ /// [`ObjectInterface`]: ../glib/subclass/interface/trait.ObjectInterface.html
+ #[proc_macro_attribute]
+-#[proc_macro_error]
+ pub fn object_interface(_attr: TokenStream, item: TokenStream) -> TokenStream {
+-    use proc_macro_error::abort_call_site;
+-    match syn::parse::<syn::ItemImpl>(item) {
+-        Ok(input) => object_interface_attribute::impl_object_interface(&input).into(),
+-        Err(_) => abort_call_site!(object_interface_attribute::WRONG_PLACE_MSG),
+-    }
++    crate::diag::entry(|| {
++        use crate::diag::abort_call_site;
++        match syn::parse::<syn::ItemImpl>(item) {
++            Ok(input) => object_interface_attribute::impl_object_interface(&input).into(),
++            Err(_) => abort_call_site!(object_interface_attribute::WRONG_PLACE_MSG),
++        }
++    })
+ }
+ 
+ /// Macro for deriving implementations of [`glib::clone::Downgrade`] and
+@@ -840,10 +844,11 @@
+ /// [`FlagsClass`]: ../glib/struct.FlagsClass.html
+ /// [kebab case]: https://docs.rs/heck/0.4.0/heck/trait.ToKebabCase.html
+ #[proc_macro_derive(Variant, attributes(variant_enum))]
+-#[proc_macro_error]
+ pub fn variant_derive(input: TokenStream) -> TokenStream {
+-    let input = parse_macro_input!(input as DeriveInput);
+-    variant_derive::impl_variant(input)
++    crate::diag::entry(|| {
++        let input = parse_macro_input!(input as DeriveInput);
++        variant_derive::impl_variant(input)
++    })
+ }
+ #[proc_macro]
+ pub fn cstr_bytes(item: TokenStream) -> TokenStream {
+@@ -1024,13 +1029,14 @@
+ /// }
+ /// ```
+ #[proc_macro_attribute]
+-#[proc_macro_error]
+ pub fn derived_properties(_attr: TokenStream, item: TokenStream) -> TokenStream {
+-    use proc_macro_error::abort_call_site;
+-    match syn::parse::<syn::ItemImpl>(item) {
+-        Ok(input) => derived_properties_attribute::impl_derived_properties(&input).into(),
+-        Err(_) => abort_call_site!(derived_properties_attribute::WRONG_PLACE_MSG),
+-    }
++    crate::diag::entry(|| {
++        use crate::diag::abort_call_site;
++        match syn::parse::<syn::ItemImpl>(item) {
++            Ok(input) => derived_properties_attribute::impl_derived_properties(&input).into(),
++            Err(_) => abort_call_site!(derived_properties_attribute::WRONG_PLACE_MSG),
++        }
++    })
+ }
+ 
+ /// # Example
+--- a/src/object_interface_attribute.rs
++++ b/src/object_interface_attribute.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use proc_macro2::TokenStream;
+-use proc_macro_error::abort_call_site;
+ use quote::quote;
+ 
+ pub const WRONG_PLACE_MSG: &str =
+--- a/src/object_subclass_attribute.rs
++++ b/src/object_subclass_attribute.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use proc_macro2::TokenStream;
+-use proc_macro_error::abort_call_site;
+ use quote::quote;
+ 
+ pub const WRONG_PLACE_MSG: &str =
+--- a/src/shared_boxed_derive.rs
++++ b/src/shared_boxed_derive.rs
+@@ -1,7 +1,7 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort_call_site;
+ use proc_macro2::{Ident, TokenStream};
+-use proc_macro_error::abort_call_site;
+ use quote::quote;
+ 
+ use crate::utils::{crate_ident_new, parse_nested_meta_items, NestedMetaItem};
+--- a/src/variant_derive.rs
++++ b/src/variant_derive.rs
+@@ -1,8 +1,8 @@
+ // Take a look at the license at the top of the repository in the LICENSE file.
+ 
++use crate::diag::abort;
+ use heck::ToKebabCase;
+ use proc_macro::TokenStream;
+-use proc_macro_error::abort;
+ use quote::{format_ident, quote};
+ use syn::{Data, DeriveInput, Fields, FieldsNamed, FieldsUnnamed, Generics, Ident, Type};
+ 
+--- a/tests/abort.rs
++++ b/tests/abort.rs
+@@ -0,0 +1,115 @@
++// HISTV: end-to-end compile-fail cases for the diagnostics in src/diag.rs, one
++// per kind of abort. The expected text includes the `-->` location and the
++// underline, so the span of each error is pinned as well as the message.
++//
++// These only test the fork when `glib` resolves glib-macros to it, which the
++// `[patch.crates-io]` entry in Cargo.toml arranges (trybuild2 copies it).
++
++const CASES: &[(&str, &str, &str)] = &[
++    (
++        "call_site_enum",
++        "#[derive(glib::Enum)] struct S;",
++        r#"error: #[derive(glib::Enum)] only supports enums
++ --> call_site_enum.rs:1:10
++  |
++1 | #[derive(glib::Enum)] struct S;
++  |          ^^^^^^^^^^
++"#,
++    ),
++    (
++        "call_site_flags",
++        "#[glib::flags(name = \"F\")] struct F;",
++        r#"error: #[glib::flags] only supports enums
++ --> call_site_flags.rs:1:1
++  |
++1 | #[glib::flags(name = "F")] struct F;
++  | ^^^^^^^^^^^^^^^^^^^^^^^^^^
++"#,
++    ),
++    (
++        "call_site_object_subclass",
++        "#[glib::object_subclass] struct S;",
++        r#"error: This macro should be used on `impl` block for `glib::ObjectSubclass` trait
++ --> call_site_object_subclass.rs:1:1
++  |
++1 | #[glib::object_subclass] struct S;
++  | ^^^^^^^^^^^^^^^^^^^^^^^^
++"#,
++    ),
++    (
++        "call_site_boxed",
++        "#[derive(Clone, glib::Boxed)] struct S;",
++        r#"error: #[derive(glib::Boxed)] requires #[boxed_type(name = "BoxedTypeName")]
++ --> call_site_boxed.rs:1:17
++  |
++1 | #[derive(Clone, glib::Boxed)] struct S;
++  |                 ^^^^^^^^^^^
++"#,
++    ),
++    (
++        "tokens_variant_enum",
++        "#[derive(glib::Variant)] #[variant_enum(foo)] enum E { A }",
++        r#"error: unknown type in #[variant_enum] attribute
++ --> tokens_variant_enum.rs:1:41
++  |
++1 | #[derive(glib::Variant)] #[variant_enum(foo)] enum E { A }
++  |                                         ^^^
++"#,
++    ),
++    (
++        "tokens_closure_async",
++        "fn main() { let _ = glib::closure!(async || {}); }",
++        r#"error: Async closure not allowed
++ --> tokens_closure_async.rs:1:36
++  |
++1 | fn main() { let _ = glib::closure!(async || {}); }
++  |                                    ^^^^^^^^^^^
++"#,
++    ),
++    (
++        "tokens_closure_keyword",
++        "fn main() { let v = 1; let _ = glib::closure!(@yolo v => move || {}); }",
++        r#"error: Unknown keyword `yolo`, only `watch`, `weak-allow-none`, `to-owned` and `strong` are allowed
++ --> tokens_closure_keyword.rs:1:48
++  |
++1 | fn main() { let v = 1; let _ = glib::closure!(@yolo v => move || {}); }
++  |                                                ^^^^
++"#,
++    ),
++    (
++        "span_closure_self_field",
++        "fn main() { let _ = glib::closure!(@strong self.v => move || {}); }",
++        r#"error: `self.v`: Field accesses are not allowed as is, you must rename it!
++ --> span_closure_self_field.rs:1:44
++  |
++1 | fn main() { let _ = glib::closure!(@strong self.v => move || {}); }
++  |                                            ^^^^
++"#,
++    ),
++    (
++        "span_closure_note",
++        "fn main() { let a = 1; let b = 2; let _ = glib::closure!(@watch a, @watch b => move || {}); }",
++        r#"error: Only one `@watch` capture is allowed per closure
++
++         = note: Previous `@watch` found here
++
++ --> span_closure_note.rs:1:68
++  |
++1 | fn main() { let a = 1; let b = 2; let _ = glib::closure!(@watch a, @watch b => move || {}); }
++  |                                                                    ^
++"#,
++    ),
++];
++
++#[test]
++fn aborts_are_reported_at_the_right_place() {
++    let t = trybuild2::TestCases::new();
++    for (name, source, expected) in CASES {
++        let code = if source.starts_with("fn main") {
++            source.to_string()
++        } else {
++            format!("{source}\nfn main() {{}}")
++        };
++        t.compile_fail_inline_check_sub(name, &code, expected);
++    }
++}
