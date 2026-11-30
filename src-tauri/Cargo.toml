@@ -77,7 +77,11 @@ libc = "0.2"
 # glib-macros 0.18.5 and gtk3-macros 0.18.2 are held by gtk 0.18 / glib 0.18 (Linux);
 # the forks report macro errors without the unmaintained proc-macro-error. Delete
 # both patches when Tauri moves to gtk 0.19.
+# selectors 0.24.0 is held by kuchikiki under tauri-utils (feature `build`, build
+# host only); the fork drops fxhash and the phf build script (and with it
+# rand 0.7.3). Delete the patch when nothing enables tauri-utils/build.
 [patch.crates-io]
 urlpattern = { path = "vendor/urlpattern" }
 glib-macros = { path = "vendor/glib-macros" }
 gtk3-macros = { path = "vendor/gtk3-macros" }
+selectors = { path = "vendor/selectors" }

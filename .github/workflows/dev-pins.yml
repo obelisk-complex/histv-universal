@@ -113,6 +113,7 @@ jobs:
             src-tauri/vendor/urlpattern
             src-tauri/vendor/glib-macros
             src-tauri/vendor/gtk3-macros
+            src-tauri/vendor/selectors
           save-if: false
 
       - name: Fork test suites
