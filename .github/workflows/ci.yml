@@ -207,6 +207,51 @@ jobs:
             exit 1
           fi
 
+      # Backs the RUSTSEC-2026-0543 ignore in src-tauri/.cargo/audit.toml. The
+      # lockfile keeps a chrono entry only because serde_with lists it as an
+      # optional dependency. `cargo tree -i` prints nothing (and exits 0) for a
+      # package that is in the lockfile but in no graph, so any stdout, or any
+      # failure of the command, fails this step.
+      - name: chrono is in no build graph
+        working-directory: src-tauri
+        run: |
+          if ! grep -q '^name = "chrono"$' Cargo.lock; then
+            echo "::warning::chrono is not in Cargo.lock; remove the RUSTSEC-2026-0543 ignore from .cargo/audit.toml"
+            exit 0
+          fi
+          err=$(mktemp)
+          if ! out=$(cargo tree -i chrono --locked --target all --all-features -e no-dev 2>"$err"); then
+            echo "::error::cargo tree failed, so the chrono check proves nothing"
+            cat "$err"
+            exit 1
+          fi
+          if [ -n "$out" ]; then
+            echo "::error::chrono is in a build graph; the RUSTSEC-2026-0543 ignore in .cargo/audit.toml no longer holds (replace chrono, or drop the ignore and accept the warning)"
+            echo "$out"
+            exit 1
+          fi
+          echo "chrono is in Cargo.lock only; no build graph reaches it"
+          cat "$err"
+
+      # Backs the RUSTSEC-2024-0429 ignore: glib 0.18.5 is unsound only through
+      # `VariantStrIter` (`Variant::array_iter_str`), which HISTV must not call.
+      # grep exits 1 for no match; any other status is an error and fails.
+      - name: No glib VariantStrIter use in HISTV sources
+        working-directory: src-tauri
+        run: |
+          if hits=$(grep -rnE 'VariantStrIter|array_iter_str' src tests); then
+            echo "::error::HISTV code uses glib's VariantStrIter, which RUSTSEC-2024-0429 (glib 0.18.5) makes unsound; the ignore in .cargo/audit.toml no longer holds"
+            echo "$hits"
+            exit 1
+          else
+            rc=$?
+            if [ "$rc" -ne 1 ]; then
+              echo "::error::grep failed with status ${rc}"
+              exit 1
+            fi
+          fi
+          echo "no VariantStrIter use in src or tests"
+
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
