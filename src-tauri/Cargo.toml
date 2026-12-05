@@ -60,4 +60,4 @@ dovi = ["dep:dolby_vision", "dep:hdr10plus"]
 
 [dev-dependencies]
 proptest = "1"
-serial_test = "3"
+serial_test = "4"
