@@ -2458,6 +2458,8 @@ async fn handle_post_encode(
     item_full_path: &str,
     is_image_source: bool,
     is_replace_mode: bool,
+    // The real source to delete now, if delete source applies here.
+    source_to_delete: Option<&std::path::Path>,
     item_duration_secs: f64,
     final_frame_count: Option<u64>,
     #[cfg(feature = "dovi")] extracted_rpus: &Option<dovi_pipeline::ExtractedRpus>,
@@ -2718,6 +2720,14 @@ async fn handle_post_encode(
             }
         }
 
+        // Replace mode may put the encode over a file that is not the source.
+        let replaces_other = is_replace_mode
+            && output_file.exists()
+            && !crate::output_install::is_same_file(
+                output_file,
+                std::path::Path::new(item_full_path),
+            );
+
         // Replace mode: safely swap source with encoded output.
         // Rename source to .bak first so we can recover if the final
         // rename fails (avoids TOCTOU data loss).
@@ -2772,6 +2782,11 @@ async fn handle_post_encode(
                 };
                 sink.log(&msg);
                 write_log(log_writer, &msg);
+                if replaces_other {
+                    let msg = replaced_other_file_message(output_file);
+                    sink.log(&msg);
+                    write_log(log_writer, &msg);
+                }
             }
         } else if temp_output_file.exists() {
             // Move the finished encode onto the output path, replacing any
@@ -2788,19 +2803,8 @@ async fn handle_post_encode(
                 return false;
             }
         }
-        if !is_replace_mode && settings.delete_source && output_file.exists() {
-            // Normal delete-source mode
-            match std::fs::remove_file(item_full_path) {
-                Ok(_) => {
-                    sink.log("  Source file deleted");
-                    write_log(log_writer, "  Source deleted");
-                }
-                Err(e) => {
-                    let warn = format!("  WARNING: Could not delete source: {e}");
-                    sink.log(&warn);
-                    write_log(log_writer, &warn);
-                }
-            }
+        if let Some(source) = source_to_delete.filter(|_| output_file.exists()) {
+            delete_source_file(source, log_writer, write_log, sink);
         }
 
         true
@@ -2811,6 +2815,33 @@ async fn handle_post_encode(
         sink.queue_item_updated(idx, "Failed");
         false
     }
+}
+
+/// Delete source: remove `source` and log what happened.
+fn delete_source_file(
+    source: &std::path::Path,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) {
+    match std::fs::remove_file(source) {
+        Ok(_) => {
+            sink.log("  Source file deleted");
+            write_log(log_writer, "  Source deleted");
+        }
+        Err(e) => {
+            let warn = format!("  WARNING: Could not delete source: {e}");
+            sink.log(&warn);
+            write_log(log_writer, &warn);
+        }
+    }
+}
+
+fn replaced_other_file_message(path: &std::path::Path) -> String {
+    format!(
+        "  WARNING: Replaced an existing file that was not the source: {}",
+        path.display()
+    )
 }
 
 /// Encode a single file from the queue. Handles field extraction, MKV tag
@@ -3084,7 +3115,8 @@ async fn encode_single_file(
     // another queued file's source, whatever the overwrite answer.
     let existing = crate::output_install::delivery_action(
         output_file.exists(),
-        crate::output_install::is_same_file(&output_file, std::path::Path::new(&item_full_path)),
+        crate::output_install::is_same_file(&output_file, std::path::Path::new(&item_full_path))
+            || crate::output_install::is_same_file(&output_file, protected.source_path(idx)),
         protected.is_other_source(&output_file, idx),
         protected.is_sole_copy(&output_file),
         is_replace_mode,
@@ -4103,6 +4135,12 @@ async fn encode_single_file(
     // From here handle_post_encode owns the staged file (it may keep it and
     // log its path when the install fails).
     staged_guard.keep();
+    // With its own output folder the encode still has to be delivered, and
+    // the wave loop deletes the source after that.
+    let source_path = protected.source_path(idx).to_path_buf();
+    let source_to_delete =
+        (settings.delete_source && !is_replace_mode && output_dir_override.is_none())
+            .then_some(source_path.as_path());
     let success = handle_post_encode(
         idx,
         queue,
@@ -4115,6 +4153,7 @@ async fn encode_single_file(
         &item_full_path,
         is_image_source,
         is_replace_mode,
+        source_to_delete,
         item_duration_secs,
         final_frame_count,
         &extracted_rpus,
@@ -4131,7 +4170,7 @@ async fn encode_single_file(
         // A staged remote file is Done only once the wave loop has copied
         // it back; a local file is in place now.
         if output_dir_override.is_none() {
-            protected.record_output(std::path::Path::new(&item_full_path), &output_file);
+            protected.record_output(&source_path, &output_file);
             queue[idx].status = QueueItemStatus::Done;
             sink.queue_item_updated(idx, "Done");
         }
@@ -4176,6 +4215,8 @@ async fn deliver_staged_output(
     detected_encoders: &[EncoderInfo],
     batch_control: &dyn BatchControl,
     batch_cancelled: bool,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
     sink: &dyn EventSink,
 ) -> Delivery {
     let remote = std::path::Path::new(original_path);
@@ -4277,6 +4318,8 @@ async fn deliver_staged_output(
         dest.display()
     ));
 
+    let replaces_other =
+        is_replace && dest_existed && !crate::output_install::is_same_file(&dest, remote);
     let result = if is_replace {
         replace_remote_source(&local_output, remote, &dest, dest_existed).await
     } else {
@@ -4288,7 +4331,15 @@ async fn deliver_staged_output(
     match result {
         Ok(msg) => {
             sink.log(&msg);
+            if replaces_other {
+                let msg = replaced_other_file_message(&dest);
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
             let _ = std::fs::remove_file(&local_output);
+            if settings.delete_source && !is_replace {
+                delete_source_file(remote, log_writer, write_log, sink);
+            }
             protected.record_output(remote, &dest);
             Delivery::Delivered
         }
@@ -4714,6 +4765,8 @@ async fn run_encode_loop_impl(
                     detected_encoders,
                     batch_control,
                     was_cancelled,
+                    &mut log_writer,
+                    &write_log,
                     sink,
                 )
                 .await;
