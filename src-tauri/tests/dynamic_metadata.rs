@@ -51,11 +51,12 @@ case "$last" in
     [ -f "$f" ] && {{ cp "$f" "$last"; exit 0; }} ;;
 esac
 printf 'ENCODED:%s' "$in" > "$last"
+case "$name" in *BIG*) head -c 20000 /dev/zero >> "$last" ;; esac
 "#,
             real = real.display(),
             root = root.display()
         );
-        let mp4box = "#!/bin/sh\n[ \"$1\" = -version ] && { echo 'MP4Box - GPAC version 2.4' >&2; exit 0; }\nexit 1\n";
+        let mp4box = "#!/bin/sh\n[ \"$1\" = -version ] && { echo 'MP4Box - GPAC version 2.4' >&2; exit 0; }\ncase \"$*\" in *BIG*) for a; do out=$a; done; head -c 20000 /dev/zero > \"$out\"; exit 0 ;; esac\nexit 1\n";
         use std::os::unix::fs::PermissionsExt;
         for (name, body) in [("ffmpeg", ffmpeg.as_str()), ("MP4Box", mp4box)] {
             let path = bin.join(name);
@@ -419,6 +420,17 @@ fn replace_still_replaces_a_stream_copy() {
     assert_eq!(j.run(false), (1, 0), "{:#?}", j.sink.logs.lock().unwrap());
     assert!(!j.source.exists());
     assert_eq!(j.item.status, QueueItemStatus::Done);
+}
+
+/// An encode larger than its source is replaced by a remux of the source,
+/// which needs the profile 5 sample entry repaired like any stream copy.
+#[test]
+fn replace_keeps_the_source_when_a_profile_5_remux_cannot_be_repaired() {
+    let mut j = job("STUBSRC-BIGp5", Meta::Dovi, "replace", "hevc_nvenc");
+    j.item.probe.dovi_profile = Some(5);
+    fixture("STUBSRC-BIGp5", "source", &rpu_stream());
+    fixture("STUBSRC-BIGp5", "encoded", INTRA);
+    j.assert_not_converted(false, "profile 5 sample entry");
 }
 
 // ── Delete source and separate outputs ──────────────────────────

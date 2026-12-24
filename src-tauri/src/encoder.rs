@@ -2801,6 +2801,22 @@ async fn handle_post_encode(
                         output_str
                     ));
                     write_log(log_writer, &format!("  Remuxed to {}", ext.to_uppercase()));
+                    // The remux writes a profile 5 stream as hev1, like any
+                    // stream copy, so restore dvhe here too.
+                    if ext == "mp4"
+                        && queue[idx].probe.dovi_profile == Some(5)
+                        && !matches!(
+                            crate::mp4_entry::mark_dolby_vision_file(temp_output_file),
+                            Ok(n) if n > 0
+                        )
+                    {
+                        loss.dovi("Dolby Vision profile 5 sample entry not set");
+                        if is_replace_mode {
+                            let _ = std::fs::remove_file(temp_output_file);
+                            refuse_replace(idx, queue, loss, log_writer, write_log, sink);
+                            return false;
+                        }
+                    }
                 }
                 _ => {
                     if let Some(ref o) = remux_status {
