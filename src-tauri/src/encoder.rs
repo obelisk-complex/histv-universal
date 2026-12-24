@@ -2434,16 +2434,12 @@ async fn handle_post_encode(
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
-                    // Swap: remove the non-DV encode, put the DV MP4 in its place
-                    let _ = std::fs::remove_file(temp_output_file);
+                    // Swap the DV MP4 in over the non-DV encode. A failed
+                    // rename leaves that encode in place.
                     if let Err(e) = std::fs::rename(&dv_staging, temp_output_file) {
-                        sink.log(&format!("  WARNING: Could not rename DV output: {e}"));
-                        // Try copy as fallback (cross-filesystem)
-                        if let Err(copy_err) = std::fs::copy(&dv_staging, temp_output_file) {
-                            sink.log(&format!(
-                                "  WARNING: DV output copy also failed: {copy_err}"
-                            ));
-                        }
+                        sink.log(&format!(
+                            "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
+                        ));
                         let _ = std::fs::remove_file(&dv_staging);
                     }
                 }
@@ -3850,161 +3846,160 @@ async fn encode_single_file(
             && proc_duration.as_secs() < 30
             && !matches!(decision, EncodeDecision::Copy)
             && *file_encoder != sw_fallback
+            && !batch_control.hw_fallback_offered()
         {
-            if !batch_control.hw_fallback_offered() {
-                batch_control.set_hw_fallback_offered();
-                sink.log(&format!("  HW encoder failed for {}", item_file_name));
-                let response = batch_control.fallback_prompt(&item_file_name);
+            batch_control.set_hw_fallback_offered();
+            sink.log(&format!("  HW encoder failed for {}", item_file_name));
+            let response = batch_control.fallback_prompt(&item_file_name);
 
-                if response == "yes" {
-                    sink.log(&format!(
-                        "  Falling back to software encoder ({})...",
-                        sw_fallback
-                    ));
-                    write_log(log_writer, &format!("  Fallback to {}", sw_fallback));
+            if response == "yes" {
+                sink.log(&format!(
+                    "  Falling back to software encoder ({})...",
+                    sw_fallback
+                ));
+                write_log(log_writer, &format!("  Fallback to {}", sw_fallback));
 
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                    }
-
-                    // Rebuild with software encoder; HDR10+ is decided again
-                    // for it (see `fallback_sw_args`).
-                    #[cfg(feature = "dovi")]
-                    let mut _fallback_json: Option<tempfile::TempPath> = None;
-                    #[cfg(feature = "dovi")]
-                    let ff_caps = ffmpeg_caps();
-                    #[cfg(feature = "dovi")]
-                    let fallback_hdr10 = extracted_hdr10plus.as_ref().map(|_| FallbackHdr10Plus {
-                        can_process: caps.can_process_hdr10plus,
-                        family: file_codec_family,
-                        dovi: dovi_route_kind,
-                        caps: &ff_caps,
-                        profile: &queue[idx].probe.hdr10plus_profile,
-                    });
-                    #[cfg(not(feature = "dovi"))]
-                    let fallback_hdr10: Option<FallbackHdr10Plus> = None;
-                    let plan = fallback_sw_args(
-                        &decision,
-                        &sw_fallback,
-                        qi_str,
-                        qp_str,
-                        fallback_hdr10.as_ref(),
-                        &mut || {
-                            #[cfg(feature = "dovi")]
-                            if let Some(ref meta) = extracted_hdr10plus {
-                                let p = tempfile::Builder::new()
-                                    .prefix("histv_hdr10p_")
-                                    .suffix(".json")
-                                    .tempfile()
-                                    .map(tempfile::NamedTempFile::into_temp_path)
-                                    .map_err(|e| format!("Could not create HDR10+ JSON: {e}"))?;
-                                hdr10plus_pipeline::write_x265_json(meta, &p)?;
-                                let path = p.to_string_lossy().into_owned();
-                                _fallback_json = Some(p);
-                                return Ok(path);
-                            }
-                            Err("no HDR10+ metadata".to_string())
-                        },
-                    );
-                    for note in &plan.notes {
-                        sink.log(note);
-                        write_log(log_writer, note);
-                    }
-                    // Without injection the SEIs must not be added to the
-                    // fallback's output (it has B-frames).
-                    #[cfg(feature = "dovi")]
-                    if !plan.keep_injection {
-                        extracted_hdr10plus = None;
-                    }
-                    let sw_video_args = plan.video_args;
-
-                    // Reuse audio args from the primary encode - inputs haven't changed
-                    let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
-                    let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
-                        input_path: &item_full_path,
-                        output_path: &output_str,
-                        video_args: &sw_ref,
-                        pix_fmt: file_pix_fmt,
-                        audio_map_args: &audio_map_args,
-                        audio_codec_args: &audio_codec_args,
-                        is_image_source,
-                        threads: settings.threads,
-                        tonemap_filter,
-                        codec_family: target_codec,
-                        colour_metadata: None, // SW encode propagates from input
-                        vaapi_hevc_size: None, // SW encode doesn't need VAAPI crop fix
-                        bsf_has_size: false,
-                        // Never native DV here: native routes are software already.
-                        dovi_in_output: false,
-                        dovi_p5: false,
-                        keep_source_tag: false,
-                        legacy_vsync: ffmpeg_caps().no_fps_mode,
-                        input_video_bsf: None,
-                        subtitle_codecs: &queue[idx].probe.subtitle_codecs,
-                    });
-
-                    let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
-                    sink.batch_command(&sw_cmd);
-                    let sw_cmd_log = format!("  CMD (fallback): {sw_cmd}");
-                    sink.log(&sw_cmd_log);
-                    write_log(log_writer, &sw_cmd_log);
-
-                    // Use shared helper for progress, pause/cancel, low-priority (#6)
-                    match run_ffmpeg_with_progress(&sw_args, item_duration_secs, None, &ffmpeg_ctx)
-                        .await
-                    {
-                        Ok(r) if r.was_cancelled_all => {
-                            sink.log("  Cancelled (batch cancel during fallback)");
-                            write_log(log_writer, "  Cancelled (batch cancel during fallback)");
-                            if temp_output_file.exists() {
-                                let _ = std::fs::remove_file(&temp_output_file);
-                            }
-                            queue[idx].status = QueueItemStatus::Cancelled;
-                            sink.queue_item_updated(idx, "Cancelled");
-                            return EncodeFileResult::CancelledAll;
-                        }
-                        Ok(r) if r.was_cancelled_current => {
-                            sink.log("  Cancelled current file (during fallback)");
-                            write_log(log_writer, "  Cancelled (during fallback)");
-                            if temp_output_file.exists() {
-                                let _ = std::fs::remove_file(&temp_output_file);
-                                sink.log("  Partial output removed");
-                            }
-                            queue[idx].status = QueueItemStatus::Cancelled;
-                            sink.queue_item_updated(idx, "Cancelled");
-                            return EncodeFileResult::CancelledCurrent;
-                        }
-                        Ok(r) if r.exit_code != 0 => {
-                            sink.log("  ERROR: Software encoder also failed - stopping batch");
-                            write_log(log_writer, "  ERROR: Software encoder also failed");
-                            if temp_output_file.exists() {
-                                let _ = std::fs::remove_file(&temp_output_file);
-                            }
-                            queue[idx].status = QueueItemStatus::Failed;
-                            sink.queue_item_updated(idx, "Failed");
-                            return EncodeFileResult::FailedStopBatch;
-                        }
-                        Err(e) => {
-                            sink.log(&format!("  ERROR: Could not launch fallback: {e}"));
-                            write_log(log_writer, &format!("  ERROR: Fallback launch failed: {e}"));
-                            queue[idx].status = QueueItemStatus::Failed;
-                            sink.queue_item_updated(idx, "Failed");
-                            return EncodeFileResult::FailedStopBatch;
-                        }
-                        Ok(r) => {
-                            final_frame_count = Some(r.frame_count);
-                        } // fallback encode OK
-                    }
-                } else {
-                    sink.log("  Stopping batch due to encoder failure");
-                    write_log(log_writer, "  Batch stopped (encoder failure)");
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                    }
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::FailedStopBatch;
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
                 }
+
+                // Rebuild with software encoder; HDR10+ is decided again
+                // for it (see `fallback_sw_args`).
+                #[cfg(feature = "dovi")]
+                let mut _fallback_json: Option<tempfile::TempPath> = None;
+                #[cfg(feature = "dovi")]
+                let ff_caps = ffmpeg_caps();
+                #[cfg(feature = "dovi")]
+                let fallback_hdr10 = extracted_hdr10plus.as_ref().map(|_| FallbackHdr10Plus {
+                    can_process: caps.can_process_hdr10plus,
+                    family: file_codec_family,
+                    dovi: dovi_route_kind,
+                    caps: &ff_caps,
+                    profile: &queue[idx].probe.hdr10plus_profile,
+                });
+                #[cfg(not(feature = "dovi"))]
+                let fallback_hdr10: Option<FallbackHdr10Plus> = None;
+                let plan = fallback_sw_args(
+                    &decision,
+                    &sw_fallback,
+                    qi_str,
+                    qp_str,
+                    fallback_hdr10.as_ref(),
+                    &mut || {
+                        #[cfg(feature = "dovi")]
+                        if let Some(ref meta) = extracted_hdr10plus {
+                            let p = tempfile::Builder::new()
+                                .prefix("histv_hdr10p_")
+                                .suffix(".json")
+                                .tempfile()
+                                .map(tempfile::NamedTempFile::into_temp_path)
+                                .map_err(|e| format!("Could not create HDR10+ JSON: {e}"))?;
+                            hdr10plus_pipeline::write_x265_json(meta, &p)?;
+                            let path = p.to_string_lossy().into_owned();
+                            _fallback_json = Some(p);
+                            return Ok(path);
+                        }
+                        Err("no HDR10+ metadata".to_string())
+                    },
+                );
+                for note in &plan.notes {
+                    sink.log(note);
+                    write_log(log_writer, note);
+                }
+                // Without injection the SEIs must not be added to the
+                // fallback's output (it has B-frames).
+                #[cfg(feature = "dovi")]
+                if !plan.keep_injection {
+                    extracted_hdr10plus = None;
+                }
+                let sw_video_args = plan.video_args;
+
+                // Reuse audio args from the primary encode - inputs haven't changed
+                let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
+                let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                    input_path: &item_full_path,
+                    output_path: &output_str,
+                    video_args: &sw_ref,
+                    pix_fmt: file_pix_fmt,
+                    audio_map_args: &audio_map_args,
+                    audio_codec_args: &audio_codec_args,
+                    is_image_source,
+                    threads: settings.threads,
+                    tonemap_filter,
+                    codec_family: target_codec,
+                    colour_metadata: None, // SW encode propagates from input
+                    vaapi_hevc_size: None, // SW encode doesn't need VAAPI crop fix
+                    bsf_has_size: false,
+                    // Never native DV here: native routes are software already.
+                    dovi_in_output: false,
+                    dovi_p5: false,
+                    keep_source_tag: false,
+                    legacy_vsync: ffmpeg_caps().no_fps_mode,
+                    input_video_bsf: None,
+                    subtitle_codecs: &queue[idx].probe.subtitle_codecs,
+                });
+
+                let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
+                sink.batch_command(&sw_cmd);
+                let sw_cmd_log = format!("  CMD (fallback): {sw_cmd}");
+                sink.log(&sw_cmd_log);
+                write_log(log_writer, &sw_cmd_log);
+
+                // Use shared helper for progress, pause/cancel, low-priority (#6)
+                match run_ffmpeg_with_progress(&sw_args, item_duration_secs, None, &ffmpeg_ctx)
+                    .await
+                {
+                    Ok(r) if r.was_cancelled_all => {
+                        sink.log("  Cancelled (batch cancel during fallback)");
+                        write_log(log_writer, "  Cancelled (batch cancel during fallback)");
+                        if temp_output_file.exists() {
+                            let _ = std::fs::remove_file(&temp_output_file);
+                        }
+                        queue[idx].status = QueueItemStatus::Cancelled;
+                        sink.queue_item_updated(idx, "Cancelled");
+                        return EncodeFileResult::CancelledAll;
+                    }
+                    Ok(r) if r.was_cancelled_current => {
+                        sink.log("  Cancelled current file (during fallback)");
+                        write_log(log_writer, "  Cancelled (during fallback)");
+                        if temp_output_file.exists() {
+                            let _ = std::fs::remove_file(&temp_output_file);
+                            sink.log("  Partial output removed");
+                        }
+                        queue[idx].status = QueueItemStatus::Cancelled;
+                        sink.queue_item_updated(idx, "Cancelled");
+                        return EncodeFileResult::CancelledCurrent;
+                    }
+                    Ok(r) if r.exit_code != 0 => {
+                        sink.log("  ERROR: Software encoder also failed - stopping batch");
+                        write_log(log_writer, "  ERROR: Software encoder also failed");
+                        if temp_output_file.exists() {
+                            let _ = std::fs::remove_file(&temp_output_file);
+                        }
+                        queue[idx].status = QueueItemStatus::Failed;
+                        sink.queue_item_updated(idx, "Failed");
+                        return EncodeFileResult::FailedStopBatch;
+                    }
+                    Err(e) => {
+                        sink.log(&format!("  ERROR: Could not launch fallback: {e}"));
+                        write_log(log_writer, &format!("  ERROR: Fallback launch failed: {e}"));
+                        queue[idx].status = QueueItemStatus::Failed;
+                        sink.queue_item_updated(idx, "Failed");
+                        return EncodeFileResult::FailedStopBatch;
+                    }
+                    Ok(r) => {
+                        final_frame_count = Some(r.frame_count);
+                    } // fallback encode OK
+                }
+            } else {
+                sink.log("  Stopping batch due to encoder failure");
+                write_log(log_writer, "  Batch stopped (encoder failure)");
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
+                }
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::FailedStopBatch;
             }
         } else if exit_code != 0 {
             if batch_control.hw_fallback_offered() && *file_encoder != sw_fallback {
