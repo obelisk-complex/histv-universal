@@ -10,6 +10,7 @@ const {
   resolveEncoderFamilies,
   normaliseUiStyle,
   uiStyleOfProperty,
+  statusLabel,
 } = require('./lib.js');
 
 // ── formatBytes ────────────────────────────────────────────────
@@ -711,5 +712,19 @@ describe('app.js inline copies match lib.js', () => {
       assert.ok(a.includes(line), `app.js is missing: ${line}`);
       assert.ok(l.includes(line), `lib.js is missing: ${line}`);
     }
+  });
+});
+
+// ── statusLabel ────────────────────────────────────────────────
+
+describe('statusLabel', () => {
+  it('spells out the two metadata statuses', () => {
+    assert.equal(statusLabel('NotConverted'), 'Not converted');
+    assert.equal(statusLabel('MetadataLost'), 'Metadata lost');
+  });
+
+  it('leaves other statuses as they are', () => {
+    assert.equal(statusLabel('Done'), 'Done');
+    assert.equal(statusLabel(undefined), 'Pending');
   });
 });

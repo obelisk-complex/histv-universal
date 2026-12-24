@@ -768,6 +768,33 @@ fn print_dry_run_plan(
                 reason,
             );
         }
+
+        let sdr = args.compat || args.no_hdr;
+        let losing = probed_items
+            .iter()
+            .zip(decisions.iter())
+            .filter(|(_, d)| !matches!(d, EncodeDecision::Copy))
+            .filter(|(item, _)| {
+                let dovi = item.probe.dovi_profile.is_some_and(|p| {
+                    sdr || encoder::dovi_preflight_issue(
+                        p,
+                        &ff_caps,
+                        caps.can_process_dovi,
+                        caps.can_package_dovi_mp4,
+                    )
+                    .is_some()
+                });
+                let hdr10p = item.probe.has_hdr10plus
+                    && (sdr
+                        || encoder::hdr10plus_preflight_issue(&item.probe, video_encoder)
+                            .is_some());
+                dovi || hdr10p
+            })
+            .count();
+        let replace = matches!(args.output_mode, cli::OutputMode::Replace);
+        if let Some(line) = kept_originals_line(losing, replace, args.delete_source) {
+            eprintln!("  {yellow}{}WARNING:{reset} {line}", bold);
+        }
     }
 
     // Disk-space estimate
@@ -1183,6 +1210,21 @@ fn run_batch(
 }
 
 // ── Helper functions ───────────────────────────────────────────
+
+/// The dry-run line for files whose originals a re-encode would keep.
+fn kept_originals_line(files: usize, replace: bool, delete_source: bool) -> Option<String> {
+    let outcome = match (replace, delete_source, files) {
+        (_, _, 0) | (false, false, _) => return None,
+        (true, _, 1) => "replace mode does not convert it",
+        (true, _, _) => "replace mode does not convert them",
+        (false, true, 1) => "--delete-source keeps its original",
+        (false, true, _) => "--delete-source keeps their originals",
+    };
+    Some(format!(
+        "{files} file{} would lose Dolby Vision or HDR10+ if re-encoded: {outcome}",
+        if files == 1 { "" } else { "s" }
+    ))
+}
 
 /// The Dolby Vision warnings of the dry-run plan, one line per distinct
 /// outcome. `items` holds each Dolby Vision file's profile and whether its
@@ -1923,6 +1965,20 @@ mod tests {
         let forced = cli::CliArgs::parse_from(["histv-cli", "-e", "hevc_vulkan", "a.mkv"]);
         assert_eq!(batch_video_encoder(&forced), "hevc_vulkan");
     }
+    #[test]
+    fn dry_run_says_which_originals_are_kept() {
+        assert_eq!(
+            kept_originals_line(2, true, false).as_deref(),
+            Some("2 files would lose Dolby Vision or HDR10+ if re-encoded: replace mode does not convert them")
+        );
+        assert_eq!(
+            kept_originals_line(1, false, true).as_deref(),
+            Some("1 file would lose Dolby Vision or HDR10+ if re-encoded: --delete-source keeps its original")
+        );
+        assert_eq!(kept_originals_line(2, false, false), None);
+        assert_eq!(kept_originals_line(0, true, true), None);
+    }
+
     // ── dovi_warning_lines ─────────────────────────────────────
 
     fn range(compat: bool, preserve_hdr: bool) -> encoder::OutputRange {

@@ -47,6 +47,23 @@ Dolby Vision profile 7 also needs MP4Box (GPAC), as does any Dolby Vision file
 when ffmpeg cannot write Dolby Vision itself.
 .PP
 The plan and all messages go to standard error.
+.SS Dolby Vision and HDR10+
+A re\-encode that does not keep all of a file's Dolby Vision or HDR10+
+metadata never removes the original.
+This covers a failed or incomplete step, a missing tool, an encoder or codec
+that cannot carry the metadata, and
+.B \-\-no\-hdr
+or
+.BR \-\-compat .
+In replace mode nothing is replaced, no output is left, and the file is shown as
+.B Not converted
+and counts as failed.
+In folder and beside modes the output is written with a warning, the file is
+shown as
+.B Metadata lost
+and
+.B \-\-delete\-source
+does not delete its source.
 .SS Per\-file decision
 Bitrates are compared with the target set by
 .BR \-\-bitrate .
@@ -271,6 +288,8 @@ folder outside the inputs.
 .B \-\-delete\-source
 Delete each source after a successful encode.
 No effect in replace mode.
+A source whose Dolby Vision or HDR10+ metadata was not all kept is not
+deleted.
 .SS Behaviour
 .TP
 .B \-\-dry\-run

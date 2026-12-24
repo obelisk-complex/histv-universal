@@ -143,6 +143,13 @@ function uiStyleOfProperty(prop) {
   return classicCore.includes(prop) ? 'classic' : null;
 }
 
+// Queue status names as shown on a row.
+function statusLabel(status) {
+  if (status === 'NotConverted') return 'Not converted';
+  if (status === 'MetadataLost') return 'Metadata lost';
+  return status || 'Pending';
+}
+
 module.exports = {
   formatBytes,
   formatDuration,
@@ -154,4 +161,5 @@ module.exports = {
   resolveEncoderFamilies,
   normaliseUiStyle,
   uiStyleOfProperty,
+  statusLabel,
 };

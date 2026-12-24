@@ -47,6 +47,7 @@ Changes on this branch that the 2.x line on `main` does not have.
 - **Temporary files stay out of media libraries.** Encodes are staged in a hidden `.histv-tmp` folder beside the destination. After a crash, delete it by hand once no HISTV is running; it can hold a finished encode that could not be moved into place.
 - **Replace mode and Sonarr/Radarr.** A changed extension (for example .mkv to .mp4) makes them see the old file as missing, and they may delete the sidecar files they track. HISTV warns when such files are present. [Details](Sonarr-Radarr-Integration.md#changed-extensions-and-sidecar-files).
 - **Files in a nested output folder are never replaced.** When the output folder is inside a folder you added, or contains one, a file already there is kept, even with overwrite on, and the log says which. In the GUI, originals listed in the queue are not overwritten whatever their row's status.
+- **Originals are never removed when Dolby Vision or HDR10+ is lost.** If a file's dynamic metadata cannot be kept, or a step that keeps it fails, replace mode leaves the file as it is and shows it as "Not converted", and `--delete-source` keeps the source. See [Dolby Vision and HDR10+](#dolby-vision-and-hdr10).
 - **Every source frame is kept.** Video re-encodes no longer duplicate or drop frames, so Dolby Vision and HDR10+ metadata stays lined up with its pictures.
 - **Ubuntu's ffmpeg 6.1 works with `hevc_vaapi`,** and HEVC from VAAPI now has the right frame size instead of coming out padded or a few rows short.
 - **Animated GIF, APNG and WebP work with a forced hardware encoder.** APNG files now report their duration, which they previously failed to.
@@ -227,6 +228,17 @@ When HDR10+ cannot be kept, the log says "Static HDR10 only" with the reason, an
 Known limitation: a Dolby Vision profile 5 file converted with neither MP4Box nor an ffmpeg that can write Dolby Vision is encoded as plain HDR10. Profile 5 has no HDR10 base layer, so the result probably does not play back with correct colours. The pre-flight check, the CLI dry run and the encode log now say so for these files. Install MP4Box or use HISTV's own ffmpeg build to avoid it.
 
 The bitstream is read from disk in a stream, so memory use grows with the number of frames (a few hundred bytes of metadata each), not with file size. If a DV/HDR10+ pipeline step fails, the app falls back to the next best option and logs why.
+
+#### When metadata is lost, the original stays
+
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, an encoder or codec that cannot carry the metadata, and conversion to SDR. A stream copy keeps the metadata and is not affected.
+
+| Output mode | Result | Row status |
+|-------------|--------|------------|
+| Replace source | Nothing is replaced and no output is left. The file counts as failed. | Not converted |
+| Save to folder, Next to each source | The output is written with a warning. Delete source does not remove the original. | Metadata lost |
+
+To get a copy without the metadata, convert the file with "Save to folder" or "Next to each source".
 
 ### Precision mode
 
