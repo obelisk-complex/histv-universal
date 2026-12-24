@@ -280,7 +280,7 @@ Files on a network share (NFS, SMB, sshfs, etc.) are copied to local storage in 
 | `always` | Staged locally in waves | Staged locally in waves |
 | `never` | Encoded in place | Encoded in place |
 
-Detection is automatic. Copies go to `histv-staging` in your system temp directory; `--local-tmp <DIR>` or the `HISTV_TMP` environment variable moves them, the option taking precedence. `--dry-run` shows the staging plan when remote files are present.
+Detection is automatic. Copies go to `histv-staging` in your system temp directory; `--local-tmp <DIR>` or the `HISTV_TMP` environment variable moves them, the option taking precedence. `--dry-run` shows the staging plan when remote files are present. Local copies go in per-run `.histv-tmp-*` subfolders; a crash or power cut can leave one behind, holding a copy as large as the source. Delete it once no HISTV is running.
 
 </details>
 
