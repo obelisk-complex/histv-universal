@@ -2513,9 +2513,9 @@ async fn handle_post_encode(
                     write_log(log_writer, &format!("  {}", result.message));
                     // Replace the encoded file with the injected version
                     if injected_output.exists() {
-                        let _ = std::fs::remove_file(temp_output_file);
                         if let Err(e) = std::fs::rename(&injected_output, temp_output_file) {
                             sink.log(&format!("  WARNING: Could not rename injected file: {e}"));
+                            let _ = std::fs::remove_file(&injected_output);
                         }
                     }
                 }
