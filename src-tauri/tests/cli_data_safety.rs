@@ -1,0 +1,82 @@
+//! Run the real CLI: repeated folder runs, and what the plan announces.
+
+#![cfg(all(unix, feature = "cli"))]
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+fn video(path: &Path) {
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=d=1:r=25:s=160x120", "-c:v", "libx264"])
+        .args(["-preset", "ultrafast"])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "could not make the fixture");
+}
+
+/// Run histv-cli in `dir` with a private HOME; returns (success, stderr).
+fn cli(dir: &Path, args: &[&str]) -> (bool, String) {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .args(["-e", "libx264", "--remote", "never"])
+        .args(args)
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.success(), err)
+}
+
+#[test]
+fn a_second_folder_run_does_not_queue_the_first_runs_output() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    video(&dir.path().join("v.mkv"));
+    for run in 1..=2 {
+        let (ok, err) = cli(dir.path(), &[".", "--overwrite", "yes"]);
+        assert!(ok, "run {run}: {err}");
+        assert!(err.contains("Collected 1 file "), "run {run}: {err}");
+    }
+    // Naming a file in the output folder still queues it.
+    let (_, err) = cli(dir.path(), &["output/v.mkv", "-o", "again", "--dry-run"]);
+    assert!(err.contains("Collected 1 file "), "{err}");
+}
+
+#[test]
+fn the_plan_announces_an_unrelated_file_replace_mode_will_replace() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    video(&dir.path().join("a.mp4"));
+    std::fs::write(dir.path().join("a.mkv"), b"a different film").unwrap();
+    let line = "a.mp4: a.mkv already exists and will be replaced";
+    for (policy, announced) in [("yes", true), ("skip", false), ("ask", false)] {
+        let (_, err) = cli(
+            dir.path(),
+            &[
+                "a.mp4",
+                "--output-mode",
+                "replace",
+                "--container",
+                "mkv",
+                "--overwrite",
+                policy,
+                "--dry-run",
+            ],
+        );
+        assert_eq!(err.contains(line), announced, "{policy}: {err}");
+    }
+}

@@ -97,7 +97,11 @@ fn is_supported_extension(path: &str) -> bool {
 
 /// Iteratively collect supported files from a list of paths (files and folders).
 /// Uses a VecDeque work queue instead of recursive allocation (#13).
-fn collect_files(paths: &[String]) -> Vec<String> {
+fn collect_files(
+    paths: &[String],
+    exclude: Option<&Path>,
+    excluded: &mut Vec<std::path::PathBuf>,
+) -> Vec<String> {
     let mut result = Vec::new();
     let mut work: VecDeque<std::path::PathBuf> =
         paths.iter().map(std::path::PathBuf::from).collect();
@@ -113,8 +117,15 @@ fn collect_files(paths: &[String]) -> Vec<String> {
                         // Unfinished or undelivered encodes are not sources.
                         // Naming the folder itself still queues them.
                         Ok(ft) if ft.is_dir() => {
-                            if !crate::output_install::is_staging_dir(&entry.file_name()) {
-                                work.push_back(entry.path());
+                            if crate::output_install::is_staging_dir(&entry.file_name()) {
+                                continue;
+                            }
+                            let dir = entry.path();
+                            if exclude.is_some_and(|x| crate::output_install::is_same_file(&dir, x))
+                            {
+                                excluded.push(dir);
+                            } else {
+                                work.push_back(dir);
                             }
                         }
                         Ok(ft) if ft.is_file() => {
@@ -154,7 +165,19 @@ fn collect_files(paths: &[String]) -> Vec<String> {
 /// Returns an AddResult with the starting index and count of added items,
 /// so the frontend can probe by index range without path lookups (#1, #2).
 pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddResult {
-    let files = collect_files(paths);
+    add_paths_to_queue_excluding(queue, paths, None).0
+}
+
+/// `add_paths_to_queue`, leaving out the folder `exclude` when a folder walk
+/// comes across it (naming it, or a file in it, still queues it). Also
+/// returns the folders left out.
+pub fn add_paths_to_queue_excluding(
+    queue: &mut Vec<QueueItem>,
+    paths: &[String],
+    exclude: Option<&Path>,
+) -> (AddResult, Vec<std::path::PathBuf>) {
+    let mut excluded = Vec::new();
+    let files = collect_files(paths, exclude, &mut excluded);
 
     // Build a HashSet of existing paths for O(1) dedup lookups (#1)
     let existing: HashSet<String> = queue.iter().map(|item| item.full_path.clone()).collect();
@@ -190,10 +213,11 @@ pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddRe
         queue.push(item);
     }
 
-    AddResult {
+    let added = AddResult {
         start_index,
         count: queue.len() - start_index,
-    }
+    };
+    (added, excluded)
 }
 
 /// Remove queue items by indices (#12 - sort in place via mutable slice).
