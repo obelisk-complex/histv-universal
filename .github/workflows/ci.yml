@@ -183,7 +183,11 @@ jobs:
           sha=$(grep -A1 "pub const ${{ matrix.ffmpeg_sha }}:" src-tauri/src/ffmpeg.rs | grep -oE '[0-9a-f]{64}')
           curl -fsSL --retry 3 -o ffmpeg.zip \
             "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${{ matrix.ffmpeg_asset }}"
-          echo "${sha}  ffmpeg.zip" | shasum -a 256 -c -
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${sha}  ffmpeg.zip" | sha256sum -c -
+          else
+            echo "${sha}  ffmpeg.zip" | shasum -a 256 -c -
+          fi
           unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
           chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
