@@ -90,6 +90,8 @@ fn per_picture(stream: &[u8], nal: &[u8]) -> Vec<u8> {
 }
 
 const INTRA: &[u8] = include_bytes!("fixtures/intra_only.h265");
+/// Twelve pictures with B-frames.
+const BFRAMES: &[u8] = include_bytes!("fixtures/gop_bframes.h265");
 /// A parameter set and no pictures.
 const NO_PICTURES: &[u8] = &[0, 0, 0, 1, 0x40, 0x01];
 
@@ -102,6 +104,10 @@ fn rpu_stream() -> Vec<u8> {
 }
 
 fn hdr10plus_stream() -> Vec<u8> {
+    per_picture(INTRA, &hdr10plus_nal())
+}
+
+fn hdr10plus_nal() -> Vec<u8> {
     let meta = hdr10plus::metadata::Hdr10PlusMetadata {
         itu_t_t35_country_code: 0xB5,
         itu_t_t35_terminal_provider_code: 0x3C,
@@ -112,8 +118,7 @@ fn hdr10plus_stream() -> Vec<u8> {
         profile: "A".into(),
         ..Default::default()
     };
-    let nal = hdr10plus::hevc::encode_hdr10plus_nal(&meta, false).unwrap();
-    per_picture(INTRA, &nal)
+    hdr10plus::hevc::encode_hdr10plus_nal(&meta, false).unwrap()
 }
 
 fn fixture(name: &str, part: &str, bytes: &[u8]) {
@@ -473,4 +478,28 @@ fn replace_keeps_the_source_of_a_profile_5_copy() {
     j.item.probe.video_bitrate_bps = 1_000_000.0;
     j.item.probe.audio_streams.clear();
     j.assert_not_converted(false, "profile 5 sample entry");
+}
+
+// ── Picture order ───────────────────────────────────────────────
+
+/// Raw HEVC carries no timestamps, so reordered pictures cannot be remuxed.
+#[test]
+fn replace_keeps_the_source_when_the_encode_has_b_frames() {
+    fixture(
+        "STUBSRC-bf",
+        "source",
+        &per_picture(BFRAMES, &hdr10plus_nal()),
+    );
+    fixture("STUBSRC-bf", "encoded", BFRAMES);
+    let mut j = job("STUBSRC-bf", Meta::Hdr10Plus, "replace", "hevc_nvenc");
+    j.assert_not_converted(false, "B-frames");
+}
+
+#[test]
+fn hdr10plus_is_encoded_without_b_frames() {
+    fixture("STUBSRC-nobf", "source", &hdr10plus_stream());
+    let mut j = job("STUBSRC-nobf", Meta::Hdr10Plus, "replace", "hevc_nvenc");
+    j.run(false);
+    let args = std::fs::read_to_string(root().join("STUBSRC-nobf.args")).unwrap();
+    assert!(args.contains("-bf 0"), "{args}");
 }

@@ -809,6 +809,67 @@ pub fn preflight_scan(queue: &[QueueItem]) -> Vec<PreflightWarning> {
     warnings
 }
 
+/// Whether the output keeps HDR, as the user's settings decide it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputRange {
+    /// Compatibility mode: H.264/MP4 SDR.
+    pub compat: bool,
+    /// HDR preservation is on (the "Preserve HDR" setting, no `--no-hdr`).
+    pub preserve_hdr: bool,
+}
+
+impl OutputRange {
+    /// Whether HDR sources are converted to SDR.
+    pub fn is_sdr(self) -> bool {
+        self.compat || !self.preserve_hdr
+    }
+}
+
+/// In replace mode, and with delete source, a re-encode that loses Dolby
+/// Vision or HDR10+ keeps the original. Say so on the pre-flight rows, and add
+/// the rows SDR output would otherwise not get.
+pub fn mark_kept_originals(
+    warnings: &mut Vec<PreflightWarning>,
+    queue: &[QueueItem],
+    out: OutputRange,
+    settings: &BatchSettings,
+) {
+    let outcome = match settings.output_mode.as_str() {
+        "replace" => "not replaced if re-encoded",
+        _ if settings.delete_source => "original kept if re-encoded",
+        _ => return,
+    };
+    if out.is_sdr() {
+        for item in queue {
+            if item.status != QueueItemStatus::Pending {
+                continue;
+            }
+            let dv = item
+                .probe
+                .dovi_profile
+                .map(|p| format!("Dolby Vision Profile {p}"));
+            let hdr10p = item.probe.has_hdr10plus.then(|| "HDR10+".to_string());
+            for source_type in dv.into_iter().chain(hdr10p) {
+                let listed = warnings
+                    .iter()
+                    .any(|w| w.file_name == item.file_name && w.source_type == source_type);
+                if !listed {
+                    warnings.push(PreflightWarning {
+                        file_name: item.file_name.clone(),
+                        source_type,
+                        best_possible: "Full dynamic metadata preservation".to_string(),
+                        actual_outcome: "SDR conversion".to_string(),
+                        missing_tool: None,
+                    });
+                }
+            }
+        }
+    }
+    for w in warnings {
+        w.actual_outcome = format!("{}, {outcome}", w.actual_outcome);
+    }
+}
+
 /// Typed deserialization target for the frontend's `startBatch` JSON payload.
 ///
 /// Field names use `camelCase` to match the frontend keys.  Each field has a
@@ -1126,6 +1187,9 @@ async fn handle_post_encode(
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
+                    if result.order_unverified {
+                        loss.dovi("Dolby Vision frame order unverified");
+                    }
                     swap_in_dv_output(&dv_staging, temp_output_file, loss, sink);
                 }
                 Ok(result) => {
@@ -1948,7 +2012,7 @@ async fn encode_single_file(
             .await
         {
             Ok(meta) => {
-                if meta.encode_failures > 0 {
+                if meta.encode_failures > 0 || meta.order_unverified {
                     loss.hdr10plus("HDR10+ extraction incomplete (HDR10+ lines in the log)");
                 }
                 Some(meta)
@@ -2158,6 +2222,15 @@ async fn encode_single_file(
     } else {
         sink.log(&mode_desc);
         write_log(log_writer, &mode_desc);
+    }
+
+    // The injector remuxes raw HEVC, which cannot time reordered pictures,
+    // so the encoder must not use B-frames. After the precision probe, which
+    // can rebuild the arguments.
+    #[cfg(feature = "dovi")]
+    if extracted_hdr10plus.is_some() {
+        sink.log("  HDR10+: B-frames off for metadata injection");
+        video_args.extend(["-bf".to_string(), "0".to_string()]);
     }
 
     // Build audio args (skipped for image sources like GIF)
@@ -2529,6 +2602,11 @@ async fn encode_single_file(
                         sw_video_args = vec!["-c:v".into(), sw_fallback.clone()];
                         sw_video_args.extend(cqp_flags(&sw_fallback, qi_str, qp_str));
                     }
+                }
+
+                #[cfg(feature = "dovi")]
+                if extracted_hdr10plus.is_some() {
+                    sw_video_args.extend(["-bf".to_string(), "0".to_string()]);
                 }
 
                 // Reuse audio args from the primary encode - inputs haven't changed
@@ -4561,6 +4639,65 @@ mod tests {
     // ══════════════════════════════════════════════════════════════
 
     #[cfg(feature = "dovi")]
+    #[test]
+    fn preflight_says_which_originals_are_kept() {
+        let mut item = crate::test_helpers::make_queue_item(
+            "a.mkv",
+            QueueItemStatus::Pending,
+            crate::test_helpers::synthetic_probe("hevc", 10.0, 60.0, true),
+        );
+        item.probe.has_hdr10plus = true;
+        let queue = vec![item];
+        let row = || PreflightWarning {
+            file_name: "a.mkv".into(),
+            source_type: "Dolby Vision Profile 8".into(),
+            best_possible: "Full DV preservation".into(),
+            actual_outcome: "HDR10 fallback (DV tools not found)".into(),
+            missing_tool: Some("MP4Box".into()),
+        };
+        let out = OutputRange {
+            compat: false,
+            preserve_hdr: true,
+        };
+        let outcome = |mode: &str, delete_source: bool| {
+            let mut settings = BatchRequest::deserialize(serde_json::json!({}))
+                .unwrap()
+                .into_batch_settings();
+            settings.output_mode = mode.into();
+            settings.delete_source = delete_source;
+            let mut warnings = vec![row()];
+            mark_kept_originals(&mut warnings, &queue, out, &settings);
+            warnings.remove(0).actual_outcome
+        };
+        assert_eq!(
+            outcome("replace", false),
+            "HDR10 fallback (DV tools not found), not replaced if re-encoded"
+        );
+        assert_eq!(
+            outcome("folder", true),
+            "HDR10 fallback (DV tools not found), original kept if re-encoded"
+        );
+        assert_eq!(
+            outcome("folder", false),
+            "HDR10 fallback (DV tools not found)"
+        );
+
+        let mut settings = BatchRequest::deserialize(serde_json::json!({}))
+            .unwrap()
+            .into_batch_settings();
+        settings.output_mode = "replace".into();
+        let mut warnings = Vec::new();
+        let sdr = OutputRange {
+            compat: true,
+            preserve_hdr: true,
+        };
+        mark_kept_originals(&mut warnings, &queue, sdr, &settings);
+        assert_eq!(
+            warnings[0].actual_outcome,
+            "SDR conversion, not replaced if re-encoded"
+        );
+    }
+
     #[test]
     fn failed_dv_swap_keeps_the_hdr10_encode() {
         let dir = tempfile::tempdir().unwrap();

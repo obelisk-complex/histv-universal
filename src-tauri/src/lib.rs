@@ -562,9 +562,17 @@ mod gui_commands {
     #[tauri::command]
     pub async fn preflight_check(
         state: tauri::State<'_, Arc<AppState>>,
+        settings: encoder::BatchRequest,
     ) -> Result<Vec<encoder::PreflightWarning>, String> {
+        let settings = settings.into_batch_settings();
         let q = state.queue.read().await;
-        Ok(encoder::preflight_scan(&q))
+        let out = encoder::OutputRange {
+            compat: settings.compatibility_mode,
+            preserve_hdr: settings.pix_fmt == "p010le",
+        };
+        let mut warnings = encoder::preflight_scan(&q);
+        encoder::mark_kept_originals(&mut warnings, &q, out, &settings);
+        Ok(warnings)
     }
 
     #[tauri::command]

@@ -2289,6 +2289,34 @@
       queueSummary.textContent = `(${total} - ${parts.join(', ')})`;
     }
 
+    // The settings sent with `start_batch` and `preflight_check`.
+    function batchSettings() {
+      return {
+        outputFolder: txtOutputFolder.value,
+        outputMode: getOutputMode(),
+        outputContainer: 'auto',
+        targetBitrate: parseFloat(numBitrate.value) || 4,
+        peakMultiplier: getCurrentPeakMultiplier(),
+        qpI: parseInt(numQpI.value, 10) || 20,
+        qpP: parseInt(numQpP.value, 10) || 22,
+        crf: parseInt(numCrf.value, 10) || 20,
+        rateControlMode: getCurrentRcMode(),
+        pixFmt: chkHdr.checked ? 'p010le' : 'yuv420p',
+        precisionMode: chkPrecision.checked,
+        compatibilityMode: chkCompat.checked,
+        preserveAv1: chkPreserveAv1.checked,
+        threads: parseInt(numThreads.value, 10) || 0,
+        lowPriority: chkLowPriority.checked,
+        overwrite: chkOverwrite.checked,
+        deleteSource: chkDeleteSource.checked,
+        saveLog: chkSaveLog.checked,
+        showToast: chkToast.checked,
+        postAction: selPostAction.value,
+        postCountdown: parseInt(numCountdown.value, 10) || 0,
+        forceLocal: chkForceLocal.checked,
+      };
+    }
+
     // ── Start batch (§10.1) ──
     async function startBatch(skipDeleteConfirm = false, skipPreflight = false) {
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
@@ -2299,7 +2327,7 @@
       // Pre-flight DV/HDR10+ check
       if (!skipPreflight) {
         try {
-          const warnings = await invoke('preflight_check');
+          const warnings = await invoke('preflight_check', { settings: batchSettings() });
           if (warnings && warnings.length > 0) {
             const action = await showPreflightModal(warnings);
             if (action === 'cancel') return;
@@ -2309,8 +2337,8 @@
                 await invoke('download_mp4box');
                 appendLog('[preflight] MP4Box installed - starting encode');
                 // Re-run preflight; if clear, fall through to start
-                const recheck = await invoke('preflight_check');
-                if (recheck && recheck.length > 0) {
+                const recheck = await invoke('preflight_check', { settings: batchSettings() });
+                if (recheck && recheck.some(w => w.missingTool)) {
                   appendLog('[preflight] Warning: some files still affected after download');
                 }
               } catch (e) {
@@ -2354,32 +2382,7 @@
 
     async function doStartBatch() {
       try {
-        await invoke('start_batch', {
-          settings: {
-            outputFolder: txtOutputFolder.value,
-            outputMode: getOutputMode(),
-            outputContainer: 'auto',
-            targetBitrate: parseFloat(numBitrate.value) || 4,
-            peakMultiplier: getCurrentPeakMultiplier(),
-            qpI: parseInt(numQpI.value, 10) || 20,
-            qpP: parseInt(numQpP.value, 10) || 22,
-            crf: parseInt(numCrf.value, 10) || 20,
-            rateControlMode: getCurrentRcMode(),
-            pixFmt: chkHdr.checked ? 'p010le' : 'yuv420p',
-            precisionMode: chkPrecision.checked,
-            compatibilityMode: chkCompat.checked,
-            preserveAv1: chkPreserveAv1.checked,
-            threads: parseInt(numThreads.value, 10) || 0,
-            lowPriority: chkLowPriority.checked,
-            overwrite: chkOverwrite.checked,
-            deleteSource: chkDeleteSource.checked,
-            saveLog: chkSaveLog.checked,
-            showToast: chkToast.checked,
-            postAction: selPostAction.value,
-            postCountdown: parseInt(numCountdown.value, 10) || 0,
-            forceLocal: chkForceLocal.checked,
-          }
-        });
+        await invoke('start_batch', { settings: batchSettings() });
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
