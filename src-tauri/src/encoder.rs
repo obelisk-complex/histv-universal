@@ -978,6 +978,22 @@ struct WaveWork {
     total_waves: u32,
 }
 
+/// Move the Dolby Vision MP4 over the HDR10 encode. A failed rename leaves
+/// that encode in place.
+#[cfg(feature = "dovi")]
+fn swap_in_dv_output(
+    dv_staging: &std::path::Path,
+    temp_output_file: &std::path::Path,
+    sink: &dyn EventSink,
+) {
+    if let Err(e) = std::fs::rename(dv_staging, temp_output_file) {
+        sink.log(&format!(
+            "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
+        ));
+        let _ = std::fs::remove_file(dv_staging);
+    }
+}
+
 /// Post-encode processing: DV/HDR10+ metadata injection, size check, MKV tag
 /// patching, and source replacement/deletion.
 ///
@@ -1028,18 +1044,7 @@ async fn handle_post_encode(
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
-                    // Swap: remove the non-DV encode, put the DV MP4 in its place
-                    let _ = std::fs::remove_file(temp_output_file);
-                    if let Err(e) = std::fs::rename(&dv_staging, temp_output_file) {
-                        sink.log(&format!("  WARNING: Could not rename DV output: {e}"));
-                        // Try copy as fallback (cross-filesystem)
-                        if let Err(copy_err) = std::fs::copy(&dv_staging, temp_output_file) {
-                            sink.log(&format!(
-                                "  WARNING: DV output copy also failed: {copy_err}"
-                            ));
-                        }
-                        let _ = std::fs::remove_file(&dv_staging);
-                    }
+                    swap_in_dv_output(&dv_staging, temp_output_file, sink);
                 }
                 Ok(result) => {
                     // MP4Box failed — fall through with original encode (HDR10 fallback)
@@ -1250,6 +1255,7 @@ async fn handle_post_encode(
                 item_duration_secs,
                 audio_total_bps,
                 frames,
+                false,
             ) {
                 Ok((n, bps)) if n > 0 => {
                     let mbps = bps as f64 / 1_000_000.0;
@@ -1333,6 +1339,25 @@ async fn handle_post_encode(
     }
 }
 
+/// True when both paths name the same existing file, including through a
+/// symlink, a hard link or another spelling of the same folder.
+fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            return x == y;
+        }
+    }
+    a == b
+}
+
 /// Encode a single file from the queue. Handles field extraction, MKV tag
 /// repair, encode decision, DV/HDR10+ metadata extraction, FFmpeg arg
 /// assembly, precision mode CRF probe, two-pass or single-pass encode,
@@ -1356,6 +1381,7 @@ async fn encode_single_file(
     sink: &dyn EventSink,
     batch_control: &dyn BatchControl,
     batch_stderr_log: Option<SharedStderrLog>,
+    sources: &[String],
 ) -> EncodeFileResult {
     // Extract read-only data from the queue item. Cloning individual
     // fields avoids a full QueueItem clone (which includes audio_streams
@@ -1557,6 +1583,34 @@ async fn encode_single_file(
         sink.log("  HDR → SDR: tonemapping with Hable curve");
     }
 
+    // Never write over a queued source, whatever the overwrite answer.
+    // `sources` holds the paths from before staging, and the destination is
+    // where the output finally lands, not the staged copy of it.
+    let source_dir = std::path::Path::new(&sources[idx])
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let destination = match settings.output_mode.as_str() {
+        "replace" => source_dir.to_path_buf(),
+        "beside" => source_dir.join("output"),
+        _ => std::path::PathBuf::from(&settings.output_folder),
+    }
+    .join(format!("{}.{}", item_base_name, ext));
+    let over_source = sources.iter().enumerate().any(|(i, source)| {
+        // Replace mode replacing its own source is the point of the mode.
+        !(is_replace_mode && i == idx) && is_same_file(&destination, std::path::Path::new(source))
+    });
+    if over_source {
+        let msg = format!(
+            "  ERROR: The output {} would replace a source file. Choose a different output folder.",
+            destination.display()
+        );
+        sink.log(&msg);
+        write_log(log_writer, &msg);
+        queue[idx].status = QueueItemStatus::Failed;
+        sink.queue_item_updated(idx, "Failed");
+        return EncodeFileResult::Failed;
+    }
+
     // Overwrite check - in replace mode, we're replacing the source so
     // no overwrite prompt is needed. In other modes, check the final output.
     if !is_replace_mode && output_file.exists() && !batch_control.overwrite_always() {
@@ -1588,6 +1642,7 @@ async fn encode_single_file(
         &item_full_path,
         item_duration_secs,
         &queue[idx].probe.audio_streams,
+        false,
     ) {
         let corrected_mbps = bps as f64 / 1_000_000.0;
         if (corrected_mbps - item_video_bitrate_mbps).abs() > 0.1 {
@@ -2413,6 +2468,8 @@ pub async fn run_encode_loop(
         .collect();
 
     let total = pending_indices.len();
+    // Taken before staging rewrites any path.
+    let sources: Vec<String> = queue.iter().map(|item| item.full_path.clone()).collect();
     let mut done_count: u32 = 0;
     let mut fail_count: u32 = 0;
     let mut skip_count: u32 = 0;
@@ -2645,6 +2702,7 @@ pub async fn run_encode_loop(
                 sink,
                 batch_control,
                 batch_stderr_log.clone(),
+                &sources,
             )
             .await;
 
@@ -4151,6 +4209,18 @@ mod tests {
     // ══════════════════════════════════════════════════════════════
     //  1. decide_encode_strategy
     // ══════════════════════════════════════════════════════════════
+
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn failed_dv_swap_keeps_the_hdr10_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let encode = dir.path().join("a.histv-tmp.mp4");
+        std::fs::write(&encode, b"hdr10 encode").unwrap();
+        // No staged file, so the rename over the encode fails.
+        let sink = crate::test_helpers::CapturingSink::new();
+        swap_in_dv_output(&dir.path().join("missing.mp4"), &encode, &sink);
+        assert_eq!(std::fs::read(&encode).unwrap(), b"hdr10 encode");
+    }
 
     #[test]
     fn test_decide_strategy_copy_below_threshold() {

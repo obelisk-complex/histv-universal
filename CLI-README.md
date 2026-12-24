@@ -167,7 +167,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dry-run` | | Show the plan without encoding anything |
+| `--dry-run` | | Show the plan without encoding anything. With `--repair-tags` or `--deep-repair`, list what would be repaired without writing |
 | `--repair-tags` | | Fix stale MKV stream statistics tags on the input files, then exit. No encoding. |
 | `--deep-repair` | | Like `--repair-tags` but scans every packet for exact byte and frame counts. Slower, more accurate. |
 | `--fallback <POLICY>` | `ask` | If GPU encoding fails: `ask`, `yes` (auto-retry with software), `no` |

@@ -393,6 +393,7 @@ mod gui_commands {
                             &file_path,
                             pr.duration_secs,
                             &pr.audio_streams,
+                            false,
                         );
                         q[index].probe = pr.clone();
                         q[index].status = QueueItemStatus::Pending;
@@ -445,7 +446,7 @@ mod gui_commands {
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
             sink.log(&format!("[repair] ({}/{}) {}", i + 1, total, fname));
 
-            match crate::mkv_tags::repair_file_tags(path, &sink).await {
+            match crate::mkv_tags::repair_file_tags(path, false, &sink).await {
                 Ok((n, bps)) if n > 0 => {
                     let mbps = bps as f64 / 1_000_000.0;
                     sink.log(&format!(
@@ -514,7 +515,7 @@ mod gui_commands {
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
             sink.log(&format!("[deep-repair] ({}/{}) {}", i + 1, total, fname));
 
-            match crate::mkv_tags::deep_repair(path, &sink).await {
+            match crate::mkv_tags::deep_repair(path, false, &sink).await {
                 Ok((n, bps)) if n > 0 => {
                     let mbps = bps as f64 / 1_000_000.0;
                     sink.log(&format!(
