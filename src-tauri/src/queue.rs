@@ -107,6 +107,15 @@ fn video_stems(dir: &Path) -> HashSet<std::ffi::OsString> {
         .collect()
 }
 
+/// Whether a folder's name is that of Beside mode's `output` folder.
+fn is_output_folder_name(name: &std::ffi::OsStr, ignore_case: bool) -> bool {
+    name == "output" || (ignore_case && name.eq_ignore_ascii_case("output"))
+}
+
+/// Windows and macOS filesystems ignore case by default, so Beside mode
+/// writes into an existing `Output` folder.
+const FOLDER_NAMES_IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 /// Earlier encodes a folder walk leaves out. Naming the folder or the file
 /// still queues it.
 #[derive(Clone, Copy)]
@@ -122,7 +131,9 @@ impl WalkSkip<'_> {
     /// Stems that mark a file in the walked folder `dir` as an earlier encode:
     /// those of the videos directly above this run's own output location.
     fn earlier_stems(self, dir: &Path) -> HashSet<std::ffi::OsString> {
-        let own_output = dir.file_name() == Some("output".as_ref())
+        let own_output = dir
+            .file_name()
+            .is_some_and(|n| is_output_folder_name(n, FOLDER_NAMES_IGNORE_CASE))
             && match self {
                 Self::Nothing => false,
                 Self::Folder(out) => {
@@ -329,6 +340,14 @@ pub fn move_item(queue: &mut Vec<QueueItem>, from: usize, to: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_folder_name_ignores_case_only_where_the_filesystem_does() {
+        let is = |n: &str, ignore| is_output_folder_name(n.as_ref(), ignore);
+        assert!(is("Output", true) && is("OUTPUT", true) && is("output", true));
+        assert!(is("output", false) && !is("Output", false));
+        assert!(!is("outputs", true));
+    }
 
     fn make_item(name: &str, status: QueueItemStatus) -> QueueItem {
         QueueItem {

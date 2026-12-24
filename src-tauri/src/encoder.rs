@@ -1,9 +1,10 @@
-#[cfg(feature = "dovi")]
 use crate::dovi_pipeline;
 use crate::events::{BatchControl, EventSink};
 use crate::ffmpeg as ffbin;
 #[cfg(feature = "dovi")]
 use crate::hdr10plus_pipeline;
+#[cfg(feature = "dovi")]
+use crate::output_install::{is_same_file, may_be_same_file};
 use crate::queue::{QueueItem, QueueItemStatus};
 use crate::staging::{StagingContext, WaveItem};
 use serde::{Deserialize, Serialize};
@@ -986,7 +987,7 @@ fn swap_in_dv_output(
     temp_output_file: &std::path::Path,
     sink: &dyn EventSink,
 ) {
-    if let Err(e) = std::fs::rename(dv_staging, temp_output_file) {
+    if let Err(e) = crate::output_install::install(dv_staging, temp_output_file) {
         sink.log(&format!(
             "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
         ));
@@ -1086,9 +1087,11 @@ async fn handle_post_encode(
                     write_log(log_writer, &format!("  {}", result.message));
                     // Replace the encoded file with the injected version
                     if injected_output.exists() {
-                        let _ = std::fs::remove_file(temp_output_file);
-                        if let Err(e) = std::fs::rename(&injected_output, temp_output_file) {
+                        if let Err(e) =
+                            crate::output_install::install(&injected_output, temp_output_file)
+                        {
                             sink.log(&format!("  WARNING: Could not rename injected file: {e}"));
+                            let _ = std::fs::remove_file(&injected_output);
                         }
                     }
                 }
@@ -1295,7 +1298,7 @@ async fn handle_post_encode(
         let source = std::path::Path::new(item_full_path);
         let backup =
             (is_replace_mode && !deliver_later).then(|| crate::output_install::backup_path(source));
-        let backup = backup.filter(|b| match std::fs::rename(source, b) {
+        let backup = backup.filter(|b| match crate::output_install::install(source, b) {
             Ok(_) => true,
             Err(e) => {
                 let warn = format!("  WARNING: Could not back up source for replacement: {e}");
@@ -1305,9 +1308,9 @@ async fn handle_post_encode(
             }
         });
 
-        if let Err(e) = std::fs::rename(temp_output_file, output_file) {
+        if let Err(e) = crate::output_install::install(temp_output_file, output_file) {
             if let Some(ref b) = backup {
-                if let Err(re) = std::fs::rename(b, source) {
+                if let Err(re) = crate::output_install::restore_source(b, source) {
                     let msg = format!(
                         "  ERROR: Could not put the source back ({re}). The original is at {}",
                         b.display()
@@ -1416,23 +1419,15 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// True when both paths name the same existing file, including through a
-/// symlink, a hard link or another spelling of the same folder.
-fn is_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return x.dev() == y.dev() && x.ino() == y.ino();
-        }
+/// How an output is matched against its own source. In Replace mode a match
+/// permits writing over it unasked, so it must be certain; otherwise a match
+/// protects the source, so doubt counts.
+fn own_source_test(replace_mode: bool) -> fn(&std::path::Path, &std::path::Path) -> bool {
+    if replace_mode {
+        is_same_file
+    } else {
+        may_be_same_file
     }
-    #[cfg(not(unix))]
-    {
-        if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            return x == y;
-        }
-    }
-    a == b
 }
 
 /// Encode a single file from the queue. Handles field extraction, MKV tag
@@ -1618,30 +1613,10 @@ async fn encode_single_file(
         }
     }
     let temp_output_file = crate::output_install::staged_output_path(&output_file);
-    // On Windows, prepend the extended-length path prefix when the path
-    // exceeds 240 characters to avoid MAX_PATH (260) failures.
-    #[cfg(target_os = "windows")]
-    let output_str = {
-        let raw = temp_output_file.to_string_lossy();
-        if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
-            format!("\\\\?\\{}", raw)
-        } else {
-            raw.to_string()
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
+    // Plain paths: ffmpeg adds the Windows long-path prefix itself, and a
+    // hand-added one breaks UNC, relative and forward-slash paths.
     let output_str = temp_output_file.to_string_lossy().to_string();
 
-    #[cfg(target_os = "windows")]
-    let final_output_str = {
-        let raw = output_file.to_string_lossy();
-        if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
-            format!("\\\\?\\{}", raw)
-        } else {
-            raw.to_string()
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
     let final_output_str = output_file.to_string_lossy().to_string();
 
     let log_msg = format!("[{}/{}] {}", file_counter, total, item_file_name);
@@ -1654,12 +1629,16 @@ async fn encode_single_file(
 
     // Never write over a queued source, or the only copy of a removed one,
     // whatever the overwrite answer.
-    let own_source = is_same_file(&destination, std::path::Path::new(&sources[idx]));
+    let own_source =
+        own_source_test(is_replace_mode)(&destination, std::path::Path::new(&sources[idx]));
     let over_source = sources.iter().enumerate().any(|(i, source)| {
         // Replace mode replacing its own source is the point of the mode.
-        !(is_replace_mode && i == idx) && is_same_file(&destination, std::path::Path::new(source))
+        !(is_replace_mode && i == idx)
+            && may_be_same_file(&destination, std::path::Path::new(source))
     });
-    let over_sole_copy = sole_copies.iter().any(|p| is_same_file(&destination, p));
+    let over_sole_copy = sole_copies
+        .iter()
+        .any(|p| may_be_same_file(&destination, p));
     if over_source || over_sole_copy {
         let msg = if over_source {
             format!(
@@ -2554,12 +2533,12 @@ async fn deliver_staged_output(
         return Delivery::Failed;
     }
     if dest.exists() {
-        let own_source = is_same_file(dest, source);
+        let own_source = own_source_test(is_replace)(dest, source);
         let refused = (own_source && !is_replace)
             || other_sources
                 .iter()
-                .any(|s| is_same_file(dest, std::path::Path::new(s.as_str())))
-            || sole_copies.iter().any(|p| is_same_file(dest, p));
+                .any(|s| may_be_same_file(dest, std::path::Path::new(s.as_str())))
+            || sole_copies.iter().any(|p| may_be_same_file(dest, p));
         if refused {
             sink.log(&format!(
                 "  ERROR: Not copied back: {} is a source, or the only copy of one",
@@ -2608,10 +2587,10 @@ async fn deliver_staged_output(
         tokio::fs::copy(local_output, &partial).await?;
         crate::output_install::check_still_absent(dest, dest_existed)?;
         let backup = crate::output_install::backup_path(source);
-        let backed_up = is_replace && std::fs::rename(source, &backup).is_ok();
-        if let Err(e) = std::fs::rename(&partial, dest) {
+        let backed_up = is_replace && crate::output_install::install(source, &backup).is_ok();
+        if let Err(e) = crate::output_install::install(&partial, dest) {
             if backed_up {
-                if let Err(re) = std::fs::rename(&backup, source) {
+                if let Err(re) = crate::output_install::restore_source(&backup, source) {
                     sink.log(&format!(
                         "  ERROR: Could not put the source back ({re}). The original is at {}",
                         backup.display()
@@ -2998,7 +2977,7 @@ async fn run_encode_loop_impl(
                 EncodeFileResult::Done => {
                     done_count += 1;
                     let source = std::path::Path::new(&sources[idx]);
-                    if source_was_replaced(source, &destination) {
+                    if !source.exists() || may_be_same_file(source, &destination) {
                         sole_copies.push(destination);
                     }
                 }
@@ -3043,7 +3022,7 @@ async fn run_encode_loop_impl(
                 let status = match delivery {
                     Delivery::Delivered => {
                         done_count += 1;
-                        if source_was_replaced(source, &destination) {
+                        if !source.exists() || may_be_same_file(source, &destination) {
                             sole_copies.push(destination);
                         }
                         QueueItemStatus::Done
