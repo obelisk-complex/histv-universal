@@ -291,12 +291,16 @@ pub fn remove_items(queue: &mut Vec<QueueItem>, indices: &mut [usize]) {
     }
 }
 
-/// The files of the rows a batch does not encode (every row that is not
-/// Pending). They are still originals that no output may replace.
-pub fn originals_outside_batch(queue: &[QueueItem]) -> Vec<std::path::PathBuf> {
+/// The files of the rows a batch does not encode: those it did not start
+/// with, `batch` being the paths it did. They are still originals that no
+/// output may replace.
+pub fn originals_outside_batch(
+    queue: &[QueueItem],
+    batch: &HashSet<String>,
+) -> Vec<std::path::PathBuf> {
     queue
         .iter()
-        .filter(|item| item.status != QueueItemStatus::Pending)
+        .filter(|item| !batch.contains(&item.full_path))
         .map(|item| std::path::PathBuf::from(&item.full_path))
         .collect()
 }
@@ -693,7 +697,8 @@ mod tests {
     #[test]
     fn every_row_outside_the_batch_stays_an_original() {
         let queue = vec![
-            make_item("pending", QueueItemStatus::Pending),
+            make_item("batch", QueueItemStatus::Pending),
+            make_item("added-since", QueueItemStatus::Pending),
             make_item("failed", QueueItemStatus::Failed),
             make_item("skipped", QueueItemStatus::Skipped),
         ];
@@ -701,7 +706,8 @@ mod tests {
             .iter()
             .map(|i| std::path::PathBuf::from(&i.full_path))
             .collect();
-        assert_eq!(originals_outside_batch(&queue), paths);
+        let batch = HashSet::from([queue[0].full_path.clone()]);
+        assert_eq!(originals_outside_batch(&queue, &batch), paths);
     }
 
     #[test]

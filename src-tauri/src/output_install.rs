@@ -617,11 +617,21 @@ pub fn check_still_absent(dest: &Path, dest_existed: bool) -> std::io::Result<()
 }
 
 /// Deliver a finished local encode to `dest` (for example a network share):
-/// copy it beside `dest`, then install it (see `check_still_absent`). On
-/// error nothing is left at the destination and the local file is kept.
-pub async fn deliver(local: &Path, dest: &Path, dest_existed: bool) -> std::io::Result<()> {
+/// copy it beside `dest`, then install it (see `check_still_absent`). After
+/// the copy, which can be long, `refusal` may still give a reason not to
+/// install. On error nothing is left at the destination and the local file
+/// is kept.
+pub async fn deliver(
+    local: &Path,
+    dest: &Path,
+    dest_existed: bool,
+    refusal: &(dyn Fn() -> Option<String> + Sync),
+) -> std::io::Result<()> {
     let staged = copy_beside(local, dest).await?;
     check_still_absent(dest, dest_existed)?;
+    if let Some(why) = refusal() {
+        return Err(std::io::Error::other(why));
+    }
     install(staged.path(), dest)
 }
 
@@ -1081,7 +1091,7 @@ mod tests {
         let dest = remote.join("movie.mkv");
         std::fs::write(&dest, b"older").unwrap();
 
-        deliver(&local, &dest, true).await.unwrap();
+        deliver(&local, &dest, true, &|| None).await.unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"encoded");
         assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 1);
         assert!(local.exists());
@@ -1089,7 +1099,7 @@ mod tests {
         // Destination folder gone: the error is reported, the local file
         // is kept and nothing is written.
         let gone = dir.path().join("gone").join("movie.mkv");
-        assert!(deliver(&local, &gone, false).await.is_err());
+        assert!(deliver(&local, &gone, false, &|| None).await.is_err());
         assert!(local.exists());
         assert!(!dir.path().join("gone").exists());
     }
@@ -1105,7 +1115,7 @@ mod tests {
         // Absent when checked, written by someone else since.
         std::fs::write(&dest, b"newcomer").unwrap();
 
-        let err = deliver(&local, &dest, false).await.unwrap_err();
+        let err = deliver(&local, &dest, false, &|| None).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&dest).unwrap(), b"newcomer");
         assert_eq!(std::fs::read_dir(&remote).unwrap().count(), 1);

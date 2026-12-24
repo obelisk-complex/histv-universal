@@ -62,6 +62,35 @@ pub struct AppState {
     pub themes: RwLock<Vec<Theme>>,
 }
 
+impl AppState {
+    /// Add files and folders to the queue, during a batch too.
+    pub async fn add_paths(&self, paths: &[String]) -> AddResult {
+        let mut q = self.queue.write().await;
+        let mut folders = self.input_folders.write().await;
+        queue::record_input_folders(&mut folders, q.is_empty(), paths);
+        queue::add_paths_to_queue(&mut q, paths)
+    }
+
+    /// `BatchControl::keeps` against the folders added so far.
+    pub async fn folder_keeps(&self, path: &std::path::Path) -> bool {
+        let folders = self.input_folders.read().await.clone();
+        output_install::in_input_folder(path, &folders)
+    }
+
+    /// `BatchControl::holds_original` against the queue as it is now, for a
+    /// batch that started with the paths in `batch`.
+    pub async fn holds_original(
+        &self,
+        path: &std::path::Path,
+        batch: &std::collections::HashSet<String>,
+    ) -> bool {
+        let originals = queue::originals_outside_batch(&self.queue.read().await, batch);
+        originals
+            .iter()
+            .any(|o| output_install::may_be_same_file(path, o))
+    }
+}
+
 // ── Tauri commands ──────────────────────────────────────────────
 //
 // All commands below are GUI-only and gated behind the custom-protocol feature.
@@ -223,11 +252,7 @@ mod gui_commands {
         state: tauri::State<'_, Arc<AppState>>,
         paths: Vec<String>,
     ) -> Result<AddResult, String> {
-        let mut q = state.queue.write().await;
-        let mut folders = state.input_folders.write().await;
-        queue::record_input_folders(&mut folders, q.is_empty(), &paths);
-        let result = queue::add_paths_to_queue(&mut q, &paths);
-        Ok(result)
+        Ok(state.add_paths(&paths).await)
     }
 
     #[tauri::command]
@@ -646,8 +671,7 @@ mod gui_commands {
         let batch_ctrl = Arc::new(tauri_batch_control::GuiBatchControl::new(
             state_arc.clone(),
             app.clone(),
-            state_arc.input_folders.read().await.clone(),
-            queue::originals_outside_batch(&state_arc.queue.read().await),
+            pending_items.iter().map(|i| i.full_path.clone()).collect(),
         ));
 
         // Build wave plan for remote file staging.
@@ -1069,5 +1093,44 @@ mod desktop_identity_tests {
 
         super::set_gtk_program_name(Some(&id), &id);
         assert_eq!(glib::prgname().as_deref(), Some(id.as_str()));
+    }
+}
+
+#[cfg(all(test, feature = "custom-protocol"))]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[tokio::test]
+    async fn files_and_folders_added_during_a_batch_are_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let (first, later) = (dir.path().join("a.mkv"), out.join("b.mkv"));
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&later, b"b").unwrap();
+        let state = AppState {
+            queue: RwLock::new(Vec::new()),
+            input_folders: RwLock::new(Vec::new()),
+            batch: Mutex::new(BatchState::default()),
+            detected_video_encoders: RwLock::new(Vec::new()),
+            detected_audio_encoders: RwLock::new(Vec::new()),
+            config: RwLock::new(AppConfig::default()),
+            encoder_detection_done: AtomicBool::new(false),
+            ffmpeg_missing: AtomicBool::new(false),
+            themes: RwLock::new(Vec::new()),
+        };
+        state.add_paths(&[text(&first)]).await;
+        let batch = HashSet::from([text(&first)]);
+        assert!(!state.holds_original(&first, &batch).await);
+        assert!(!state.holds_original(&later, &batch).await);
+        assert!(!state.folder_keeps(&later).await);
+
+        state.add_paths(&[text(&later)]).await;
+        assert!(state.holds_original(&later, &batch).await);
+
+        state.add_paths(&[text(&out)]).await;
+        assert!(state.folder_keeps(&later).await);
     }
 }
