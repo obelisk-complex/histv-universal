@@ -169,9 +169,10 @@ fn a_second_run_over_the_same_folder_succeeds() {
     let home = tempfile::tempdir().unwrap();
     let dir = tempfile::tempdir().unwrap();
     stale_tag_mkv(&dir.path().join("v.mkv"));
-    let run = || {
+    let run = |mode: &str| {
         Command::new(env!("CARGO_BIN_EXE_histv-cli"))
             .args([".", "--overwrite", "yes", "-e", "libx264", "-b", "0.05"])
+            .args(["--output-mode", mode])
             .env("HOME", home.path())
             .env("XDG_DATA_HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())
@@ -179,10 +180,10 @@ fn a_second_run_over_the_same_folder_succeeds() {
             .output()
             .unwrap()
     };
-    for attempt in 1..=2 {
-        let out = run();
+    for (mode, attempt) in [("folder", 1), ("folder", 2), ("beside", 3)] {
+        let out = run(mode);
         let err = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "run {attempt}: {err}");
+        assert!(out.status.success(), "{mode} run {attempt}: {err}");
     }
 }
 

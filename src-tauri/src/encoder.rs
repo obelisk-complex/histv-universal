@@ -1405,77 +1405,6 @@ fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::Pa
     .join(format!("{}.{}", item.base_name, ext))
 }
 
-/// Pending items that are an earlier run's default output, picked up because a
-/// scan of a folder reached it. In folder mode that is HISTV's default output
-/// folder, marked by an earlier run's `ffmpeg_logs`; in beside mode an `output`
-/// folder. Either way the file must be exactly where another item would write.
-/// Anything else stays a protected source.
-///
-/// Call before this run creates `ffmpeg_logs`.
-fn earlier_outputs(queue: &[QueueItem], settings: &BatchSettings) -> Vec<usize> {
-    use std::path::{Path, PathBuf};
-    let mut canonical_dirs = std::collections::HashMap::<PathBuf, PathBuf>::new();
-    let mut canonical = |dir: &Path| {
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
-        canonical_dirs
-            .entry(dir.to_path_buf())
-            .or_insert_with(|| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
-            .clone()
-    };
-    // The folder mode output folder, when it is a default one used before.
-    let default_output = match settings.output_mode.as_str() {
-        "beside" => None,
-        "folder" => {
-            let chosen = canonical(Path::new(&settings.output_folder));
-            let is_default = [std::env::current_dir().ok(), Some(resolve_base_dir())]
-                .into_iter()
-                .flatten()
-                .any(|base| canonical(&base.join("output")) == chosen);
-            if !is_default || !chosen.join("ffmpeg_logs").is_dir() {
-                return Vec::new();
-            }
-            Some(chosen)
-        }
-        _ => return Vec::new(),
-    };
-
-    let mut candidates = Vec::new();
-    let mut destinations = std::collections::HashSet::new();
-    for (i, item) in queue.iter().enumerate() {
-        if item.status != QueueItemStatus::Pending {
-            continue;
-        }
-        let path = Path::new(&item.full_path);
-        let dir = canonical(path.parent().unwrap_or(Path::new(".")));
-        let in_output = match default_output {
-            Some(ref out) => dir == *out,
-            None => dir.file_name().is_some_and(|n| n == "output"),
-        };
-        let destination = destination_path(item, settings);
-        if let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) {
-            // In folder mode a file already in the output folder writes to
-            // itself, which says nothing about where it came from.
-            if !(in_output && default_output.is_some()) {
-                destinations.insert(canonical(parent).join(name));
-            }
-        }
-        if let (true, Some(root), Some(name)) = (in_output, &item.scan_root, path.file_name()) {
-            if dir != canonical(Path::new(root)) {
-                candidates.push((i, dir.join(name)));
-            }
-        }
-    }
-    candidates
-        .into_iter()
-        .filter(|(_, path)| destinations.contains(path))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// Removes an unfinished encode unless disarmed.
 struct RemoveOnDrop(Option<std::path::PathBuf>);
 
@@ -2797,7 +2726,7 @@ async fn run_encode_loop_impl(
 
     let total = pending_indices.len();
     // Taken before staging rewrites any path.
-    let mut sources: Vec<String> = queue.iter().map(|item| item.full_path.clone()).collect();
+    let sources: Vec<String> = queue.iter().map(|item| item.full_path.clone()).collect();
     let mut done_count: u32 = 0;
     let mut fail_count: u32 = 0;
     let mut skip_count: u32 = 0;
@@ -2816,9 +2745,6 @@ async fn run_encode_loop_impl(
         let mut mc = crate::remote::MountCache::new();
         output_is_remote || mc.is_remote(std::path::Path::new(&settings.output_folder))
     };
-
-    // Before this run adds anything to the output folder.
-    let earlier = earlier_outputs(queue, settings);
 
     // ── Incremental log file (#7) ──
     // Open the log file at batch start and append each line as it's produced,
@@ -2879,19 +2805,6 @@ async fn run_encode_loop_impl(
 
     sink.batch_started();
 
-    for idx in earlier {
-        let msg = format!(
-            "Skipped (output of an earlier run): {}",
-            queue[idx].full_path
-        );
-        sink.log(&msg);
-        write_log(&mut log_writer, &msg);
-        queue[idx].status = QueueItemStatus::Skipped;
-        sink.queue_item_updated(idx, "Skipped");
-        skip_count += 1;
-        // No longer a source to protect: overwrite policy covers it.
-        sources[idx].clear();
-    }
     let mut sole_copies: Vec<std::path::PathBuf> = Vec::new();
 
     // ── Wave-aware iteration (Phase 3) ────────────────────────
@@ -2961,9 +2874,6 @@ async fn run_encode_loop_impl(
             ));
 
             for (file_in_wave, &idx) in work.indices.iter().enumerate() {
-                if queue[idx].status != QueueItemStatus::Pending {
-                    continue;
-                }
                 if batch_control.should_cancel_all() {
                     was_cancelled = true;
                     break 'outer;
@@ -3006,9 +2916,6 @@ async fn run_encode_loop_impl(
         // Cancel leaves this loop with `break`, not `break 'outer`, so the
         // wave cleanup still delivers the files that already finished.
         for &idx in &work.indices {
-            if queue[idx].status != QueueItemStatus::Pending {
-                continue;
-            }
             // Pause / cancel check - wait while paused before starting next file
             while batch_control.is_paused() {
                 if batch_control.should_cancel_all() {
@@ -3117,7 +3024,7 @@ async fn run_encode_loop_impl(
                 let other_sources: Vec<&String> = sources
                     .iter()
                     .enumerate()
-                    .filter(|(i, s)| *i != idx && !s.is_empty())
+                    .filter(|(i, _)| *i != idx)
                     .map(|(_, s)| s)
                     .collect();
                 let delivery = deliver_staged_output(

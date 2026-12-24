@@ -134,7 +134,6 @@ mod tests {
 
     fn make_item(path: &str, status: QueueItemStatus) -> QueueItem {
         QueueItem {
-            scan_root: None,
             full_path: path.to_string(),
             file_name: "test.mkv".to_string(),
             base_name: "test".to_string(),

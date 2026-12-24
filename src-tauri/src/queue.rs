@@ -45,10 +45,6 @@ pub struct QueueItem {
     pub base_name: String,
     pub status: QueueItemStatus,
     pub source_bytes: u64,
-    /// The named folder a scan found this file under; `None` for a file named
-    /// directly.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scan_root: Option<String>,
     #[serde(flatten)]
     pub probe: ProbeResult,
 }
@@ -99,26 +95,76 @@ fn is_supported_extension(path: &str) -> bool {
     }
 }
 
+/// Stems of the video files directly in `dir`.
+fn video_stems(dir: &Path) -> HashSet<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_supported_extension(&p.to_string_lossy()))
+        .filter_map(|p| p.file_stem().map(|s| s.to_os_string()))
+        .collect()
+}
+
+/// Earlier encodes a folder walk leaves out. Naming the folder or the file
+/// still queues it.
+#[derive(Clone, Copy)]
+pub enum WalkSkip<'a> {
+    Nothing,
+    /// Folder mode: the run's output folder, when it is named `output`.
+    Folder(&'a Path),
+    /// Beside mode: any `output` subfolder.
+    BesideEncodes,
+}
+
+impl WalkSkip<'_> {
+    /// Stems that mark a file in the walked folder `dir` as an earlier encode:
+    /// those of the videos directly above this run's own output location.
+    fn earlier_stems(self, dir: &Path) -> HashSet<std::ffi::OsString> {
+        let own_output = dir.file_name() == Some("output".as_ref())
+            && match self {
+                Self::Nothing => false,
+                Self::Folder(out) => {
+                    std::fs::canonicalize(dir).ok() == std::fs::canonicalize(out).ok()
+                }
+                Self::BesideEncodes => true,
+            };
+        match dir.parent() {
+            Some(parent) if own_output => video_stems(parent),
+            _ => HashSet::new(),
+        }
+    }
+}
+
 /// Iteratively collect supported files from a list of paths (files and folders).
 /// Uses a VecDeque work queue instead of recursive allocation (#13).
-fn collect_files(paths: &[String]) -> Vec<(String, Option<String>)> {
+fn collect_files(
+    paths: &[String],
+    skip: WalkSkip,
+    excluded: &mut Vec<std::path::PathBuf>,
+) -> Vec<String> {
     let mut result = Vec::new();
-    let mut work: VecDeque<(std::path::PathBuf, Option<String>)> = paths
+    // Each path, and whether the walk found it (rather than the caller).
+    let mut work: VecDeque<(std::path::PathBuf, bool)> = paths
         .iter()
-        .map(|p| (std::path::PathBuf::from(p), None))
+        .map(|p| (std::path::PathBuf::from(p), false))
         .collect();
 
-    while let Some((path, root)) = work.pop_front() {
+    while let Some((path, walked)) = work.pop_front() {
         if path.is_dir() {
+            let source_stems = if walked {
+                skip.earlier_stems(&path)
+            } else {
+                HashSet::new()
+            };
             if let Ok(entries) = std::fs::read_dir(&path) {
                 for entry in entries.flatten() {
                     // Use entry.file_type() which avoids an extra stat() on
                     // most platforms - critical on network mounts where each
                     // stat is a round-trip.
                     match entry.file_type() {
-                        Ok(ft) if ft.is_dir() => {
-                            work.push_back((entry.path(), Some(scan_root_of(&root, &path))))
-                        }
+                        Ok(ft) if ft.is_dir() => work.push_back((entry.path(), true)),
                         Ok(ft) if ft.is_file() => {
                             let p = entry.path();
                             // Reject non-UTF-8 paths on Unix rather than
@@ -129,7 +175,11 @@ fn collect_files(paths: &[String]) -> Vec<(String, Option<String>)> {
                             }
                             let path_str = p.to_string_lossy().to_string();
                             if is_supported_extension(&path_str) {
-                                result.push((path_str, Some(scan_root_of(&root, &path))));
+                                if p.file_stem().is_some_and(|s| source_stems.contains(s)) {
+                                    excluded.push(p);
+                                } else {
+                                    result.push(path_str);
+                                }
                             }
                         }
                         _ => {}
@@ -145,30 +195,34 @@ fn collect_files(paths: &[String]) -> Vec<(String, Option<String>)> {
             }
             let path_str = path.to_string_lossy().to_string();
             if is_supported_extension(&path_str) {
-                result.push((path_str, root));
+                result.push(path_str);
             }
         }
     }
     result
 }
 
-/// The named folder a scan of `dir` belongs to.
-fn scan_root_of(root: &Option<String>, dir: &Path) -> String {
-    root.clone()
-        .unwrap_or_else(|| dir.to_string_lossy().into_owned())
-}
-
 /// Add files/folders to the queue, filtering by extension and deduplicating.
 /// Returns an AddResult with the starting index and count of added items,
 /// so the frontend can probe by index range without path lookups (#1, #2).
 pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddResult {
-    let files = collect_files(paths);
+    add_paths_to_queue_excluding(queue, paths, WalkSkip::Nothing).0
+}
+
+/// `add_paths_to_queue` with `skip`. Also returns the files left out.
+pub fn add_paths_to_queue_excluding(
+    queue: &mut Vec<QueueItem>,
+    paths: &[String],
+    skip: WalkSkip,
+) -> (AddResult, Vec<std::path::PathBuf>) {
+    let mut excluded = Vec::new();
+    let files = collect_files(paths, skip, &mut excluded);
 
     // Build a HashSet of existing paths for O(1) dedup lookups (#1)
     let existing: HashSet<String> = queue.iter().map(|item| item.full_path.clone()).collect();
     let start_index = queue.len();
 
-    for (file_path, scan_root) in files {
+    for file_path in files {
         if existing.contains(&file_path) {
             continue;
         }
@@ -193,16 +247,16 @@ pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddRe
             base_name,
             status: QueueItemStatus::Pending,
             source_bytes,
-            scan_root,
             probe: ProbeResult::default(),
         };
         queue.push(item);
     }
 
-    AddResult {
+    let added = AddResult {
         start_index,
         count: queue.len() - start_index,
-    }
+    };
+    (added, excluded)
 }
 
 /// Remove queue items by indices (#12 - sort in place via mutable slice).
@@ -278,7 +332,6 @@ mod tests {
 
     fn make_item(name: &str, status: QueueItemStatus) -> QueueItem {
         QueueItem {
-            scan_root: None,
             full_path: format!("/tmp/{name}"),
             file_name: name.to_string(),
             base_name: name.to_string(),
