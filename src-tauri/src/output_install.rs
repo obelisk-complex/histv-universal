@@ -7,6 +7,7 @@
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Longest staged or backup file name, in bytes. File systems allow 255; the
 /// rest leaves room for the DV and HDR10+ names derived from a staged name.
@@ -73,6 +74,223 @@ pub fn check_still_absent(dest: &Path, dest_existed: bool) -> std::io::Result<()
     Ok(())
 }
 
+/// Windows errors for a file another program holds open: access denied,
+/// sharing violation and lock violation.
+fn held_open_error(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 32 | 33))
+}
+
+/// How long a rename waits, in turn, for a scanner or player to let go.
+const RENAME_DELAYS: [Duration; 7] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(1600),
+];
+
+/// Run `op`, waiting out each of `delays` while it fails with a transient error.
+fn retry_transient(
+    delays: &[Duration],
+    transient: impl Fn(&std::io::Error) -> bool,
+    mut op: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for delay in delays {
+        match op() {
+            Err(e) if transient(&e) => std::thread::sleep(*delay),
+            result => return result,
+        }
+    }
+    op()
+}
+
+/// How sure we are that two paths name one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Identity {
+    Same,
+    Different,
+    /// Windows only: neither a matching index nor a differing one.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Unknown,
+}
+
+/// What Windows could say about the file at a path.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Volume serial number and file index.
+    Id(u32, u64),
+    /// Opened, but its filesystem gives no usable index.
+    NoId,
+    Missing,
+    Unreadable,
+}
+
+/// One spelling for a Windows path: no `\\?\` prefix, backslashes, no case.
+#[cfg(any(windows, test))]
+fn fold_windows_path(path: &str) -> String {
+    let path = path.replace('/', r"\").to_lowercase();
+    match path.strip_prefix(r"\\?\unc\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_identity(a: Probe, b: Probe, a_path: &str, b_path: &str) -> Identity {
+    let spelled_alike = fold_windows_path(a_path) == fold_windows_path(b_path);
+    match (a, b) {
+        (Probe::Id(..), Probe::Id(..)) if a == b => Identity::Same,
+        // A server may invent an index per open.
+        (Probe::Id(..), Probe::Id(..)) if spelled_alike => Identity::Unknown,
+        (Probe::Id(..), Probe::Id(..)) => Identity::Different,
+        _ if spelled_alike => Identity::Same,
+        (Probe::Missing, _) | (_, Probe::Missing) => Identity::Different,
+        _ => Identity::Unknown,
+    }
+}
+
+#[cfg(windows)]
+fn probe(path: &Path) -> Probe {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000; // opens folders too
+
+    /// `BY_HANDLE_FILE_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Information {
+        attributes: u32,
+        times: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(
+            file: std::os::windows::io::RawHandle,
+            information: *mut Information,
+        ) -> i32;
+    }
+
+    // No access rights asked for, so a file another program locks still opens.
+    let file = match std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::Missing,
+        Err(_) => return Probe::Unreadable,
+    };
+    let mut info = Information::default();
+    // Safety: the handle is open for the call and `info` has the API's layout.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Probe::NoId;
+    }
+    match (u64::from(info.index_high) << 32) | u64::from(info.index_low) {
+        0 | u64::MAX => Probe::NoId,
+        index => Probe::Id(info.volume, index),
+    }
+}
+
+/// Size and modification time, which two names for one file share.
+#[cfg(windows)]
+fn file_id(p: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+#[cfg(windows)]
+fn identity(a: &Path, b: &Path) -> Identity {
+    let found = windows_identity(
+        probe(a),
+        probe(b),
+        &a.to_string_lossy(),
+        &b.to_string_lossy(),
+    );
+    if found == Identity::Same {
+        return found;
+    }
+    if let (Ok(x), Ok(y)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if x == y {
+            return Identity::Same;
+        }
+    }
+    // Two names for one file report one size and time.
+    match (file_id(a), file_id(b)) {
+        (Some(x), Some(y)) if found == Identity::Unknown && x != y => Identity::Different,
+        _ => found,
+    }
+}
+
+#[cfg(not(windows))]
+fn identity(a: &Path, b: &Path) -> Identity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return if x.dev() == y.dev() && x.ino() == y.ino() {
+                Identity::Same
+            } else {
+                Identity::Different
+            };
+        }
+    }
+    if a == b {
+        Identity::Same
+    } else {
+        Identity::Different
+    }
+}
+
+/// True when both paths name the same existing file, including through a
+/// symlink, a hard link or another spelling of the same folder. Falls back
+/// to comparing the paths when either file cannot be read. Use it where a
+/// yes permits writing over the file.
+pub fn is_same_file(a: &Path, b: &Path) -> bool {
+    identity(a, b) == Identity::Same
+}
+
+/// `is_same_file`, also true when Windows cannot tell. Use it where a yes
+/// protects a file, so that being wrong only skips one.
+pub fn may_be_same_file(a: &Path, b: &Path) -> bool {
+    identity(a, b) != Identity::Different
+}
+
+/// Move a finished staged encode onto its final path, replacing any older
+/// output there, waiting briefly if another program holds either file open.
+/// On error the staged file and any older output are left as they were.
+pub fn install(staged: &Path, final_path: &Path) -> std::io::Result<()> {
+    if staged == final_path {
+        return Ok(());
+    }
+    let was_absent = !final_path.exists();
+    retry_transient(
+        &RENAME_DELAYS,
+        |e| cfg!(windows) && held_open_error(e.raw_os_error()),
+        || {
+            // A file that turns up during the wait was never asked about.
+            check_still_absent(final_path, !was_absent)?;
+            std::fs::rename(staged, final_path)
+        },
+    )
+}
+
+/// Put a source set aside at `backup` back at `original`. Errors, keeping
+/// the backup, if another file is at `original` by now.
+pub fn restore_source(backup: &Path, original: &Path) -> std::io::Result<()> {
+    check_still_absent(original, false)?;
+    install(backup, original)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +305,71 @@ mod tests {
             assert!(a.file_name().unwrap().len() <= MAX_NAME_BYTES);
         }
         assert_eq!(staged_output_path(&long).extension().unwrap(), "mkv");
+    }
+
+    #[test]
+    fn a_rename_is_retried_while_the_file_is_held_open() {
+        let delays = [Duration::ZERO; 3];
+        let busy = |e: &std::io::Error| held_open_error(e.raw_os_error());
+        let run = |failures: u32, code: i32| {
+            let mut calls = 0;
+            let result = retry_transient(&delays, busy, || {
+                calls += 1;
+                if calls <= failures {
+                    Err(std::io::Error::from_raw_os_error(code))
+                } else {
+                    Ok(())
+                }
+            });
+            (result.is_ok(), calls)
+        };
+        // Sharing violation, lock violation, access denied.
+        for code in [32, 33, 5] {
+            assert_eq!(run(2, code), (true, 3), "{code}");
+        }
+        assert_eq!(run(9, 32), (false, 4));
+        // Anything else fails at once.
+        assert_eq!(run(9, 2), (false, 1));
+    }
+
+    #[test]
+    fn a_backup_is_not_restored_over_a_file_that_appeared() {
+        let dir = tempfile::tempdir().unwrap();
+        let (backup, original) = (dir.path().join("a.bak"), dir.path().join("a.mkv"));
+        std::fs::write(&backup, "original").unwrap();
+        std::fs::write(&original, "new").unwrap();
+        assert!(restore_source(&backup, &original).is_err());
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "new");
+        assert!(backup.exists());
+        std::fs::remove_file(&original).unwrap();
+        restore_source(&backup, &original).unwrap();
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "original");
+    }
+
+    #[test]
+    fn windows_paths_fold_to_one_spelling() {
+        let fold = fold_windows_path;
+        assert_eq!(fold(r"\\?\C:\Media\A.mkv"), fold("c:/media/a.mkv"));
+        assert_eq!(fold(r"\\?\UNC\NAS\m\a.mkv"), fold("//nas/m/a.mkv"));
+    }
+
+    #[test]
+    fn windows_identity_is_by_file_index_and_admits_when_it_cannot_tell() {
+        use Identity::*;
+        use Probe::*;
+        let id = windows_identity;
+        // Hard links, or one share under two names.
+        assert_eq!(id(Id(1, 7), Id(1, 7), r"z:\a", r"\\nas\m\a"), Same);
+        assert_eq!(id(Id(1, 7), Id(1, 8), r"c:\a", r"c:\b"), Different);
+        assert_eq!(id(Id(1, 7), Id(2, 7), r"c:\a", r"d:\a"), Different);
+        // A server with unstable indices: the same spelling stays in doubt.
+        assert_eq!(id(Id(1, 7), Id(1, 8), r"C:\A", r"c:\a"), Unknown);
+        for unsure in [NoId, Unreadable] {
+            assert_eq!(id(unsure, Id(1, 7), r"z:\a", r"y:\a"), Unknown);
+            assert_eq!(id(unsure, unsure, r"Z:\A", "z:/a"), Same);
+        }
+        assert_eq!(id(Missing, Id(1, 7), r"c:\a", r"c:\b"), Different);
+        assert_eq!(id(Missing, Missing, r"C:\A", r"c:\a"), Same);
+        assert_eq!(id(Missing, Missing, r"c:\a", r"c:\b"), Different);
     }
 }
