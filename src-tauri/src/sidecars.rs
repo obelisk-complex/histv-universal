@@ -86,8 +86,14 @@ impl ExtensionChange {
 /// What replacing `source` with an `output_ext` file puts at risk, or `None`
 /// when the extension stays or there is no sidecar.
 pub fn extension_change(source: &Path, output_ext: &str) -> Option<ExtensionChange> {
-    let source_ext = source.extension()?.to_string_lossy().to_lowercase();
-    if source_ext.eq_ignore_ascii_case(output_ext) {
+    let source_ext = source.extension()?.to_string_lossy().into_owned();
+    // On Linux `.MKV` and `.mkv` are different paths.
+    let same = if cfg!(target_os = "linux") {
+        source_ext == output_ext
+    } else {
+        source_ext.eq_ignore_ascii_case(output_ext)
+    };
+    if same {
         return None;
     }
     let files = sidecar_files(source);
@@ -118,6 +124,13 @@ mod tests {
             std::fs::write(dir.path().join(n), b"x").unwrap();
         }
         dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_change_of_case_is_a_new_path() {
+        let dir = folder(&["Movie.MKV", "Movie.srt"]);
+        assert!(extension_change(&dir.path().join("Movie.MKV"), "mkv").is_some());
     }
 
     #[test]
