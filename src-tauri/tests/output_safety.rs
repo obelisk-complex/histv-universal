@@ -271,3 +271,63 @@ fn second_hardware_failure_never_replaces_its_source() {
 fn second_hardware_failure_never_deletes_its_source_or_leaves_an_output() {
     second_hardware_failure("folder", true);
 }
+
+/// Folder mode with the output folder spelled as the source's own folder.
+/// `queued` are the sources; none may change, whatever the overwrite answer.
+fn output_over_source(
+    queued: &[&str],
+    spelled: fn(&Path) -> PathBuf,
+    plan: fn(usize) -> Option<Vec<WaveItem>>,
+) -> (u32, u32) {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let paths: Vec<PathBuf> = queued.iter().map(|n| dir.path().join(n)).collect();
+    let mut queue: Vec<QueueItem> = paths.iter().map(|p| source(p)).collect();
+
+    let sink = Sink::default();
+    let ctrl = Control::default(); // answers "yes" to every overwrite prompt
+    let s = settings("folder", &spelled(dir.path()), "libx264", "h264");
+    let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, plan(paths.len()));
+
+    for p in &paths {
+        assert_eq!(std::fs::read(p).unwrap(), vec![b's'; 1000], "{p:?}");
+    }
+    (done, failed)
+}
+
+fn wave_plan(n: usize) -> Option<Vec<WaveItem>> {
+    Some(vec![WaveItem::Wave {
+        indices: (0..n).collect(),
+        total_stage_bytes: 1000 * n as u64,
+    }])
+}
+
+#[test]
+fn folder_mode_refuses_an_output_that_is_the_source() {
+    let got = output_over_source(&["STUBSRC-self.mkv"], |d| d.to_path_buf(), local_plan);
+    assert_eq!(got, (0, 1));
+}
+
+#[test]
+fn another_spelling_of_the_source_folder_is_still_refused() {
+    let got = output_over_source(&["STUBSRC-self.mkv"], |d| d.join("sub/.."), local_plan);
+    assert_eq!(got, (0, 1));
+}
+
+#[test]
+fn a_staged_source_is_still_protected() {
+    let got = output_over_source(&["STUBSRC-self.mkv"], |d| d.to_path_buf(), wave_plan);
+    assert_eq!(got, (0, 1));
+}
+
+#[test]
+fn another_queued_files_source_is_not_overwritten() {
+    // STUBSRC-pair.mp4 would be written to STUBSRC-pair.mkv.
+    let got = output_over_source(
+        &["STUBSRC-pair.mp4", "STUBSRC-pair.mkv"],
+        |d| d.to_path_buf(),
+        local_plan,
+    );
+    assert_eq!(got, (0, 2));
+}
