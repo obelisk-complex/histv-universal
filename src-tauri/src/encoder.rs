@@ -3013,18 +3013,6 @@ async fn encode_single_file(
     // On Windows, prepend the extended-length path prefix when the path
     // exceeds 240 characters to avoid MAX_PATH (260) failures.
     #[cfg(target_os = "windows")]
-    let output_str = {
-        let raw = temp_output_file.to_string_lossy();
-        if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
-            format!("\\\\?\\{}", raw)
-        } else {
-            raw.to_string()
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
-    let output_str = temp_output_file.to_string_lossy().to_string();
-
-    #[cfg(target_os = "windows")]
     let final_output_str = {
         let raw = output_file.to_string_lossy();
         if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
@@ -3110,6 +3098,22 @@ async fn encode_single_file(
                 return EncodeFileResult::Failed;
             }
         };
+
+    // The guard may have moved the staged file to a fallback folder.
+    let temp_output_file = staged_guard.path().to_path_buf();
+    // On Windows, prepend the extended-length path prefix when the path
+    // exceeds 240 characters to avoid MAX_PATH (260) failures.
+    #[cfg(target_os = "windows")]
+    let output_str = {
+        let raw = temp_output_file.to_string_lossy();
+        if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
+            format!("\\\\?\\{}", raw)
+        } else {
+            raw.to_string()
+        }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let output_str = temp_output_file.to_string_lossy().to_string();
 
     // Pre-decision bitrate check: derive the MKV's real bitrate from its
     // current size so the encoding decision ignores stale statistics

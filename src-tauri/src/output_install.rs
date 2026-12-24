@@ -7,12 +7,39 @@
 //! same filesystem. A failed, cancelled or crashed encode therefore leaves any
 //! earlier output exactly as it was, and never leaves a partial file under
 //! the final name.
+//!
+//! If `.histv-tmp` cannot be used, say because another user's run holds it,
+//! the files go to a `.histv-tmp-<token>` folder beside it instead.
 
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Folder, beside each destination, that holds its staged files.
 pub const STAGING_DIR: &str = ".histv-tmp";
+
+/// True for a folder that holds staged files: `STAGING_DIR` or a fallback.
+pub fn is_staging_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .and_then(|n| n.strip_prefix(STAGING_DIR))
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+}
+
+/// Random per process, so that processes on different hosts or containers
+/// sharing a library differ even with equal process ids.
+fn process_token() -> u64 {
+    static TOKEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // `RandomState` is keyed from the operating system's random source.
+    *TOKEN.get_or_init(|| {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+    })
+}
+
+/// How long a refused staging folder is retried before giving up on it.
+const RESERVE_TIMEOUT: Duration = Duration::from_secs(1);
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -35,19 +62,23 @@ fn fit(name: &str, reserved: usize) -> &str {
     &name[..end]
 }
 
-/// A path in the staging folder beside `final_path` that no other encode in any running
-/// HISTV process uses. It keeps the final extension so ffmpeg picks the
+/// A path in the staging folder beside `final_path` that no other encode in
+/// any HISTV process uses. It keeps the final extension so ffmpeg picks the
 /// same muxer.
 pub fn staged_output_path(final_path: &Path) -> PathBuf {
     let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
     staged_output_path_with(final_path, std::process::id(), n)
 }
 
-/// A name no other call in any running HISTV process returns, for a
-/// per-file folder: `<prefix>-<pid>-<n>`.
+/// A name no other call in any HISTV process returns, for a per-file folder:
+/// `<prefix>-<token>-<pid>-<n>`.
 pub fn unique_name(prefix: &str) -> String {
     let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{prefix}-{}-{n}", std::process::id())
+    format!(
+        "{prefix}-{:016x}-{}-{n}",
+        process_token(),
+        std::process::id()
+    )
 }
 
 /// A backup name for `source` in its own folder, used while Replace mode
@@ -56,17 +87,21 @@ pub fn unique_name(prefix: &str) -> String {
 pub fn backup_path(source: &Path) -> PathBuf {
     let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let name = source.file_name().unwrap_or_default().to_string_lossy();
-    let suffix = format!(".histv-bak-{}-{n}", std::process::id());
+    let suffix = format!(
+        ".histv-bak-{:016x}-{}-{n}",
+        process_token(),
+        std::process::id()
+    );
     source.with_file_name(format!("{}{suffix}", fit(&name, suffix.len())))
 }
 
 /// `staged_output_path` with the process id and sequence number given.
 pub fn staged_output_path_with(final_path: &Path, pid: u32, n: u64) -> PathBuf {
     let stem = final_path.file_stem().unwrap_or_default().to_string_lossy();
-    let suffix = match final_path.extension() {
-        Some(ext) => format!(".histv-tmp-{pid}-{n}.{}", ext.to_string_lossy()),
-        None => format!(".histv-tmp-{pid}-{n}"),
-    };
+    let mut suffix = format!(".histv-tmp-{:016x}-{pid}-{n}", process_token());
+    if let Some(ext) = final_path.extension() {
+        suffix = format!("{suffix}.{}", ext.to_string_lossy());
+    }
     // The staged name is never shown, so a long stem is simply shortened.
     let name = format!("{}{suffix}", fit(&stem, suffix.len()));
     final_path.with_file_name(STAGING_DIR).join(name)
@@ -251,13 +286,30 @@ pub struct StagedFileGuard {
 
 impl StagedFileGuard {
     /// Create the staging folder for `path` (from `staged_output_path`) if
-    /// needed and hold it. The destination folder itself must exist.
+    /// needed and hold it. The destination folder itself must exist. If that
+    /// folder stays unusable, a fallback folder of this process's own is used
+    /// instead, so write to `path()`, not to the path passed in.
     pub fn reserve(path: PathBuf) -> std::io::Result<Self> {
+        Self::reserve_at(path.clone()).or_else(|e| {
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(e);
+            };
+            let fallback = format!("{STAGING_DIR}-{:016x}", process_token());
+            Self::reserve_at(dir.with_file_name(fallback).join(name))
+        })
+    }
+
+    fn reserve_at(path: PathBuf) -> std::io::Result<Self> {
         let mut hold = path.clone().into_os_string();
         hold.push(".hold");
         let hold = PathBuf::from(hold);
         let dir = path.parent().unwrap_or(Path::new("."));
-        let mut attempts = 0;
+        let dest_dir = match dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let started = Instant::now();
+        let mut delay = Duration::from_millis(1);
         loop {
             let made = match std::fs::create_dir(dir) {
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
@@ -266,15 +318,17 @@ impl StagedFileGuard {
             match made {
                 Ok(_) => break,
                 // Another encode may remove the empty folder between the two
-                // calls (Windows reports a removal in progress as denied).
+                // calls, and a folder pending deletion (Windows, SMB) refuses
+                // access until whoever has it open lets go.
                 Err(e)
-                    if attempts < 100
-                        && matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                        ) =>
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) && started.elapsed() < RESERVE_TIMEOUT
+                        && dest_dir.is_dir() =>
                 {
-                    attempts += 1;
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(50));
                 }
                 Err(e) => return Err(e),
             }
@@ -362,12 +416,18 @@ mod tests {
     #[test]
     fn staged_path_is_in_the_staging_folder_and_keeps_extension() {
         let p = staged_output_path_with(Path::new("/out/My Film.v2.mkv"), 42, 7);
+        let t = format!("{:016x}", process_token());
         assert_eq!(
             p,
-            Path::new("/out/.histv-tmp/My Film.v2.histv-tmp-42-7.mkv")
+            Path::new(&format!(
+                "/out/.histv-tmp/My Film.v2.histv-tmp-{t}-42-7.mkv"
+            ))
         );
         let p = staged_output_path_with(Path::new("/out/noext"), 1, 0);
-        assert_eq!(p, Path::new("/out/.histv-tmp/noext.histv-tmp-1-0"));
+        assert_eq!(
+            p,
+            Path::new(&format!("/out/.histv-tmp/noext.histv-tmp-{t}-1-0"))
+        );
     }
 
     #[test]
@@ -394,7 +454,8 @@ mod tests {
         assert!(name.len() <= MAX_NAME_BYTES && name.contains(".histv-bak-"));
         // Short names are untouched.
         let short = staged_output_path_with(Path::new("/o/a.mkv"), 1, 2);
-        assert_eq!(short, Path::new("/o/.histv-tmp/a.histv-tmp-1-2.mkv"));
+        let name = format!("a.histv-tmp-{:016x}-1-2.mkv", process_token());
+        assert_eq!(short, Path::new("/o/.histv-tmp").join(name));
     }
 
     #[test]
@@ -511,6 +572,95 @@ mod tests {
         std::fs::write(&staged, b"encoded").unwrap();
         install(&staged, &src).unwrap();
         assert!(!queued.is_at(&src));
+    }
+
+    #[test]
+    fn another_process_with_the_same_pid_and_counter_gets_another_staged_file() {
+        let staged = || staged_output_path_with(Path::new("/out/movie.mkv"), 42, 7);
+        if std::env::var_os("HISTV_TEST_PRINT_STAGED").is_some() {
+            println!("\nstaged={}", staged().display());
+            return;
+        }
+        // Stands in for a second host or container: its own process.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("output_install::tests::another_process_with_the_same_pid_and_counter_gets_another_staged_file")
+            .env("HISTV_TEST_PRINT_STAGED", "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8(child.stdout).unwrap();
+        let theirs = out
+            .lines()
+            .find_map(|l| l.strip_prefix("staged="))
+            .expect("child printed no path");
+        assert_ne!(Path::new(theirs), staged());
+    }
+
+    /// Stage and install one encode for `out`, returning the folder used.
+    fn encode_into(out: &Path) -> PathBuf {
+        let g = StagedFileGuard::reserve(staged_output_path(out)).unwrap();
+        std::fs::write(g.path(), b"new").unwrap();
+        install(g.path(), out).unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), b"new");
+        g.path().parent().unwrap().to_path_buf()
+    }
+
+    fn assert_fallback(used: &Path, dir: &Path) {
+        assert_eq!(used.parent(), Some(dir));
+        let name = used.file_name().unwrap();
+        assert_ne!(name, STAGING_DIR);
+        assert!(name.to_string_lossy().starts_with('.'));
+        assert!(is_staging_dir(name));
+        assert!(!used.exists(), "our own folder is removed afterwards");
+    }
+
+    #[cfg(unix)]
+    fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    // Stands in for a folder another user (a root cron run) left or holds.
+    // Root ignores the mode, so there is nothing to see as root.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_staging_folder_does_not_fail_the_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join(STAGING_DIR);
+        std::fs::create_dir(&theirs).unwrap();
+        set_mode(&theirs, 0o555);
+        if std::fs::write(theirs.join("probe"), b"x").is_ok() {
+            return;
+        }
+        let used = encode_into(&dir.path().join("movie.mkv"));
+        set_mode(&theirs, 0o755);
+        assert_fallback(&used, dir.path());
+    }
+
+    #[test]
+    fn a_file_in_the_staging_folders_place_does_not_fail_the_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(STAGING_DIR), b"x").unwrap();
+        let used = encode_into(&dir.path().join("movie.mkv"));
+        assert_fallback(&used, dir.path());
+    }
+
+    // A folder pending deletion refuses access for a moment, then clears.
+    #[cfg(unix)]
+    #[test]
+    fn a_briefly_refused_staging_folder_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(STAGING_DIR);
+        std::fs::create_dir(&folder).unwrap();
+        set_mode(&folder, 0o555);
+        let used = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                set_mode(&folder, 0o755);
+            });
+            encode_into(&dir.path().join("movie.mkv"))
+        });
+        assert_eq!(used, folder);
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn collect_files(paths: &[String]) -> Vec<String> {
                         // Unfinished or undelivered encodes are not sources.
                         // Naming the folder itself still queues them.
                         Ok(ft) if ft.is_dir() => {
-                            if entry.file_name() != crate::output_install::STAGING_DIR {
+                            if !crate::output_install::is_staging_dir(&entry.file_name()) {
                                 work.push_back(entry.path());
                             }
                         }
@@ -327,6 +327,9 @@ mod tests {
         std::fs::write(dir.path().join("film.mkv"), b"x").unwrap();
         let left = staging.join("film.histv-tmp-1-0.mkv");
         std::fs::write(&left, b"x").unwrap();
+        let fallback = dir.path().join(".histv-tmp-00ff");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::write(fallback.join("film.histv-tmp-1-1.mkv"), b"x").unwrap();
 
         let mut q = Vec::new();
         add_paths_to_queue(&mut q, &[dir.path().to_string_lossy().into_owned()]);
