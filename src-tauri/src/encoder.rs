@@ -2506,7 +2506,7 @@ async fn handle_post_encode(
     }
 
     // Post-encode size check
-    // ffmpeg wrote to temp_output_file, a staged file beside output_file.
+    // ffmpeg wrote to temp_output_file, a staged file for output_file.
     // Skip for Copy decisions: the output is just a remux of the source, so
     // a "remux source instead" fallback would produce the same file again.
     let is_copy = matches!(decision, EncodeDecision::Copy);
@@ -3010,12 +3010,6 @@ async fn encode_single_file(
             (out, staged)
         }
     };
-    // ffmpeg writes to `temp_output_file`, a unique staged file beside
-    // `output_file`; `handle_post_encode` moves it into place only once the
-    // encode has finished, so a failed or cancelled encode never touches an
-    // existing output. Until then the guard removes the staged file on any
-    // early return.
-    let mut staged_guard = crate::output_install::StagedFileGuard::new(temp_output_file.clone());
     // On Windows, prepend the extended-length path prefix when the path
     // exceeds 240 characters to avoid MAX_PATH (260) failures.
     #[cfg(target_os = "windows")]
@@ -3098,6 +3092,24 @@ async fn encode_single_file(
             OverwriteAnswer::Proceed => {}
         }
     }
+
+    // ffmpeg writes to `temp_output_file`, a unique staged file in the
+    // staging folder beside `output_file`; `handle_post_encode` moves it into
+    // place only once the encode has finished, so a failed or cancelled
+    // encode never touches an existing output. Until then the guard removes
+    // the staged file on any early return.
+    let mut staged_guard =
+        match crate::output_install::StagedFileGuard::reserve(temp_output_file.clone()) {
+            Ok(g) => g,
+            Err(e) => {
+                let msg = format!("  ERROR: Could not create the staging folder: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::Failed;
+            }
+        };
 
     // Pre-decision bitrate check: derive the MKV's real bitrate from its
     // current size so the encoding decision ignores stale statistics
@@ -4249,13 +4261,11 @@ async fn replace_remote_source(
         .await
         .map_err(|e| e.to_string())?;
     if let Err(e) = crate::output_install::check_still_absent(dest, dest_existed) {
-        let _ = std::fs::remove_file(&staged);
         return Err(e.to_string());
     }
     let backup = crate::output_install::backup_path(remote);
     let backed_up = remote.exists() && std::fs::rename(remote, &backup).is_ok();
-    if let Err(e) = crate::output_install::install(&staged, dest) {
-        let _ = std::fs::remove_file(&staged);
+    if let Err(e) = crate::output_install::install(staged.path(), dest) {
         if backed_up {
             if let Err(re) = std::fs::rename(&backup, remote) {
                 return Err(format!(
