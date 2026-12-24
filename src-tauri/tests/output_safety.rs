@@ -926,3 +926,105 @@ fn staged_copies_go_to_the_local_tmp_folder() {
         b"mine"
     );
 }
+
+/// The source sits in the output folder (named directly, or through a
+/// symlink) and is encoded from a staged copy: it is still never the target.
+#[test]
+fn staged_folder_mode_never_delivers_over_the_source() {
+    setup();
+    for via_link in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let out = if via_link {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&media, &link).unwrap();
+            link
+        } else {
+            media.clone()
+        };
+        let src = media.join("STUBSRC-staged-self.mkv");
+        let mut queue = vec![source(&src)];
+        let sink = Sink::default();
+        let ctrl = Control::new(&sink, "yes");
+        let s = settings("folder", &out, "libx264", "h264");
+        let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, wave(1));
+
+        assert_eq!((done, failed), (0, 1), "via_link={via_link}");
+        assert_eq!(std::fs::read(&src).unwrap(), vec![b's'; 1000]);
+    }
+}
+
+/// Delete source with a staged input removes the real source once the encode
+/// is in place, whether it was written straight there or copied back.
+#[test]
+fn staged_delete_source_deletes_the_real_source_after_delivery() {
+    setup();
+    for (mode, remote_output) in [("folder", false), ("folder", true), ("beside", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let src = dir.path().join("STUBSRC-del.mkv");
+        let mut queue = vec![source(&src)];
+        let sink = Sink::default();
+        let ctrl = Control::new(&sink, "yes");
+        let mut s = settings(mode, &out, "libx264", "h264");
+        s.delete_source = true;
+        let (done, failed, _, _) = if remote_output {
+            run_remote_output(&sink, &ctrl, &mut queue, &s, wave(1))
+        } else {
+            run(&sink, &ctrl, &mut queue, &s, wave(1))
+        };
+
+        let logs = sink.logs.lock().unwrap().join("\n");
+        assert_eq!((done, failed), (1, 0), "{logs}");
+        assert!(
+            !src.exists(),
+            "{mode} remote_output={remote_output}: {logs}"
+        );
+        assert_eq!(logs.matches("Source file deleted").count(), 1, "{logs}");
+    }
+}
+
+#[test]
+fn staged_delete_source_keeps_the_source_when_delivery_fails() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("STUBSRC-del-undeliverable.mkv");
+    let mut queue = vec![source(&src)];
+    std::fs::write(dir.path().join("output"), b"not a folder").unwrap();
+    let sink = Sink::default();
+    let ctrl = Control::new(&sink, "yes");
+    let mut s = settings("beside", dir.path(), "libx264", "h264");
+    s.delete_source = true;
+    let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, wave(1));
+
+    assert_eq!((done, failed), (0, 1));
+    assert_eq!(std::fs::read(&src).unwrap(), vec![b's'; 1000]);
+    let logs = sink.logs.lock().unwrap().join("\n");
+    assert!(!logs.contains("Source file deleted"), "{logs}");
+}
+
+/// Replace mode over a file that is not the source says so.
+#[test]
+fn replace_mode_logs_that_it_replaced_an_unrelated_file() {
+    setup();
+    for plan in [local_plan(1), wave(1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = vec![source(&dir.path().join("STUBSRC-other-file.mp4"))];
+        let other = dir.path().join("STUBSRC-other-file.mkv");
+        std::fs::write(&other, b"a different film").unwrap();
+        let sink = Sink::default();
+        let ctrl = Control::new(&sink, "yes");
+        let s = settings("replace", dir.path(), "libx264", "h264");
+        let (done, ..) = run(&sink, &ctrl, &mut queue, &s, plan);
+
+        assert_eq!(done, 1);
+        let logs = sink.logs.lock().unwrap().join("\n");
+        let line = format!(
+            "WARNING: Replaced an existing file that was not the source: {}",
+            other.display()
+        );
+        assert_eq!(logs.matches(&line).count(), 1, "{logs}");
+    }
+}
