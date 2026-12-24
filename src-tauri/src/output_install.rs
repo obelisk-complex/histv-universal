@@ -19,38 +19,34 @@ use std::time::{Duration, Instant};
 /// Folder, beside each destination, that holds its staged files.
 pub const STAGING_DIR: &str = ".histv-tmp";
 
-/// Marks an output folder HISTV found empty or made itself, so everything in
-/// it may be treated as an earlier encode.
-pub const OUTPUT_MARKER: &str = ".histv-output";
-
-/// Create the output folder `dir`, and mark it if it holds nothing yet but
-/// HISTV's own log and staging folders.
-pub fn claim_output_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let ours = |name: std::ffi::OsString| name == "ffmpeg_logs" || is_staging_dir(&name);
-    if std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().all(|e| ours(e.file_name()))) {
-        // Without the marker a later run only errs towards keeping files.
-        let _ = std::fs::File::create(dir.join(OUTPUT_MARKER));
-    }
-    Ok(())
-}
-
-/// The files among `skipped` (what a folder search left out, as files or
-/// folders) that are not known to be earlier encodes, so may be originals.
-pub fn possible_originals(skipped: &[PathBuf]) -> Vec<PathBuf> {
-    let unmarked = |dir: Option<&Path>| dir.is_some_and(|d| !d.join(OUTPUT_MARKER).exists());
-    let mut kept = Vec::new();
-    for path in skipped {
-        if path.is_dir() {
-            if unmarked(Some(path)) {
-                let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
-                kept.extend(entries.map(|e| e.path()).filter(|p| p.is_file()));
-            }
-        } else if unmarked(path.parent()) {
-            kept.push(path.clone());
-        }
-    }
-    kept
+/// True when the folder holding `output` is inside one of `input_folders`
+/// (or is one), or holds one, so a file already there may be an original.
+pub fn in_input_folder(output: &Path, input_folders: &[PathBuf]) -> bool {
+    let spellings = |p: &Path| {
+        [std::path::absolute(p).ok(), std::fs::canonicalize(p).ok()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+    };
+    let within = |inner: &[PathBuf], outer: &Path| {
+        inner
+            .iter()
+            .flat_map(|p| p.ancestors())
+            .any(|a| is_same_file(a, outer))
+    };
+    let Some(dir) = output.parent() else {
+        return false;
+    };
+    // A bare file name is in the current folder.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let dirs = spellings(dir);
+    input_folders
+        .iter()
+        .any(|input| within(&dirs, input) || within(&spellings(input), dir))
 }
 
 /// True for a folder that holds staged files: `STAGING_DIR` or a fallback.
@@ -568,6 +564,28 @@ mod tests {
         p.record_output(&src, &out); // source deleted
         assert!(p.is_sole_copy(&out));
         assert!(!p.is_sole_copy(&src));
+    }
+
+    #[test]
+    fn an_output_folder_overlapping_an_added_folder_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        for d in ["lib/sub/out", "library/out"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let inside =
+            |p: &str, root: &Path| in_input_folder(&dir.path().join(p), &[root.to_path_buf()]);
+        assert!(inside("lib/sub/out/a.mkv", &lib));
+        assert!(inside("lib/a.mkv", &lib));
+        assert!(inside("lib/sub/a.mkv", &lib.join("sub/out")));
+        assert!(!inside("library/out/a.mkv", &lib));
+        assert!(!in_input_folder(&lib.join("a.mkv"), &[]));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(lib.join("sub"), &link).unwrap();
+            assert!(inside("link/out/a.mkv", &lib));
+        }
     }
 
     #[test]

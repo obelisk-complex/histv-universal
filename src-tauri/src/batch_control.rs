@@ -18,15 +18,15 @@ pub struct CliBatchControl {
     is_tty: bool,
     overwrite_policy: OverwritePolicy,
     fallback_policy: FallbackPolicy,
-    /// Files no encode may replace.
-    keep: Vec<std::path::PathBuf>,
+    /// Folders named as inputs.
+    input_folders: Vec<std::path::PathBuf>,
 }
 
 impl CliBatchControl {
     pub fn new(
         overwrite_policy: OverwritePolicy,
         fallback_policy: FallbackPolicy,
-        keep: Vec<std::path::PathBuf>,
+        input_folders: Vec<std::path::PathBuf>,
     ) -> Arc<Self> {
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
         let state = Arc::new(Self {
@@ -37,7 +37,7 @@ impl CliBatchControl {
             is_tty,
             overwrite_policy,
             fallback_policy,
-            keep,
+            input_folders,
         });
 
         // Register Ctrl+C handler
@@ -105,9 +105,7 @@ impl BatchControl for CliBatchControl {
     }
 
     fn keeps(&self, path: &std::path::Path) -> bool {
-        self.keep
-            .iter()
-            .any(|k| histv_lib::output_install::is_same_file(k, path))
+        histv_lib::output_install::in_input_folder(path, &self.input_folders)
     }
 
     fn overwrite_prompt(&self, path: &str) -> String {

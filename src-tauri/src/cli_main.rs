@@ -81,7 +81,7 @@ fn main() {
         .unwrap_or(false);
 
     // ── File collection + probing ─────────────────────────────
-    let (mut queue_items, skipped) = collect_and_probe_files(&args, &rt, &sink, is_tty);
+    let mut queue_items = collect_and_probe_files(&args, &rt, &sink, is_tty);
 
     // ── Repair tags mode (early exit) ─────────────────────────
     if args.repair_tags || args.deep_repair {
@@ -120,14 +120,7 @@ fn main() {
     }
 
     // ── Batch execution ───────────────────────────────────────
-    let exit_code = run_batch(
-        &args,
-        &rt,
-        &mut queue_items,
-        histv_lib::output_install::possible_originals(&skipped),
-        &video_encoders,
-        &sink,
-    );
+    let exit_code = run_batch(&args, &rt, &mut queue_items, &video_encoders, &sink);
 
     std::process::exit(exit_code);
 }
@@ -142,7 +135,7 @@ fn collect_and_probe_files(
     rt: &tokio::runtime::Runtime,
     sink: &Arc<cli_sink::CliSink>,
     is_tty: bool,
-) -> (Vec<QueueItem>, Vec<PathBuf>) {
+) -> Vec<QueueItem> {
     if args.inputs.is_empty() {
         eprintln!("No input files specified. Use histv-cli --help for usage.");
         std::process::exit(3);
@@ -164,7 +157,7 @@ fn collect_and_probe_files(
     };
     let (add_result, excluded) =
         queue::add_paths_to_queue_excluding(&mut queue_items, &input_paths, skip);
-    for path in &excluded {
+    for path in excluded {
         let what = if path.is_dir() {
             "Not searching the output folder"
         } else {
@@ -270,7 +263,7 @@ fn collect_and_probe_files(
         ));
     }
 
-    (queue_items, excluded)
+    queue_items
 }
 
 /// Run the `--repair-tags` / `--deep-repair` mode and print results.
@@ -976,7 +969,6 @@ fn run_batch(
     args: &cli::CliArgs,
     rt: &tokio::runtime::Runtime,
     queue_items: &mut [QueueItem],
-    keep: Vec<PathBuf>,
     detected_encoders: &[EncoderInfo],
     sink: &cli_sink::CliSink,
 ) -> i32 {
@@ -1022,8 +1014,12 @@ fn run_batch(
     }
 
     // Create batch control with signal handling
-    let batch_control =
-        batch_control::CliBatchControl::new(args.overwrite.clone(), args.fallback.clone(), keep);
+    let input_folders = args.inputs.iter().filter(|p| p.is_dir()).cloned().collect();
+    let batch_control = batch_control::CliBatchControl::new(
+        args.overwrite.clone(),
+        args.fallback.clone(),
+        input_folders,
+    );
 
     // Build settings struct
     let output_folder_str = args.output.to_string_lossy().to_string();

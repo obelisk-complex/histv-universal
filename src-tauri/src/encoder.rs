@@ -3065,12 +3065,7 @@ async fn encode_single_file(
                 Some(d) => d.to_path_buf(),
                 None => input_dir.join("output"),
             };
-            // A staged file's local folder is not an output folder to mark.
-            let made = match output_dir_override {
-                Some(_) => std::fs::create_dir_all(&out_dir),
-                None => crate::output_install::claim_output_dir(&out_dir),
-            };
-            if let Err(e) = made {
+            if let Err(e) = std::fs::create_dir_all(&out_dir) {
                 let err_msg = format!("  ERROR: Could not create output folder: {e}");
                 sink.log(&err_msg);
                 write_log(log_writer, &err_msg);
@@ -3152,7 +3147,7 @@ async fn encode_single_file(
     let refusal = match existing {
         crate::output_install::ExistingOutput::IsSource => Some("  ERROR: The output would replace the source file. Choose a different output folder, or use Replace mode.".to_string()),
         crate::output_install::ExistingOutput::IsOtherSource => Some(format!(
-            "  ERROR: The output {} is the source of another file in this batch.",
+            "  ERROR: The output {} is the source of another file in the queue.",
             destination.display()
         )),
         crate::output_install::ExistingOutput::IsSoleCopy => Some(format!(
@@ -3169,11 +3164,8 @@ async fn encode_single_file(
         return EncodeFileResult::Failed;
     }
     if existing == crate::output_install::ExistingOutput::Ask {
-        if batch_control.keeps(&destination) {
-            let msg = format!(
-                "  Skipped: {} may be an original, as it is not known to be an earlier HISTV encode. Move it, or choose another output folder.",
-                destination.display()
-            );
+        if !is_replace_mode && batch_control.keeps(&destination) {
+            let msg = kept_file_message(&destination);
             sink.log(&msg);
             write_log(log_writer, &msg);
             queue[idx].status = QueueItemStatus::Skipped;
@@ -4237,6 +4229,14 @@ enum Delivery {
     Failed,
 }
 
+/// Why an existing file in an output folder was not replaced.
+fn kept_file_message(path: &std::path::Path) -> String {
+    format!(
+        "  Kept: {} already exists and was not replaced. Its folder overlaps a folder you added, so it may be an original. Move or rename it, or use an output folder outside your input folders.",
+        path.display()
+    )
+}
+
 /// Where a staged file's encode is delivered: the remote source's folder
 /// (replace), an `output` folder beside the source (beside), or the output
 /// folder (folder).
@@ -4325,7 +4325,7 @@ async fn deliver_staged_output(
         }
         crate::output_install::ExistingOutput::IsOtherSource => {
             sink.log(&format!(
-                "  ERROR: Not copied back: {} is the source of another file in this batch.",
+                "  ERROR: Not copied back: {} is the source of another file in the queue.",
                 dest.display()
             ));
             kept();
@@ -4341,6 +4341,13 @@ async fn deliver_staged_output(
         }
         // Answered before the encode.
         crate::output_install::ExistingOutput::Ask if existed_before => {}
+        crate::output_install::ExistingOutput::Ask if !is_replace && batch_control.keeps(&dest) => {
+            let msg = kept_file_message(&dest);
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            kept();
+            return Delivery::Declined;
+        }
         crate::output_install::ExistingOutput::Ask => {
             let answer = if batch_cancelled {
                 OverwriteAnswer::Cancel
@@ -4364,7 +4371,7 @@ async fn deliver_staged_output(
         crate::output_install::ExistingOutput::Proceed => {}
     }
 
-    let _ = crate::output_install::claim_output_dir(&dest_dir);
+    let _ = std::fs::create_dir_all(&dest_dir);
     sink.log(&format!(
         "  Moving staged output to remote: {} → {}",
         local_output.display(),
@@ -4550,11 +4557,6 @@ async fn run_encode_loop_impl(
         output_is_remote || mc.is_remote(std::path::Path::new(&settings.output_folder))
     };
 
-    // Before the logs below put anything in it. A failure shows up per file.
-    if settings.output_mode == "folder" {
-        let _ = crate::output_install::claim_output_dir(output_dir);
-    }
-
     // ── Incremental log file (#7) ──
     // Open the log file at batch start and append each line as it's produced,
     // instead of buffering all lines in a Vec<String>.
@@ -4664,7 +4666,10 @@ async fn run_encode_loop_impl(
     // Every queued file's own path, taken before staging rewrites the paths
     // of remote files: a delivery must never replace another file's source.
     let protected = crate::output_install::ProtectedPaths::new(
-        queue.iter().map(|q| std::path::PathBuf::from(&q.full_path)),
+        queue
+            .iter()
+            .map(|q| std::path::PathBuf::from(&q.full_path))
+            .chain(batch_control.other_originals()),
     );
 
     // Declared outside the loop so cleanup runs even if `break 'outer` exits early.

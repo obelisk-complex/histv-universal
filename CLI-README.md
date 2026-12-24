@@ -167,7 +167,7 @@ With `--compat`, audio is always AAC. Each track the choice could not apply to i
 | `--overwrite <POLICY>` | `ask` | When another file is at the output path: `ask`, `yes`, `skip`. A file that appears there during an encode is left alone |
 | `--delete-source` | | Delete each source after a successful encode |
 
-HISTV marks an output folder it finds empty or creates with a `.histv-output` file. A folder search leaves the output folder out; without the marker, files already in it may be originals, so they are not replaced, whatever `--overwrite` says. This includes outputs from earlier HISTV versions: move them, or choose another output folder.
+When the output folder is inside a folder you named as an input, or contains one, a file already in the output folder is never replaced, whatever `--overwrite` says: it may be an original. This includes the default `./output` when you encode `.`, and `beside` mode on a folder, so to encode a file again, move or rename the earlier encode or use an output folder outside your inputs.
 
 </details>
 

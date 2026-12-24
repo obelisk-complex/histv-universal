@@ -42,13 +42,15 @@ case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
 case "$in" in *SLOW*) sleep 5 ;; esac
+case "$in" in *LATER*) printf theirs > "$(cat "{root}/$(basename "$in").dest")" ;; esac
 case "$in" in *APPEAR*) n=$(basename "$in"); printf theirs > "$(dirname "$(dirname "$last")")/${{n%.*}}.mkv" ;; esac
 case "$in" in *HWFAIL*) case "$*" in *nvenc*) printf partial > "$last"; exit 1 ;; esac ;;
   *FAIL*) printf partial > "$last"; exit 1 ;; esac
 printf 'ENCODED:%s' "$in" > "$last"
 exit 0
 "#,
-            real = real.display()
+            real = real.display(),
+            root = root.display()
         );
         let stub = bin.join("ffmpeg");
         std::fs::write(&stub, script).unwrap();
@@ -105,6 +107,10 @@ struct Control<'a> {
     fallback: &'static str,
     fallback_offered: AtomicBool,
     prompts: Mutex<Vec<String>>,
+    /// Folders the user added.
+    inputs: Vec<PathBuf>,
+    /// Originals in the queue but outside the batch.
+    originals: Vec<PathBuf>,
 }
 
 impl<'a> Control<'a> {
@@ -115,6 +121,8 @@ impl<'a> Control<'a> {
             fallback: "no",
             fallback_offered: AtomicBool::new(false),
             prompts: Mutex::new(Vec::new()),
+            inputs: Vec::new(),
+            originals: Vec::new(),
         }
     }
 }
@@ -137,6 +145,12 @@ impl BatchControl for Control<'_> {
     fn overwrite_prompt(&self, path: &str) -> String {
         self.prompts.lock().unwrap().push(path.to_string());
         self.overwrite.to_string()
+    }
+    fn keeps(&self, path: &Path) -> bool {
+        histv_lib::output_install::in_input_folder(path, &self.inputs)
+    }
+    fn other_originals(&self) -> Vec<PathBuf> {
+        self.originals.clone()
     }
     fn hw_fallback_offered(&self) -> bool {
         self.fallback_offered.load(Ordering::SeqCst)
@@ -236,7 +250,7 @@ fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "ffmpeg_logs" && n != ".histv-output")
+        .filter(|n| n != "ffmpeg_logs")
         .collect();
     v.sort();
     v
@@ -1124,4 +1138,102 @@ fn a_file_appearing_during_the_encode_is_not_overwritten() {
         assert_eq!(std::fs::read(&src).unwrap(), vec![b's'; 1000], "{mode}");
         assert!(logs.contains("The encoded file is kept at"), "{logs}");
     }
+}
+
+/// A file already in an output folder inside an added folder may be an
+/// original, so no overwrite answer replaces it.
+#[test]
+fn a_file_in_an_output_folder_inside_an_input_folder_is_kept() {
+    setup();
+    for (mode, staged) in [("folder", false), ("folder", true), ("beside", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir
+            .path()
+            .join(if mode == "folder" { "out" } else { "output" });
+        std::fs::create_dir_all(&out).unwrap();
+        let theirs = out.join("STUBSRC-kept.mkv");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let mut queue = vec![source(&dir.path().join("STUBSRC-kept.avi"))];
+        let sink = Sink::default();
+        let mut ctrl = Control::new(&sink, "yes");
+        ctrl.inputs = vec![dir.path().to_path_buf()];
+        let s = settings(mode, &out, "libx264", "h264");
+        let (done, failed, skipped, _) = if staged {
+            run_remote_output(&sink, &ctrl, &mut queue, &s, wave(1))
+        } else {
+            run(&sink, &ctrl, &mut queue, &s, local_plan(1))
+        };
+
+        let logs = sink.logs.lock().unwrap().join("\n");
+        assert_eq!((done, failed, skipped), (0, 0, 1), "{mode}: {logs}");
+        assert_eq!(read_string(&theirs), "theirs", "{mode}");
+        assert!(logs.contains("Kept: "), "{mode}: {logs}");
+        assert!(ctrl.prompts.lock().unwrap().is_empty(), "{mode}");
+    }
+}
+
+/// Replace mode has no output folder: another file at the output name is
+/// still asked about.
+#[test]
+fn replace_mode_still_asks_inside_an_input_folder() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("STUBSRC-ask.mkv"), b"theirs").unwrap();
+    let mut queue = vec![source(&dir.path().join("STUBSRC-ask.avi"))];
+    let sink = Sink::default();
+    let mut ctrl = Control::new(&sink, "yes");
+    ctrl.inputs = vec![dir.path().to_path_buf()];
+    let s = settings("replace", dir.path(), "libx264", "h264");
+    let (done, ..) = run(&sink, &ctrl, &mut queue, &s, local_plan(1));
+    assert_eq!(done, 1);
+    assert_eq!(ctrl.prompts.lock().unwrap().len(), 1);
+}
+
+/// The same for a file that turns up while a staged encode runs.
+#[test]
+fn a_file_appearing_in_a_nested_output_folder_is_not_replaced() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let theirs = out.join("STUBSRC-LATER.mkv");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("output-safety");
+    std::fs::write(
+        root.join("0_STUBSRC-LATER.avi.dest"),
+        theirs.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    let mut queue = vec![source(&dir.path().join("STUBSRC-LATER.avi"))];
+    let sink = Sink::default();
+    let mut ctrl = Control::new(&sink, "yes");
+    ctrl.inputs = vec![dir.path().to_path_buf()];
+    let s = settings("folder", &out, "libx264", "h264");
+    let (done, ..) = run_remote_output(&sink, &ctrl, &mut queue, &s, wave(1));
+
+    let logs = sink.logs.lock().unwrap().join("\n");
+    assert_eq!(done, 0, "{logs}");
+    assert_eq!(read_string(&theirs), "theirs", "{logs}");
+    assert!(ctrl.prompts.lock().unwrap().is_empty(), "{logs}");
+}
+
+/// An original that is in the queue but not in this batch (a Failed row in
+/// the GUI) is not replaced by another row's output.
+#[test]
+fn an_original_outside_the_batch_is_never_replaced() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let original = out.join("STUBSRC-row.mkv");
+    std::fs::write(&original, b"an original").unwrap();
+    let mut queue = vec![source(&dir.path().join("STUBSRC-row.avi"))];
+    let sink = Sink::default();
+    let mut ctrl = Control::new(&sink, "yes");
+    ctrl.originals = vec![original.clone()];
+    let s = settings("folder", &out, "libx264", "h264");
+    let (done, failed, ..) = run(&sink, &ctrl, &mut queue, &s, local_plan(1));
+
+    let logs = sink.logs.lock().unwrap().join("\n");
+    assert_eq!((done, failed), (0, 1), "{logs}");
+    assert_eq!(read_string(&original), "an original", "{logs}");
 }
