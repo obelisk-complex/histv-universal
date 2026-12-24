@@ -125,13 +125,22 @@ jobs:
         working-directory: src-tauri
         run: cargo check --features ${{ matrix.features }} --all-targets
 
+      # The release pipeline builds the CLI with this feature set.
+      - name: Cargo check (CLI-only, release feature set)
+        working-directory: src-tauri
+        run: cargo check --no-default-features --features cli --lib --bin histv-cli
+
       # A pinned HISTV build of ffmpeg, used here by the tests only.
       - name: Put ffmpeg on PATH for the tests
         shell: bash
         run: |
           curl -fsSL --retry 3 -o ffmpeg.zip \
             "https://github.com/${GITHUB_REPOSITORY}/releases/download/ffmpeg-n8.1.3-histv.2/${{ matrix.ffmpeg_asset }}"
-          echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | shasum -a 256 -c -
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | sha256sum -c -
+          else
+            echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | shasum -a 256 -c -
+          fi
           unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
           chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
