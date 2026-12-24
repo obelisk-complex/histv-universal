@@ -264,10 +264,11 @@ fn run_repair_tags(
         .collect();
 
     let is_deep = args.deep_repair;
-    let mode_label = if is_deep {
-        "Deep repairing"
-    } else {
-        "Repairing"
+    let dry_run = args.dry_run;
+    let mode_label = match (dry_run, is_deep) {
+        (true, _) => "Checking",
+        (false, true) => "Deep repairing",
+        (false, false) => "Repairing",
     };
     eprintln!();
     eprintln!("{} MKV stream statistics tags...", mode_label);
@@ -300,9 +301,9 @@ fn run_repair_tags(
         }
 
         let result = if is_deep {
-            rt.block_on(histv_lib::mkv_tags::deep_repair(path, sink))
+            rt.block_on(histv_lib::mkv_tags::deep_repair(path, dry_run, sink))
         } else {
-            rt.block_on(histv_lib::mkv_tags::repair_file_tags(path, sink))
+            rt.block_on(histv_lib::mkv_tags::repair_file_tags(path, dry_run, sink))
         };
 
         if is_tty {
@@ -313,10 +314,11 @@ fn run_repair_tags(
             Ok((n, bps)) if n > 0 => {
                 let mbps = bps as f64 / 1_000_000.0;
                 eprintln!(
-                    "  ({}/{}) {} - updated {} tag{} (video: {:.2}Mbps)",
+                    "  ({}/{}) {} - {} {} tag{} (video: {:.2}Mbps)",
                     i + 1,
                     total,
                     item.file_name,
+                    if dry_run { "would update" } else { "updated" },
                     n,
                     if n == 1 { "" } else { "s" },
                     mbps
@@ -340,12 +342,14 @@ fn run_repair_tags(
     }
 
     eprintln!();
-    eprintln!(
-        "Repair complete. {} file{} updated, {} skipped.",
-        repaired,
-        if repaired == 1 { "" } else { "s" },
-        skipped
-    );
+    let plural = if repaired == 1 { "" } else { "s" };
+    if dry_run {
+        eprintln!(
+            "Dry run complete. {repaired} file{plural} would be updated, {skipped} skipped. No files were modified."
+        );
+    } else {
+        eprintln!("Repair complete. {repaired} file{plural} updated, {skipped} skipped.");
+    }
 }
 
 /// The settings the plan is worked out from.

@@ -151,7 +151,9 @@ pub struct CliArgs {
     pub delete_source: bool,
 
     // ── Behaviour ──────────────────────────────────────────────
-    /// Probe all files and print the encoding plan, then exit
+    /// Probe all files and print the encoding plan, then exit. With
+    /// --repair-tags or --deep-repair, list what would be repaired.
+    /// Source files are not modified.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
