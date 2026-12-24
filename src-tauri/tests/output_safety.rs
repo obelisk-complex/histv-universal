@@ -793,3 +793,38 @@ fn kept_encode_is_in_the_staging_folder_named_in_the_log() {
     assert!(read_string(kept).starts_with("ENCODED:"));
     assert_eq!(names(&out.join(".histv-tmp")).len(), 1);
 }
+
+/// The log warns about sidecars beside the source the user queued, whether
+/// the file is encoded in place or from a staged copy, and leaves them alone.
+#[test]
+fn replace_mode_warns_before_an_extension_change_strands_sidecars() {
+    setup();
+    for plan in [local_plan(1), wave(1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("STUBSRC-side.mkv");
+        let mut queue = vec![source(&src)];
+        let srt = dir.path().join("STUBSRC-side.en.srt");
+        std::fs::write(&srt, b"subtitles").unwrap();
+
+        let sink = Sink::default();
+        let ctrl = Control::new(&sink, "yes");
+        let mut s = settings("replace", dir.path(), "libx264", "h264");
+        s.output_container = "mp4".to_string();
+        let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, plan);
+
+        assert_eq!((done, failed), (1, 0));
+        let logs = sink.logs.lock().unwrap();
+        let warnings: Vec<&String> = logs
+            .iter()
+            .filter(|l| l.contains("Sonarr/Radarr"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{logs:#?}");
+        assert!(warnings[0].starts_with("  WARNING: STUBSRC-side.mkv: "));
+        assert!(
+            warnings[0].contains(": STUBSRC-side.en.srt. "),
+            "{}",
+            warnings[0]
+        );
+        assert_eq!(std::fs::read(&srt).unwrap(), b"subtitles");
+    }
+}
