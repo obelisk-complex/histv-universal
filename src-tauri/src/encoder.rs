@@ -1,9 +1,9 @@
+#[cfg(feature = "dovi")]
 use crate::dovi_pipeline;
 use crate::events::{BatchControl, EventSink};
 use crate::ffmpeg as ffbin;
 #[cfg(feature = "dovi")]
 use crate::hdr10plus_pipeline;
-#[cfg(feature = "dovi")]
 use crate::output_install::{is_same_file, may_be_same_file};
 use crate::queue::{QueueItem, QueueItemStatus};
 use crate::staging::{StagingContext, WaveItem};
