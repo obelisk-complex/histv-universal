@@ -157,3 +157,31 @@ fn relative_output_dot_keeps_the_source() {
 fn absolute_output_over_the_source_keeps_it() {
     source_survives_output_over_it(false);
 }
+
+/// The default output folder sits inside the folder being scanned, so a second
+/// run finds the first run's output.
+#[test]
+fn a_second_run_over_the_same_folder_succeeds() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    stale_tag_mkv(&dir.path().join("v.mkv"));
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+            .args([".", "--overwrite", "yes", "-e", "libx264", "-b", "0.05"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    for attempt in 1..=2 {
+        let out = run();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "run {attempt}: {err}");
+    }
+}
