@@ -607,10 +607,7 @@ impl BatchControl for CancelAfterFirst<'_> {
 
 #[test]
 fn a_folder_scan_leaves_earlier_outputs_alone() {
-    for (mode, plan) in [
-        ("folder", local_plan as fn(usize) -> _),
-        ("beside", wave_plan),
-    ] {
+    for (mode, plan) in [("local", local_plan as fn(usize) -> _), ("wave", wave_plan)] {
         setup();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("output");
@@ -622,7 +619,7 @@ fn a_folder_scan_leaves_earlier_outputs_alone() {
         for item in &mut queue {
             item.scan_root = root.clone();
         }
-        let s = settings(mode, &out, "libx264", "h264");
+        let s = settings("beside", &out, "libx264", "h264");
 
         let got = run(
             &Sink::default(),

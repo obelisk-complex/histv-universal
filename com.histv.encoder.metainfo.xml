@@ -106,7 +106,7 @@
         <p>Command line: flags typed after a file name were read as more file names, so --dry-run encoded your files and options such as -o and --output-mode were ignored. A file name that begins with "-" now needs -- before it.</p>
         <p>--dry-run no longer changes your files. Before, it rewrote the statistics tags in MKV files, including with --repair-tags and --deep-repair.</p>
         <p>Network shares: in Replace mode, two files with the same name in different folders could leave one holding the other's video. With the output on a share, a file that could not be copied for encoding could be deleted by delete-source without its encode being delivered, a failed copy back was reported as done and the encode deleted, and overwrite "skip" was ignored.</p>
-        <p>An existing file is now replaced only by a finished encode. Replace mode asks before overwriting a different file that has the new name, and two files in one batch can no longer overwrite each other's only copy. Scanning a folder again skips the earlier output inside it.</p>
+        <p>An existing file is now replaced only by a finished encode. Replace mode asks before overwriting a different file that has the new name, and two files in one batch can no longer overwrite each other's only copy. Scanning a folder again skips the earlier run's default output inside it.</p>
         <p>Delete-source does not remove originals that were copied from a network share for encoding, and now says so instead of reporting them deleted.</p>
       </description>
     </release>
