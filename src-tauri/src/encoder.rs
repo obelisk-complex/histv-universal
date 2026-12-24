@@ -5794,12 +5794,52 @@ enum TrackAction {
     },
 }
 
-/// Matroska has no mapping for these, so ffmpeg cannot copy them into MKV.
+/// True when ffmpeg's AC3 and EAC3 encoders can write every channel of the
+/// track. Given a layout they lack, they silently write fewer channels.
+fn ac3_keeps_all_channels(stream: &crate::queue::AudioStreamInfo) -> bool {
+    stream.channels <= 6
+        && matches!(
+            stream.channel_layout.as_str(),
+            "" | "mono"
+                | "stereo"
+                | "downmix"
+                | "2.1"
+                | "3.0"
+                | "3.0(back)"
+                | "3.1"
+                | "4.0"
+                | "quad"
+                | "quad(side)"
+                | "4.1"
+                | "5.0"
+                | "5.0(side)"
+                | "5.1"
+                | "5.1(side)"
+        )
+}
+
+/// Matroska has no mapping for some codecs, so ffmpeg cannot copy them into
+/// MKV: S302M, and every PCM format but those listed.
 fn can_copy_audio(codec: &str, container_ext: &str) -> bool {
     if container_ext == "mp4" {
         is_mp4_compatible_audio(codec)
     } else {
-        !matches!(codec, "pcm_bluray" | "pcm_dvd" | "s302m")
+        let pcm_with_mapping = matches!(
+            codec,
+            "pcm_alaw"
+                | "pcm_mulaw"
+                | "pcm_u8"
+                | "pcm_s16le"
+                | "pcm_s16be"
+                | "pcm_s24le"
+                | "pcm_s24be"
+                | "pcm_s32le"
+                | "pcm_s32be"
+                | "pcm_s64le"
+                | "pcm_f32le"
+                | "pcm_f64le"
+        );
+        codec != "s302m" && (!codec.starts_with("pcm_") || pcm_with_mapping)
     }
 }
 
@@ -5830,15 +5870,15 @@ fn chosen_track(
         kbps: None,
         channels: None,
     };
-    // ffmpeg's AC3 and EAC3 encoders stop at 5.1.
-    let downmix = (stream.channels > 6).then_some(6);
+    // To 5.1, so that AC3 and EAC3 do not drop a channel on their own.
+    let downmix = (!ac3_keeps_all_channels(stream)).then_some(6);
 
     Some(match *strategy {
         AudioStrategy::Passthrough { .. } if copy_safe => (TrackAction::Copy, None),
         AudioStrategy::Passthrough { .. } if container_ext != "mp4" => (
             flac,
             Some(format!(
-                "{} cannot be copied into {container}, storing it losslessly as FLAC",
+                "{} cannot be copied into {container}, storing it as FLAC",
                 stream.codec
             )),
         ),
@@ -5870,17 +5910,21 @@ fn chosen_track(
             } else if downmix.is_none() {
                 (encode, None)
             } else {
-                let why = format!(
-                    "{name} takes at most 5.1 and this track has {} channels",
-                    stream.channels
-                );
+                let why = if stream.channels > 6 {
+                    format!(
+                        "{name} takes at most 5.1 and this track has {} channels",
+                        stream.channels
+                    )
+                } else {
+                    format!("{name} has no {} channel layout", stream.channel_layout)
+                };
                 if copy_safe {
                     (
                         TrackAction::Copy,
                         Some(format!("{why}, keeping the original {}", stream.codec)),
                     )
                 } else if container_ext != "mp4" {
-                    (flac, Some(format!("{why}, storing it losslessly as FLAC")))
+                    (flac, Some(format!("{why}, storing it as FLAC")))
                 } else {
                     (encode, Some(format!("{why}, downmixing to 5.1")))
                 }
@@ -6868,6 +6912,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 448,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6883,6 +6928,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 768,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6900,6 +6946,7 @@ mod tests {
             codec: "eac3".to_string(),
             bitrate_kbps: 640,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6916,6 +6963,7 @@ mod tests {
             codec: "opus".to_string(),
             bitrate_kbps: 768,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6931,6 +6979,7 @@ mod tests {
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6945,6 +6994,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 256,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6959,6 +7009,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 768,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6975,6 +7026,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 448,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6991,6 +7043,7 @@ mod tests {
             codec: "eac3".to_string(),
             bitrate_kbps: 768,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7016,6 +7069,7 @@ mod tests {
             codec: "unknown".to_string(),
             bitrate_kbps: 0,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7033,12 +7087,14 @@ mod tests {
                 codec: "ac3".to_string(),
                 bitrate_kbps: 384,
                 channels: 2,
+                channel_layout: String::new(),
             },
             AudioStreamInfo {
                 index: 1,
                 codec: "ac3".to_string(),
                 bitrate_kbps: 768,
                 channels: 2,
+                channel_layout: String::new(),
             },
         ];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
@@ -7362,6 +7418,7 @@ mod tests {
             codec: "opus".to_string(),
             bitrate_kbps: 200,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7378,6 +7435,7 @@ mod tests {
             codec: "vorbis".to_string(),
             bitrate_kbps: 300,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7394,6 +7452,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 200,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7410,6 +7469,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 800,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7654,6 +7714,7 @@ mod tests {
             codec: "aac".into(),
             bitrate_kbps,
             channels,
+            channel_layout: String::new(),
         };
         assert_eq!(chosen_bitrate(&track(128, 2), "ac3", 640), 192);
         assert_eq!(chosen_bitrate(&track(256, 2), "ac3", 640), 256);
@@ -7755,6 +7816,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7779,6 +7841,7 @@ mod tests {
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7803,6 +7866,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 448,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7827,6 +7891,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7844,6 +7909,7 @@ mod tests {
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7860,6 +7926,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7875,6 +7942,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 256,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7891,12 +7959,14 @@ mod tests {
                 codec: "aac".to_string(),
                 bitrate_kbps: 256,
                 channels: 2,
+                channel_layout: String::new(),
             },
             AudioStreamInfo {
                 index: 1,
                 codec: "dts".to_string(),
                 bitrate_kbps: 1509,
                 channels: 2,
+                channel_layout: String::new(),
             },
         ];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };

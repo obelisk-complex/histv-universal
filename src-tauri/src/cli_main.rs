@@ -1663,6 +1663,7 @@ mod tests {
             codec: "aac".into(),
             bitrate_kbps: 160,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let vbr = EncodeDecision::Vbr {
             target_bps: 4_000_000,
