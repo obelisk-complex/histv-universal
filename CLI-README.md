@@ -154,7 +154,7 @@ The plan table shows each file's source size, estimated output size, resolution,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-o, --output <DIR>` | `./output` | Folder for encoded files (in `folder` mode) and logs (in every mode) |
+| `-o, --output <DIR>` | `./output` | Folder for encoded files (in `folder` mode) and logs (in every mode). In `folder` mode a folder search does not look inside it. |
 | `--output-mode <MODE>` | `folder` | `folder` (use `--output`), `beside` (an `output` folder next to each source), `replace` (swap the source) |
 | `--container <FMT>` | `auto` | `auto` (MP4 for .mp4 and .m4v sources, MKV for the rest), `mkv`, `mp4`. MP4 keeps text subtitles only. |
 | `--overwrite <POLICY>` | `ask` | When another file is at the output path: `ask`, `yes`, `skip` |

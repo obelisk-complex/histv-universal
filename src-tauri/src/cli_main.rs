@@ -148,7 +148,18 @@ fn collect_and_probe_files(
         .collect();
 
     let mut queue_items: Vec<QueueItem> = Vec::new();
-    let add_result = queue::add_paths_to_queue(&mut queue_items, &input_paths);
+    // Earlier runs' encodes in the output folder are not sources.
+    let output_folder = (matches!(args.output_mode, cli::OutputMode::Folder)
+        && !(args.repair_tags || args.deep_repair))
+        .then_some(args.output.as_path());
+    let (add_result, excluded) =
+        queue::add_paths_to_queue_excluding(&mut queue_items, &input_paths, output_folder);
+    for dir in excluded {
+        sink.log(&format!(
+            "Not searching the output folder: {}",
+            dir.display()
+        ));
+    }
 
     if add_result.count == 0 {
         eprintln!("No supported video files found in the given inputs.");
@@ -454,6 +465,48 @@ fn sidecar_warning_lines(
         .collect()
 }
 
+/// Replace-mode files in the plan whose encode will land on an existing file
+/// that is not the source. Only `--overwrite yes` replaces it unasked.
+fn replaced_file_warning_lines(
+    items: &[&QueueItem],
+    args: &cli::CliArgs,
+    detected_encoders: &[EncoderInfo],
+) -> Vec<String> {
+    if !matches!(args.output_mode, cli::OutputMode::Replace)
+        || !matches!(args.overwrite, cli::OverwritePolicy::Yes)
+    {
+        return Vec::new();
+    }
+    let settings = decision_settings(args);
+    items
+        .iter()
+        .filter_map(|item| {
+            let ext = encoder::resolve_output_ext(
+                &item.full_path,
+                &item.probe.video_codec,
+                item.probe.dovi_profile,
+                &settings,
+                !args.no_hdr,
+                detected_encoders,
+            );
+            let source = std::path::Path::new(&item.full_path);
+            let name = format!("{}.{}", item.base_name, ext);
+            let target = source.with_file_name(&name);
+            // Another queued file's source is refused, not replaced.
+            let replaced = target.exists()
+                && !std::iter::once(source)
+                    .chain(items.iter().map(|i| std::path::Path::new(&i.full_path)))
+                    .any(|p| histv_lib::output_install::is_same_file(&target, p));
+            replaced.then(|| {
+                format!(
+                    "WARNING: {}: {name} already exists and will be replaced",
+                    item.file_name
+                )
+            })
+        })
+        .collect()
+}
+
 /// Print the full dry-run plan: decision table, DV/HDR10+ warnings,
 /// disk-space estimate, and staging plan for remote mounts.
 #[allow(clippy::too_many_arguments)]
@@ -608,7 +661,14 @@ fn print_dry_run_plan(
         );
     }
 
-    for line in sidecar_warning_lines(&probed_items, args, detected_encoders) {
+    for line in replaced_file_warning_lines(&probed_items, args, detected_encoders)
+        .into_iter()
+        .chain(sidecar_warning_lines(
+            &probed_items,
+            args,
+            detected_encoders,
+        ))
+    {
         eprintln!("         {line}");
     }
 
