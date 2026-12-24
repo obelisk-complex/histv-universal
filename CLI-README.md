@@ -164,8 +164,10 @@ With `--compat`, audio is always AAC. Each track the choice could not apply to i
 | `-o, --output <DIR>` | `./output` | Folder for encoded files (in `folder` mode) and logs (in every mode). In `folder` mode a folder search does not look inside it. |
 | `--output-mode <MODE>` | `folder` | `folder` (use `--output`), `beside` (an `output` folder next to each source; a folder search skips a file there that has the same name, extension aside, as a video beside the folder), `replace` (swap the source) |
 | `--container <FMT>` | `auto` | `auto` (MP4 for .mp4 and .m4v sources, MKV for the rest), `mkv`, `mp4`. MP4 keeps text subtitles only. |
-| `--overwrite <POLICY>` | `ask` | When another file is at the output path: `ask`, `yes`, `skip` |
+| `--overwrite <POLICY>` | `ask` | When another file is at the output path: `ask`, `yes`, `skip`. A file that appears there during an encode is left alone |
 | `--delete-source` | | Delete each source after a successful encode |
+
+HISTV marks an output folder it finds empty or creates with a `.histv-output` file. A folder search leaves the output folder out; without the marker, files already in it may be originals, so they are not replaced, whatever `--overwrite` says. This includes outputs from earlier HISTV versions: move them, or choose another output folder.
 
 </details>
 

@@ -115,6 +115,11 @@ pub trait BatchControl: Send + Sync {
     /// Returns "yes" | "no" | "always" | "cancel".
     fn overwrite_prompt(&self, path: &str) -> String;
 
+    /// True for a file no encode may replace, whatever the overwrite answer.
+    fn keeps(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
     // ── HW fallback policy ─────────────────────────────────────
     fn hw_fallback_offered(&self) -> bool;
     fn set_hw_fallback_offered(&self);

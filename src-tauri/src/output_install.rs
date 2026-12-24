@@ -19,6 +19,40 @@ use std::time::{Duration, Instant};
 /// Folder, beside each destination, that holds its staged files.
 pub const STAGING_DIR: &str = ".histv-tmp";
 
+/// Marks an output folder HISTV found empty or made itself, so everything in
+/// it may be treated as an earlier encode.
+pub const OUTPUT_MARKER: &str = ".histv-output";
+
+/// Create the output folder `dir`, and mark it if it holds nothing yet but
+/// HISTV's own log and staging folders.
+pub fn claim_output_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let ours = |name: std::ffi::OsString| name == "ffmpeg_logs" || is_staging_dir(&name);
+    if std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().all(|e| ours(e.file_name()))) {
+        // Without the marker a later run only errs towards keeping files.
+        let _ = std::fs::File::create(dir.join(OUTPUT_MARKER));
+    }
+    Ok(())
+}
+
+/// The files among `skipped` (what a folder search left out, as files or
+/// folders) that are not known to be earlier encodes, so may be originals.
+pub fn possible_originals(skipped: &[PathBuf]) -> Vec<PathBuf> {
+    let unmarked = |dir: Option<&Path>| dir.is_some_and(|d| !d.join(OUTPUT_MARKER).exists());
+    let mut kept = Vec::new();
+    for path in skipped {
+        if path.is_dir() {
+            if unmarked(Some(path)) {
+                let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+                kept.extend(entries.map(|e| e.path()).filter(|p| p.is_file()));
+            }
+        } else if unmarked(path.parent()) {
+            kept.push(path.clone());
+        }
+    }
+    kept
+}
+
 /// True for a folder that holds staged files: `STAGING_DIR` or a fallback.
 pub fn is_staging_dir(name: &std::ffi::OsStr) -> bool {
     name.to_str()
@@ -391,14 +425,14 @@ pub async fn copy_beside(local: &Path, dest: &Path) -> std::io::Result<StagedFil
 
 /// Errors with `AlreadyExists` when `dest` was absent when the overwrite
 /// question was settled (`dest_existed` false) and a file has appeared
-/// there since, for example during a long network copy. Run just before
+/// there since, during the encode or a long network copy. Run just before
 /// the install, so that file is left alone.
 pub fn check_still_absent(dest: &Path, dest_existed: bool) -> std::io::Result<()> {
     if !dest_existed && dest.exists() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             format!(
-                "{} appeared while the encode was being copied and was not replaced",
+                "{} appeared during the encode and was not replaced",
                 dest.display()
             ),
         ));
