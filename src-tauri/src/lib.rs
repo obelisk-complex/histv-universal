@@ -15,6 +15,7 @@ pub mod output_install;
 pub mod probe;
 pub mod queue;
 pub mod remote;
+pub mod sidecars;
 pub mod staging;
 pub mod webp_decode;
 
@@ -549,16 +550,18 @@ mod gui_commands {
     #[tauri::command]
     pub async fn preflight_check(
         state: tauri::State<'_, Arc<AppState>>,
-        compatibility_mode: Option<bool>,
-        preserve_hdr: Option<bool>,
+        settings: encoder::BatchRequest,
     ) -> Result<Vec<encoder::PreflightWarning>, String> {
+        let settings = settings.into_batch_settings();
         let q = state.queue.read().await;
         let encoders = state.detected_video_encoders.read().await;
         let out = encoder::OutputRange {
-            compat: compatibility_mode.unwrap_or(false),
-            preserve_hdr: preserve_hdr.unwrap_or(true),
+            compat: settings.compatibility_mode,
+            preserve_hdr: settings.pix_fmt == "p010le",
         };
-        Ok(encoder::preflight_scan(&q, &encoders, out))
+        let mut warnings = encoder::preflight_scan(&q, &encoders, out);
+        warnings.extend(encoder::sidecar_preflight(&q, &settings, &encoders));
+        Ok(warnings)
     }
 
     #[tauri::command]

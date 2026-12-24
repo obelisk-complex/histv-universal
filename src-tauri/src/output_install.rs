@@ -206,6 +206,12 @@ impl ProtectedPaths {
         }
     }
 
+    /// The path the file at `idx` was queued with (a staged copy is encoded
+    /// from elsewhere).
+    pub fn source_path(&self, idx: usize) -> &Path {
+        &self.sources[idx].path
+    }
+
     /// True when `p` is still the original source of a queued file other
     /// than the one at `idx`.
     pub fn is_other_source(&self, p: &Path, idx: usize) -> bool {

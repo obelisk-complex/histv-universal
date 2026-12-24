@@ -2142,6 +2142,40 @@ pub fn preflight_scan(
     warnings
 }
 
+/// Pre-batch rows for Replace-mode files whose extension will change while
+/// sidecar files sit beside them.
+pub fn sidecar_preflight(
+    queue: &[QueueItem],
+    settings: &BatchSettings,
+    detected_encoders: &[EncoderInfo],
+) -> Vec<PreflightWarning> {
+    if settings.output_mode != "replace" {
+        return Vec::new();
+    }
+    queue
+        .iter()
+        .filter(|item| item.status == QueueItemStatus::Pending)
+        .filter_map(|item| {
+            let ext = resolve_output_ext(
+                &item.full_path,
+                &item.probe.video_codec,
+                item.probe.dovi_profile,
+                settings,
+                settings.pix_fmt == "p010le",
+                detected_encoders,
+            );
+            crate::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
+        })
+        .map(|change| PreflightWarning {
+            file_name: change.file_name,
+            source_type: change.extensions,
+            best_possible: "Sidecar files kept".to_string(),
+            actual_outcome: change.consequence,
+            missing_tool: None,
+        })
+        .collect()
+}
+
 /// Typed deserialization target for the frontend's `startBatch` JSON payload.
 ///
 /// Field names use `camelCase` to match the frontend keys.  Each field has a
@@ -3090,6 +3124,14 @@ async fn encode_single_file(
                 return EncodeFileResult::CancelledAll;
             }
             OverwriteAnswer::Proceed => {}
+        }
+    }
+
+    if is_replace_mode {
+        if let Some(change) = crate::sidecars::extension_change(protected.source_path(idx), ext) {
+            let msg = format!("  WARNING: {}", change.warning());
+            sink.log(&msg);
+            write_log(log_writer, &msg);
         }
     }
 
@@ -10428,6 +10470,35 @@ mod tests {
         assert_eq!(dovi_sdr_log_line(7, HDR_OFF, false), None);
         // A stream copy keeps Dolby Vision.
         assert_eq!(dovi_sdr_log_line(5, HDR_OFF, true), None);
+    }
+
+    #[test]
+    fn sidecar_preflight_lists_files_only_for_replace_mode_extension_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["a.mkv", "a.srt"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let queue = [crate::test_helpers::make_queue_item(
+            &dir.path().join("a.mkv").to_string_lossy(),
+            QueueItemStatus::Pending,
+            crate::test_helpers::synthetic_probe("h264", 20.0, 60.0, false),
+        )];
+        let mut s = crate::test_helpers::default_settings();
+        s.compatibility_mode = true;
+        assert!(sidecar_preflight(&queue, &s, &[]).is_empty(), "folder mode");
+        s.output_mode = "replace".to_string();
+        let w = sidecar_preflight(&queue, &s, &[]);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].file_name, "a.mkv");
+        assert_eq!(w[0].source_type, "mkv → mp4");
+        assert_eq!(
+            w[0].actual_outcome,
+            "Sonarr/Radarr may delete these files at their next rescan: a.srt. \
+             Turn on their recycle bin, or use another output mode."
+        );
+        assert_eq!(w[0].missing_tool, None);
+        s.compatibility_mode = false;
+        assert!(sidecar_preflight(&queue, &s, &[]).is_empty(), "stays mkv");
     }
 
     #[test]
