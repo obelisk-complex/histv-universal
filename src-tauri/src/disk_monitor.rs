@@ -286,6 +286,14 @@ fn partition_free_space_windows(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// `partition_free_space` for a folder that may not be created yet: it is on
+/// the drive of its nearest existing parent (the current folder for a relative
+/// path with none).
+pub fn staging_free_space(dir: &Path) -> Option<(u64, u64)> {
+    let existing = dir.ancestors().find(|p| p.exists());
+    partition_free_space(existing.unwrap_or(Path::new(".")))
+}
+
 /// Format a byte count as a human-readable string (e.g. "23.4GB").
 pub fn format_bytes(bytes: u64) -> String {
     const GB: f64 = 1_000_000_000.0;
@@ -405,7 +413,7 @@ impl DiskMonitor {
     }
 
     fn is_over_limit(&self, path: &Path, sink: &dyn crate::events::EventSink) -> bool {
-        let (total, free) = match partition_free_space(path) {
+        let (total, free) = match staging_free_space(path) {
             Some(v) => v,
             None => return false,
         };
@@ -448,7 +456,7 @@ impl DiskMonitor {
                 return false;
             }
 
-            if let Some((_, free)) = partition_free_space(path) {
+            if let Some((_, free)) = staging_free_space(path) {
                 if free >= self.resume_bytes {
                     sink.log(&format!(
                         "Disk space recovered ({} free). Resuming...",
@@ -468,6 +476,13 @@ impl DiskMonitor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn free_space_of_a_folder_not_yet_created_is_its_drives() {
+        let dir = std::env::temp_dir().join("histv-not-made/nested/staging");
+        assert!(super::staging_free_space(&dir).is_some());
+        assert!(super::staging_free_space(std::path::Path::new("not-made/here")).is_some());
+    }
+
     use super::*;
     use crate::encoder::EncodeDecision;
     use crate::queue::QueueItemStatus;
@@ -539,6 +554,7 @@ mod tests {
             index: 0,
             codec: "eac3".into(),
             bitrate_kbps: 640,
+            channels: 2,
         }];
         let decision = EncodeDecision::Vbr {
             target_bps: 4_000_000,

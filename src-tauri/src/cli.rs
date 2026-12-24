@@ -109,7 +109,10 @@ pub struct CliArgs {
     pub preserve_av1: bool,
 
     // ── Audio ──────────────────────────────────────────────────
-    /// Audio codec
+    /// Audio codec. auto copies tracks up to --audio-cap and re-encodes the
+    /// rest; copy keeps every track; ac3 and eac3 convert to that codec; aac
+    /// converts to AAC. A track the choice cannot apply to is noted in the
+    /// log and the dry-run plan.
     #[arg(
         short = 'a',
         long = "audio",
@@ -118,7 +121,7 @@ pub struct CliArgs {
     )]
     pub audio: AudioCodec,
 
-    /// Audio bitrate cap in kbps
+    /// Audio bitrate cap in kbps (--audio copy ignores it)
     #[arg(long = "audio-cap", default_value = "640", value_name = "KBPS")]
     pub audio_cap: u32,
 
@@ -179,7 +182,7 @@ pub struct CliArgs {
     #[arg(long = "remote", default_value = "auto", value_name = "POLICY")]
     pub remote: RemotePolicy,
 
-    /// Local staging directory for remote files
+    /// Local staging directory for remote files (overrides HISTV_TMP)
     #[arg(long = "local-tmp", value_name = "DIR")]
     pub local_tmp: Option<PathBuf>,
 

@@ -75,7 +75,7 @@ impl StagingContext {
         let source_size = std::fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
 
         if source_size > 0 {
-            if let Some((_, free)) = crate::disk_monitor::partition_free_space(staging_dir) {
+            if let Some((_, free)) = crate::disk_monitor::staging_free_space(staging_dir) {
                 let needed = (source_size as f64 * 1.1) as u64;
                 if free < needed {
                     sink.log(&format!(
@@ -94,7 +94,12 @@ impl StagingContext {
             .unwrap_or_default()
             .to_string_lossy();
         let staged_name = format!("{}_{}", queue_index, file_name);
-        let staged_path = staging_dir.join(staged_name);
+        let mut staged_path = staging_dir.join(&staged_name);
+        // The folder may be one the user keeps files in (--local-tmp): never
+        // overwrite, and later delete, what is already there.
+        if staged_path.exists() {
+            staged_path = staging_dir.join(crate::output_install::unique_name(&staged_name));
+        }
 
         // Copy the file using async I/O to avoid blocking the runtime
         let size_str = crate::disk_monitor::format_bytes(source_size);
@@ -190,7 +195,7 @@ impl WavePlanner {
         force_local: bool,
         remote_never: bool,
     ) -> Vec<WaveItem> {
-        let wave_budget = crate::disk_monitor::partition_free_space(staging_dir)
+        let wave_budget = crate::disk_monitor::staging_free_space(staging_dir)
             .map(|(_, free)| (free as f64 * 0.9) as u64)
             .unwrap_or(u64::MAX);
         Self::plan_with_budget(

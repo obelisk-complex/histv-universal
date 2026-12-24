@@ -373,6 +373,7 @@ fn decision_settings(args: &cli::CliArgs) -> encoder::BatchSettings {
         threads: 0,
         low_priority: false,
         force_local: false,
+        local_tmp: None,
         video_encoder: batch_video_encoder(args),
         codec_family: args.codec.to_string(),
         audio_encoder: args.audio.to_string(),
@@ -451,6 +452,44 @@ fn sidecar_warning_lines(
             histv_lib::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
         })
         .map(|change| format!("WARNING: {}", change.warning()))
+        .collect()
+}
+
+/// Dry-run lines for audio choices that cannot be followed.
+fn audio_note_lines(
+    items: &[&QueueItem],
+    args: &cli::CliArgs,
+    detected_encoders: &[EncoderInfo],
+) -> Vec<String> {
+    let settings = decision_settings(args);
+    if let Some(note) = encoder::compat_audio_note(&settings) {
+        return vec![format!("NOTE: {note}")];
+    }
+    items
+        .iter()
+        .flat_map(|item| {
+            let ext = encoder::resolve_output_ext(
+                &item.full_path,
+                &item.probe.video_codec,
+                item.probe.dovi_profile,
+                &settings,
+                !args.no_hdr,
+                detected_encoders,
+            );
+            let source_ext = std::path::Path::new(&item.full_path)
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let resolved = encoder::resolve_file_settings(
+                &item.probe.video_codec,
+                &source_ext,
+                &settings,
+                detected_encoders,
+            );
+            encoder::audio_fallback_notes(&item.probe.audio_streams, &resolved.audio_strategy, ext)
+                .into_iter()
+                .map(|note| format!("NOTE: {}: {note}", item.file_name))
+        })
         .collect()
 }
 
@@ -608,7 +647,14 @@ fn print_dry_run_plan(
         );
     }
 
-    for line in sidecar_warning_lines(&probed_items, args, detected_encoders) {
+    for line in audio_note_lines(&probed_items, args, detected_encoders)
+        .into_iter()
+        .chain(sidecar_warning_lines(
+            &probed_items,
+            args,
+            detected_encoders,
+        ))
+    {
         eprintln!("         {line}");
     }
 
@@ -745,13 +791,13 @@ fn print_dry_run_plan(
     if remote_count > 0 {
         // Build a dry-run wave plan to show grouping
         let dry_pending: Vec<usize> = probed_items.iter().enumerate().map(|(i, _)| i).collect();
-        let staging_dir = histv_lib::staging::resolve_staging_dir(None);
+        let staging_dir = histv_lib::staging::resolve_staging_dir(args.local_tmp.as_deref());
         let remote_never = matches!(args.remote, cli::RemotePolicy::Never);
 
         let dry_plan = if matches!(args.remote, cli::RemotePolicy::Always) {
             // All files as one big set of waves
             use histv_lib::staging::WaveItem;
-            let budget: u64 = histv_lib::disk_monitor::partition_free_space(&staging_dir)
+            let budget: u64 = histv_lib::disk_monitor::staging_free_space(&staging_dir)
                 .map(|(_, free)| (free as f64 * 0.9) as u64)
                 .unwrap_or(u64::MAX);
             let mut plan: Vec<WaveItem> = Vec::new();
@@ -938,6 +984,7 @@ fn run_batch(
         compatibility_mode: args.compat,
         preserve_av1: args.preserve_av1,
         force_local: false,
+        local_tmp: args.local_tmp.clone(),
     };
 
     // ── Wave-based remote staging + encoding loop ─────────────
@@ -958,7 +1005,7 @@ fn run_batch(
     let wave_plan = if matches!(args.remote, cli::RemotePolicy::Always) {
         // All files treated as remote - put them all in waves
         use histv_lib::staging::WaveItem;
-        let budget: u64 = histv_lib::disk_monitor::partition_free_space(&staging_dir)
+        let budget: u64 = histv_lib::disk_monitor::staging_free_space(&staging_dir)
             .map(|(_, free)| (free as f64 * 0.9) as u64)
             .unwrap_or(u64::MAX);
 
@@ -1615,6 +1662,7 @@ mod tests {
             index: 0,
             codec: "aac".into(),
             bitrate_kbps: 160,
+            channels: 2,
         }];
         let vbr = EncodeDecision::Vbr {
             target_bps: 4_000_000,

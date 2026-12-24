@@ -167,6 +167,7 @@ fn settings(mode: &str, out: &Path, encoder: &str, family: &str) -> BatchSetting
         threads: 0,
         low_priority: false,
         force_local: false,
+        local_tmp: None,
         video_encoder: encoder.to_string(),
         codec_family: family.to_string(),
         audio_encoder: "auto".to_string(),
@@ -212,6 +213,7 @@ fn source(path: &Path) -> QueueItem {
                 index: 0,
                 codec: "aac".into(),
                 bitrate_kbps: 128,
+                channels: 2,
             }],
             duration_secs: 1.0,
             dovi_profile: None,
@@ -874,4 +876,48 @@ fn replace_mode_warns_before_an_extension_change_strands_sidecars() {
         );
         assert_eq!(std::fs::read(&srt).unwrap(), b"subtitles");
     }
+}
+
+/// `--local-tmp` (`BatchSettings::local_tmp`) wins over `HISTV_TMP`, and a
+/// file already in that folder under the staged name is left alone.
+#[test]
+fn staged_copies_go_to_the_local_tmp_folder() {
+    setup();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let local_tmp = dir.join("my-tmp");
+    std::fs::create_dir_all(&local_tmp).unwrap();
+    std::fs::write(local_tmp.join("0_STUBSRC.mkv"), b"mine").unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut queue = vec![source(&dir.join("STUBSRC.mkv"))];
+    let mut s = settings("folder", &out, "libx264", "h264");
+    s.local_tmp = Some(local_tmp.clone());
+    let sink = Sink::default();
+    let control = Control::new(&sink, "yes");
+    let plan = vec![WaveItem::Wave {
+        indices: vec![0],
+        total_stage_bytes: 1000,
+    }];
+    let (done, ..) = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run_encode_loop(
+            &sink,
+            &control,
+            &mut queue,
+            &s,
+            &encoders(),
+            Some(plan),
+            None,
+        ));
+    let log = sink.logs.lock().unwrap().join("\n");
+    assert_eq!(done, 1, "{log}");
+    let written = std::fs::read_to_string(out.join("STUBSRC.mkv")).unwrap();
+    let staged_input = Path::new(written.strip_prefix("ENCODED:").unwrap());
+    assert_eq!(staged_input.parent(), Some(local_tmp.as_path()), "{log}");
+    assert_eq!(names(&local_tmp), ["0_STUBSRC.mkv"], "{log}");
+    assert_eq!(
+        std::fs::read(local_tmp.join("0_STUBSRC.mkv")).unwrap(),
+        b"mine"
+    );
 }

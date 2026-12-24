@@ -56,6 +56,9 @@ pub struct AudioStreamInfo {
     pub index: u32,
     pub codec: String,
     pub bitrate_kbps: u32,
+    /// 0 when ffprobe does not report it.
+    #[serde(default)]
+    pub channels: u32,
 }
 
 /// Batch control state, shared between the UI thread and the encoding task.

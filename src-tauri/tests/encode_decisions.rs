@@ -41,6 +41,7 @@ fn base_settings() -> BatchSettings {
         threads: 0,
         low_priority: false,
         force_local: false,
+        local_tmp: None,
         video_encoder: "auto".to_string(),
         codec_family: "auto".to_string(),
         audio_encoder: "auto".to_string(),
