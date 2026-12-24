@@ -26,6 +26,8 @@ pub struct ExtractedHdr10Plus {
     pub sei_nalus: Vec<Vec<u8>>,
     /// Number of raw payloads that failed to encode (logged at extraction time).
     pub encode_failures: usize,
+    /// The metadata could not be put into picture order.
+    pub order_unverified: bool,
 }
 
 /// Result of HDR10+ injection.
@@ -66,11 +68,14 @@ pub async fn extract_hdr10plus(
     })
     .map_err(|e| format!("Failed to read bitstream: {e}"))?;
 
+    // SEIs sit in decode order; they are matched to pictures by display
+    // position because the encoder reorders pictures its own way.
+    let source_order = hevc_utils::display_order_guarded(&raw_hevc).await;
+
     drop(temp_dir); // clean up large demuxed file
 
-    // Filter to HDR10+ payloads, parse, and pre-encode as SEI NALUs in one pass.
-    // This avoids double-parsing (once here, once at injection).
-    let mut sei_nalus: Vec<Vec<u8>> = Vec::new();
+    // Filter to HDR10+ payloads and parse them.
+    let mut parsed: Vec<Hdr10PlusMetadata> = Vec::new();
     let mut encode_failures = 0usize;
     let mut logged_sample = false;
 
@@ -87,10 +92,7 @@ pub async fn extract_hdr10plus(
                     ));
                     logged_sample = true;
                 }
-                match encode_hdr10plus_nal(&m, false) {
-                    Ok(nalu) => sei_nalus.push(nalu),
-                    Err(_) => encode_failures += 1,
-                }
+                parsed.push(m);
             }
             Err(e) => {
                 if !logged_sample {
@@ -102,8 +104,36 @@ pub async fn extract_hdr10plus(
         }
     }
 
-    if sei_nalus.is_empty() {
+    if parsed.is_empty() {
         return Err("No HDR10+ metadata found in bitstream".to_string());
+    }
+
+    let mut order_unverified = false;
+    let metadata = match source_order {
+        Ok(order) => hevc_utils::decode_to_display(parsed, &order).unwrap_or_else(|p| {
+            order_unverified = true;
+            sink.log(&format!(
+                "  HDR10+: Warning: {} metadata frames for {} pictures - keeping decode order",
+                p.len(),
+                order.len()
+            ));
+            p
+        }),
+        Err(e) => {
+            order_unverified = true;
+            sink.log(&format!(
+                "  HDR10+: Warning: could not read picture order ({e}) - keeping decode order"
+            ));
+            parsed
+        }
+    };
+
+    let mut sei_nalus: Vec<Vec<u8>> = Vec::with_capacity(metadata.len());
+    for m in &metadata {
+        match encode_hdr10plus_nal(m, false) {
+            Ok(nalu) => sei_nalus.push(nalu),
+            Err(_) => encode_failures += 1,
+        }
     }
 
     if encode_failures > 0 {
@@ -121,6 +151,7 @@ pub async fn extract_hdr10plus(
     Ok(ExtractedHdr10Plus {
         sei_nalus,
         encode_failures,
+        order_unverified,
     })
 }
 
@@ -148,6 +179,28 @@ pub async fn inject_hdr10plus(
     let sei_nalus = &metadata.sei_nalus;
     if sei_nalus.is_empty() {
         return Err("No pre-encoded HDR10+ SEI NALUs available".to_string());
+    }
+
+    // The remux below reads raw HEVC, which carries no timestamps. ffmpeg
+    // cannot rebuild them for reordered pictures (B-frames): Matroska refuses
+    // the packets and MP4 silently plays them in decode order. So only
+    // streams whose decode order is their display order are injected; for
+    // those, output picture N takes display-order metadata N.
+    let output_order = hevc_utils::display_order_guarded(&encoded_hevc)
+        .await
+        .map_err(|e| format!("Could not read the encoded picture order: {e}"))?;
+    if output_order.len() != sei_nalus.len() {
+        return Err(format!(
+            "Frame count differs: {} metadata frames, {} encoded pictures",
+            sei_nalus.len(),
+            output_order.len()
+        ));
+    }
+    if !is_display_ordered(&output_order) {
+        return Err(
+            "The encoder reorders pictures (B-frames), which the raw HEVC remux cannot time"
+                .to_string(),
+        );
     }
 
     // Step 2: Stream through encoded bitstream, inject SEI before each new picture
@@ -184,14 +237,6 @@ pub async fn inject_hdr10plus(
         nal_diag.first_slice_count(),
     ));
     sink.log(&format!("  HDR10+: NAL types: {}", nal_diag.type_summary()));
-
-    if sei_index < sei_nalus.len() {
-        return Err(format!(
-            "Metadata count mismatch: {} SEI frames available but only {} pictures in encoded output. \
-             HDR10+ metadata would be incomplete - falling back to static HDR10.",
-            sei_nalus.len(), sei_index,
-        ));
-    }
 
     // Step 3: Remux the injected bitstream with audio/subs from encoded output
     sink.log("  HDR10+: Remuxing with injected metadata...");
@@ -231,6 +276,8 @@ pub async fn inject_hdr10plus(
         });
     }
 
+    hevc_utils::check_remux(encoded_path, output_path).await?;
+
     sink.log(&format!(
         "  HDR10+: Preserved {} dynamic metadata frames",
         sei_index
@@ -244,6 +291,27 @@ pub async fn inject_hdr10plus(
 
 // ── Helpers ───────────────────────────────────────────────────────
 
+/// Whether every picture is decoded in display order (no B-frame reordering).
+#[cfg(feature = "dovi")]
+fn is_display_ordered(order: &[usize]) -> bool {
+    order.iter().enumerate().all(|(d, &p)| d == p)
+}
+
+/// Remove the `03` that Annex B puts after two zero bytes.
+fn strip_emulation_prevention(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0;
+    for &b in data {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
 /// Parse an HDR10+ ITU-T T.35 payload from a SEI_PREFIX NAL unit's data.
 /// Returns the raw T.35 payload (including country code) if found.
 fn parse_hdr10plus_from_sei_nalu(nalu_data: &[u8]) -> Option<Vec<u8>> {
@@ -251,7 +319,8 @@ fn parse_hdr10plus_from_sei_nalu(nalu_data: &[u8]) -> Option<Vec<u8>> {
     if nalu_data.len() < 6 {
         return None;
     }
-    let sei_data = &nalu_data[2..];
+    // The sizes below count bytes without emulation prevention.
+    let sei_data = strip_emulation_prevention(&nalu_data[2..]);
 
     let mut pos = 0;
 
@@ -329,6 +398,28 @@ pub async fn inject_hdr10plus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Zero bytes in the metadata put emulation prevention into the NAL.
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn metadata_survives_emulation_prevention() {
+        let meta = Hdr10PlusMetadata {
+            itu_t_t35_country_code: 0xB5,
+            itu_t_t35_terminal_provider_code: 0x3C,
+            itu_t_t35_terminal_provider_oriented_code: 1,
+            application_identifier: 4,
+            application_version: 1,
+            num_windows: 1,
+            average_maxrgb: 1037,
+            profile: "A".into(),
+            ..Default::default()
+        };
+        let nal = encode_hdr10plus_nal(&meta, false).unwrap();
+        assert!(nal.windows(3).any(|w| w == [0, 0, 3]));
+        let payload = parse_hdr10plus_from_sei_nalu(&nal).unwrap();
+        let read = Hdr10PlusMetadata::parse(&payload).unwrap();
+        assert_eq!(encode_hdr10plus_nal(&read, false).unwrap(), nal);
+    }
 
     /// Build a minimal SEI_PREFIX NAL with an HDR10+ T.35 payload.
     fn build_hdr10plus_sei_nalu(payload: &[u8]) -> Vec<u8> {
