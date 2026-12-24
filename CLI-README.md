@@ -178,8 +178,8 @@ The plan table shows each file's source size, estimated output size, resolution,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dry-run` | | Print the plan without encoding |
-| `--repair-tags` | | Rewrite stale MKV statistics tags in the input files, then exit. Changes the files, even with `--dry-run`. |
+| `--dry-run` | | Print the plan without encoding. With `--repair-tags` or `--deep-repair`, list what would be repaired without writing |
+| `--repair-tags` | | Rewrite stale MKV statistics tags in the input files, then exit. |
 | `--deep-repair` | | Like `--repair-tags`, reading every packet for exact byte and frame counts |
 | `--fallback <POLICY>` | `ask` | When a hardware encoder fails: `ask`, `yes` (retry in software), `no` (stop). Asked once per batch. |
 | `--remote <POLICY>` | `auto` | Local copies of sources: `auto` (network drives), `always`, `never` |

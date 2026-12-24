@@ -5,8 +5,9 @@
 //! The stub handles any command whose arguments contain `STUBSRC` (our test
 //! sources) and passes everything else (capability checks) to the system
 //! ffmpeg. For an encode it writes `ENCODED:<input path>` to the output, or,
-//! when the input name contains `FAIL`, writes `partial` and exits 1. An
-//! input name containing `SLOW` makes it wait 5 s first.
+//! when the input name contains `FAIL`, writes `partial` and exits 1. With
+//! `HWFAIL` in the input name only the NVENC encode fails that way. An input
+//! name containing `SLOW` makes it wait 5 s first.
 //!
 //! Each file under tests/ is its own process, so `ffmpeg::init` and
 //! `HISTV_TMP` are set once here without affecting other tests.
@@ -40,7 +41,8 @@ case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
 case "$in" in *SLOW*) sleep 5 ;; esac
-case "$in" in *FAIL*) printf partial > "$last"; exit 1 ;; esac
+case "$in" in *HWFAIL*) case "$*" in *nvenc*) printf partial > "$last"; exit 1 ;; esac ;;
+  *FAIL*) printf partial > "$last"; exit 1 ;; esac
 printf 'ENCODED:%s' "$in" > "$last"
 exit 0
 "#,
@@ -99,6 +101,7 @@ struct Control<'a> {
     sink: &'a Sink,
     overwrite: &'static str,
     fallback: &'static str,
+    fallback_offered: AtomicBool,
     prompts: Mutex<Vec<String>>,
 }
 
@@ -108,6 +111,7 @@ impl<'a> Control<'a> {
             sink,
             overwrite,
             fallback: "no",
+            fallback_offered: AtomicBool::new(false),
             prompts: Mutex::new(Vec::new()),
         }
     }
@@ -133,9 +137,11 @@ impl BatchControl for Control<'_> {
         self.overwrite.to_string()
     }
     fn hw_fallback_offered(&self) -> bool {
-        false
+        self.fallback_offered.load(Ordering::SeqCst)
     }
-    fn set_hw_fallback_offered(&self) {}
+    fn set_hw_fallback_offered(&self) {
+        self.fallback_offered.store(true, Ordering::SeqCst)
+    }
     fn fallback_prompt(&self, _: &str) -> String {
         self.fallback.to_string()
     }
@@ -390,6 +396,47 @@ fn hardware_failure_that_stops_the_batch_is_counted_as_failed() {
             .any(|l| l.starts_with("Batch stopped (encoder failed). Done: 0, Failed: 1")),
         "{logs:?}"
     );
+}
+
+/// Two files whose hardware encode fails at once, with the software fallback
+/// accepted. The offer is made once per batch, so the second file only fails.
+fn second_hardware_failure(mode: &str, delete_source: bool) {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let first = dir.path().join("STUBSRC-HWFAIL-1.mkv");
+    let second = dir.path().join("STUBSRC-HWFAIL-2.mkv");
+    let mut queue = vec![source(&first), source(&second)];
+
+    let sink = Sink::default();
+    let mut ctrl = Control::new(&sink, "yes");
+    ctrl.fallback = "yes";
+    let mut s = settings(mode, &out, "h264_nvenc", "h264");
+    s.delete_source = delete_source;
+    let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, local_plan(2));
+
+    assert_eq!((done, failed), (1, 1));
+    assert_eq!(queue[1].status, QueueItemStatus::Failed);
+    assert_eq!(std::fs::read(&second).unwrap(), vec![b's'; 1000]);
+    if mode == "folder" {
+        assert_eq!(names(&out), vec!["STUBSRC-HWFAIL-1.mkv"]);
+    } else {
+        assert_eq!(
+            names(dir.path()),
+            vec!["STUBSRC-HWFAIL-1.mkv", "STUBSRC-HWFAIL-2.mkv", "out"]
+        );
+    }
+}
+
+#[test]
+fn second_hardware_failure_never_replaces_its_source() {
+    second_hardware_failure("replace", false);
+}
+
+#[test]
+fn second_hardware_failure_never_deletes_its_source_or_leaves_an_output() {
+    second_hardware_failure("folder", true);
 }
 
 fn wave(n: usize) -> Option<Vec<WaveItem>> {

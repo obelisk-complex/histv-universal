@@ -20,6 +20,9 @@
 //!
 //! Both tiers patch values in-place, right-padded with spaces to
 //! preserve EBML element sizes. Only MKV files are affected.
+//!
+//! With `dry_run`, both tiers open the file read-only, write nothing, and
+//! report how many tags they would patch.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -343,10 +346,13 @@ fn find_tags_via_seekhead(
 
 /// Open an MKV file and navigate to the Tags element via SeekHead.
 /// Returns the open file, the Tags data range, and the segment data start.
-fn open_and_find_tags(path: &Path) -> Result<Option<(std::fs::File, u64, u64)>, String> {
+fn open_and_find_tags(
+    path: &Path,
+    writable: bool,
+) -> Result<Option<(std::fs::File, u64, u64)>, String> {
     let mut file = std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(writable)
         .open(path)
         .map_err(|e| format!("open: {e}"))?;
 
@@ -411,9 +417,14 @@ pub struct TagValues {
 
 /// Patch the first Tag element in an MKV file that contains statistics
 /// tags. Values are right-padded with spaces to preserve EBML sizes.
-/// Returns the number of individual tag values patched.
-fn patch_first_statistics_tag(path: &Path, values: &TagValues) -> Result<u32, String> {
-    let (mut file, tags_data_start, tags_data_end) = match open_and_find_tags(path)? {
+/// Returns the number of individual tag values patched, or with `dry_run`
+/// the number that would be.
+fn patch_first_statistics_tag(
+    path: &Path,
+    values: &TagValues,
+    dry_run: bool,
+) -> Result<u32, String> {
+    let (mut file, tags_data_start, tags_data_end) = match open_and_find_tags(path, !dry_run)? {
         Some(t) => t,
         None => return Ok(0),
     };
@@ -466,6 +477,11 @@ fn patch_first_statistics_tag(path: &Path, values: &TagValues) -> Result<u32, St
             continue;
         }
 
+        if dry_run {
+            patched += 1;
+            continue;
+        }
+
         let padded = if new_value.len() < loc.value_length {
             format!("{:<width$}", new_value, width = loc.value_length)
         } else {
@@ -506,6 +522,24 @@ pub fn lightweight_repair(
     audio_bitrate_total_bps: u64,
     frame_count: Option<u64>,
 ) -> Result<(u32, u64), String> {
+    repair_from_size(
+        path,
+        file_size,
+        duration_secs,
+        audio_bitrate_total_bps,
+        frame_count,
+        false,
+    )
+}
+
+fn repair_from_size(
+    path: &Path,
+    file_size: u64,
+    duration_secs: f64,
+    audio_bitrate_total_bps: u64,
+    frame_count: Option<u64>,
+    dry_run: bool,
+) -> Result<(u32, u64), String> {
     if duration_secs <= 0.0 {
         return Ok((0, 0));
     }
@@ -522,6 +556,7 @@ pub fn lightweight_repair(
             duration_secs: Some(duration_secs),
             number_of_frames: frame_count,
         },
+        dry_run,
     )?;
 
     Ok((patched, video_bps))
@@ -569,6 +604,7 @@ pub fn estimate_bitrate_after_probe(
 /// Returns (patched_count, computed_video_bps).
 pub async fn deep_repair(
     path: &Path,
+    dry_run: bool,
     sink: &dyn crate::events::EventSink,
 ) -> Result<(u32, u64), String> {
     let ext = path
@@ -638,7 +674,7 @@ pub async fn deep_repair(
             Ok(0u64)
         }
     };
-    let frames_fut = count_frames_with_progress(path, probe.duration_secs, sink);
+    let frames_fut = count_frames_with_progress(path, probe.duration_secs, dry_run, sink);
 
     let (audio_res, sub_res, frames_res) = tokio::join!(audio_fut, sub_fut, frames_fut);
 
@@ -670,6 +706,7 @@ pub async fn deep_repair(
                 None
             },
         },
+        dry_run,
     )?;
 
     let video_mbps = video_bps as f64 / 1_000_000.0;
@@ -687,6 +724,7 @@ pub async fn deep_repair(
 /// Returns (patched_count, computed_video_bps).
 pub async fn repair_file_tags(
     path: &Path,
+    dry_run: bool,
     sink: &dyn crate::events::EventSink,
 ) -> Result<(u32, u64), String> {
     let ext = path
@@ -714,7 +752,14 @@ pub async fn repair_file_tags(
         .map(|s| s.bitrate_kbps as u64 * 1000)
         .sum();
 
-    lightweight_repair(path, file_size, probe.duration_secs, audio_total_bps, None)
+    repair_from_size(
+        path,
+        file_size,
+        probe.duration_secs,
+        audio_total_bps,
+        None,
+        dry_run,
+    )
 }
 
 // ── ffprobe packet scanning helpers ────────────────────────────
@@ -756,6 +801,7 @@ async fn packet_scan_stream_bytes(path: &Path, stream_selector: &str) -> Result<
 async fn count_frames_with_progress(
     path: &Path,
     duration_secs: f64,
+    dry_run: bool,
     sink: &dyn crate::events::EventSink,
 ) -> Result<u64, String> {
     let path_str = path.to_string_lossy().to_string();
@@ -775,7 +821,12 @@ async fn count_frames_with_progress(
     let stderr = child.stderr.take();
     let progress = crate::encoder::FfmpegProgress::new();
     let log_dir = path.parent().unwrap_or(std::path::Path::new("."));
-    let stderr_log = crate::encoder::open_stderr_log(log_dir);
+    // The log folder is beside the source, so a dry run has none.
+    let stderr_log = if dry_run {
+        None
+    } else {
+        crate::encoder::open_stderr_log(log_dir)
+    };
     let stderr_thread = stderr.map(|stderr| {
         crate::encoder::spawn_stderr_reader(stderr, &progress, stderr_log.clone(), "mkv_tags")
     });
@@ -812,7 +863,9 @@ async fn count_frames_with_progress(
 
     // Clean up: drop the shared log handle, then remove if empty and enforce cap
     drop(stderr_log);
-    crate::encoder::cleanup_stderr_logs(log_dir, None, 10);
+    if !dry_run {
+        crate::encoder::cleanup_stderr_logs(log_dir, None, 10);
+    }
 
     let final_count = progress.frames();
     Ok(final_count)
