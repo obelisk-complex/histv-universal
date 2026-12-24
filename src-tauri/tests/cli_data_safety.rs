@@ -80,3 +80,28 @@ fn the_plan_announces_an_unrelated_file_replace_mode_will_replace() {
         assert_eq!(err.contains(line), announced, "{policy}: {err}");
     }
 }
+
+#[test]
+fn a_second_beside_run_does_not_queue_the_first_runs_output() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    video(&dir.path().join("v.mp4"));
+    let args = [".", "--output-mode", "beside", "--container", "mkv"];
+    for run in 1..=2 {
+        let (ok, err) = cli(dir.path(), &[&args[..], &["--overwrite", "yes"]].concat());
+        assert!(ok, "run {run}: {err}");
+        assert!(err.contains("Collected 1 file "), "run {run}: {err}");
+    }
+    // A file in `output` with no same-named video beside the folder queues.
+    video(&dir.path().join("output").join("other.mkv"));
+    let (_, err) = cli(dir.path(), &[&args[..], &["--dry-run"]].concat());
+    assert!(err.contains("Collected 2 files "), "{err}");
+    // So do a named file and a named `output` folder.
+    for (input, n) in [("output/v.mkv", "1 file "), ("output", "2 files ")] {
+        let (_, err) = cli(dir.path(), &[input, "--output-mode", "beside", "--dry-run"]);
+        assert!(err.contains(&format!("Collected {n}")), "{input}: {err}");
+    }
+}

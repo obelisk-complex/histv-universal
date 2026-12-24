@@ -95,19 +95,42 @@ fn is_supported_extension(path: &str) -> bool {
     }
 }
 
+/// Stems of the video files directly in `dir`.
+fn video_stems(dir: &Path) -> HashSet<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_supported_extension(&p.to_string_lossy()))
+        .filter_map(|p| p.file_stem().map(|s| s.to_os_string()))
+        .collect()
+}
+
 /// Iteratively collect supported files from a list of paths (files and folders).
 /// Uses a VecDeque work queue instead of recursive allocation (#13).
 fn collect_files(
     paths: &[String],
-    exclude: Option<&Path>,
+    skip: WalkSkip,
     excluded: &mut Vec<std::path::PathBuf>,
 ) -> Vec<String> {
     let mut result = Vec::new();
-    let mut work: VecDeque<std::path::PathBuf> =
-        paths.iter().map(std::path::PathBuf::from).collect();
+    // Each path, and whether the walk found it (rather than the caller).
+    let mut work: VecDeque<(std::path::PathBuf, bool)> = paths
+        .iter()
+        .map(|p| (std::path::PathBuf::from(p), false))
+        .collect();
 
-    while let Some(path) = work.pop_front() {
+    while let Some((path, walked)) = work.pop_front() {
         if path.is_dir() {
+            let source_stems = match skip {
+                WalkSkip::BesideEncodes
+                    if walked && path.file_name() == Some("output".as_ref()) =>
+                {
+                    path.parent().map(video_stems).unwrap_or_default()
+                }
+                _ => HashSet::new(),
+            };
             if let Ok(entries) = std::fs::read_dir(&path) {
                 for entry in entries.flatten() {
                     // Use entry.file_type() which avoids an extra stat() on
@@ -121,11 +144,11 @@ fn collect_files(
                                 continue;
                             }
                             let dir = entry.path();
-                            if exclude.is_some_and(|x| crate::output_install::is_same_file(&dir, x))
+                            if matches!(skip, WalkSkip::Folder(x) if crate::output_install::is_same_file(&dir, x))
                             {
                                 excluded.push(dir);
                             } else {
-                                work.push_back(dir);
+                                work.push_back((dir, true));
                             }
                         }
                         Ok(ft) if ft.is_file() => {
@@ -138,7 +161,11 @@ fn collect_files(
                             }
                             let path_str = p.to_string_lossy().to_string();
                             if is_supported_extension(&path_str) {
-                                result.push(path_str);
+                                if p.file_stem().is_some_and(|s| source_stems.contains(s)) {
+                                    excluded.push(p);
+                                } else {
+                                    result.push(path_str);
+                                }
                             }
                         }
                         _ => {}
@@ -165,19 +192,29 @@ fn collect_files(
 /// Returns an AddResult with the starting index and count of added items,
 /// so the frontend can probe by index range without path lookups (#1, #2).
 pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddResult {
-    add_paths_to_queue_excluding(queue, paths, None).0
+    add_paths_to_queue_excluding(queue, paths, WalkSkip::Nothing).0
 }
 
-/// `add_paths_to_queue`, leaving out the folder `exclude` when a folder walk
-/// comes across it (naming it, or a file in it, still queues it). Also
-/// returns the folders left out.
+/// Earlier encodes a folder walk leaves out. Naming the folder or the file
+/// still queues it.
+#[derive(Clone, Copy)]
+pub enum WalkSkip<'a> {
+    Nothing,
+    /// The output folder.
+    Folder(&'a Path),
+    /// Files in an `output` subfolder whose parent folder holds a video with
+    /// the same stem (beside mode).
+    BesideEncodes,
+}
+
+/// `add_paths_to_queue` with `skip`. Also returns the paths left out.
 pub fn add_paths_to_queue_excluding(
     queue: &mut Vec<QueueItem>,
     paths: &[String],
-    exclude: Option<&Path>,
+    skip: WalkSkip,
 ) -> (AddResult, Vec<std::path::PathBuf>) {
     let mut excluded = Vec::new();
-    let files = collect_files(paths, exclude, &mut excluded);
+    let files = collect_files(paths, skip, &mut excluded);
 
     // Build a HashSet of existing paths for O(1) dedup lookups (#1)
     let existing: HashSet<String> = queue.iter().map(|item| item.full_path.clone()).collect();

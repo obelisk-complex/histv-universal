@@ -148,17 +148,22 @@ fn collect_and_probe_files(
         .collect();
 
     let mut queue_items: Vec<QueueItem> = Vec::new();
-    // Earlier runs' encodes in the output folder are not sources.
-    let output_folder = (matches!(args.output_mode, cli::OutputMode::Folder)
-        && !(args.repair_tags || args.deep_repair))
-        .then_some(args.output.as_path());
+    // Earlier runs' encodes are not sources.
+    let skip = match args.output_mode {
+        _ if args.repair_tags || args.deep_repair => queue::WalkSkip::Nothing,
+        cli::OutputMode::Folder => queue::WalkSkip::Folder(&args.output),
+        cli::OutputMode::Beside => queue::WalkSkip::BesideEncodes,
+        cli::OutputMode::Replace => queue::WalkSkip::Nothing,
+    };
     let (add_result, excluded) =
-        queue::add_paths_to_queue_excluding(&mut queue_items, &input_paths, output_folder);
-    for dir in excluded {
-        sink.log(&format!(
-            "Not searching the output folder: {}",
-            dir.display()
-        ));
+        queue::add_paths_to_queue_excluding(&mut queue_items, &input_paths, skip);
+    for path in excluded {
+        let what = if path.is_dir() {
+            "Not searching the output folder"
+        } else {
+            "Not queueing an earlier encode"
+        };
+        sink.log(&format!("{what}: {}", path.display()));
     }
 
     if add_result.count == 0 {
