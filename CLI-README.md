@@ -2,19 +2,21 @@
 
 Command-line batch video encoder - the headless companion to [Honey, I Shrunk The Vids](https://github.com/obelisk-complex/histv-universal).
 
-Same encoding engine as the desktop app: figures out what each file needs, picks the right codec and container per-file, preserves Dolby Vision and HDR10+ dynamic metadata, uses your GPU if available, handles audio tracks individually, stages remote files in waves before encoding, watches disk space, and checks output sizes. Built for servers and automation.
+It uses the same encoding engine as the desktop app. It picks the codec and container for each file, keeps Dolby Vision and HDR10+ metadata, uses your GPU if available, handles each audio track separately, copies network files locally in groups before encoding, watches disk space and checks output sizes. It is intended for servers and scripts.
 
-In TTY mode, the CLI shows a persistent queue table during encoding - completed files, the current file with progress, and upcoming files - matching the GUI's columns (file, sizes, resolution, HDR, bitrates, status). Verbose and quiet modes use traditional line-by-line output.
+The full reference is the man page: [`man/histv-cli.1`](man/histv-cli.1) (`man -l man/histv-cli.1`).
 
-#### Can I use this with Sonarr/Radarr?
+In a terminal, the CLI shows a queue table during encoding with the GUI's columns: file, sizes, resolution, HDR, bitrates and status. `verbose` and `quiet` log levels print line by line instead.
 
-Yes! Please see the [Sonarr-Radarr Guide](https://github.com/obelisk-complex/histv-universal/blob/main/Sonarr-Radarr-Integration.md) for details.
+#### Sonarr and Radarr
+
+See the [Sonarr and Radarr guide](Sonarr-Radarr-Integration.md).
 
 ## Installation
 
-Download the binary from the [Releases page](https://github.com/obelisk-complex/histv-universal/releases). Place it on your PATH. On Linux/macOS: `chmod +x histv-cli-*`
+Download the binary from the [Releases page](https://github.com/obelisk-complex/histv-universal/releases) and place it on your PATH. On Linux and macOS, run `chmod +x histv-cli-*`. The Linux and macOS `-full` archives include the man page.
 
-**Prerequisites:** ffmpeg and ffprobe must be on your PATH. The CLI does not download ffmpeg - install it via your package manager. Dolby Vision profile 7, and any Dolby Vision file when your ffmpeg cannot write Dolby Vision itself, also need MP4Box (GPAC) on your PATH (`apt install gpac`, `brew install gpac`, etc.). Without it those files fall back to HDR10. HISTV's own ffmpeg build can write Dolby Vision itself.
+**Requirements:** ffmpeg and ffprobe, on your PATH or beside `histv-cli` (the `-full` archives include them). The CLI does not download ffmpeg; install it with your package manager. Dolby Vision profile 7, and any Dolby Vision file when your ffmpeg cannot write Dolby Vision itself, also need MP4Box (GPAC) on your PATH (`apt install gpac`, `brew install gpac`, etc.). Without it those files fall back to HDR10. HISTV's own ffmpeg build can write Dolby Vision itself.
 
 <details>
 <summary><strong>Building from source</strong></summary>
@@ -33,7 +35,7 @@ No dependency on Tauri, GTK, WebKit, or any GUI framework.
 # Encode a folder with defaults (auto codec, 4Mbps)
 histv-cli /path/to/videos/
 
-# See what it would do without encoding anything
+# Print the plan without encoding
 histv-cli --dry-run /path/to/videos/
 
 # Custom settings
@@ -42,10 +44,10 @@ histv-cli --codec hevc --bitrate 3 --output /encoded/ /path/to/videos/
 # Multiple inputs
 histv-cli --bitrate 3 file1.mkv file2.mp4 /folder/
 
-# Best quality mode (adapts to your system's RAM)
-histv-cli --precision --bitrate 3 /path/to/videos/
+# Precision mode with CRF
+histv-cli --precision --rc crf --bitrate 3 /path/to/videos/
 
-# Maximum device compatibility (H.264/MP4/AC3)
+# H.264, AAC, MP4 for device compatibility
 histv-cli --compat /path/to/videos/
 
 # Keep AV1 sources as AV1
@@ -54,13 +56,13 @@ histv-cli --preserve-av1 /path/to/videos/
 # From a saved job file
 histv-cli --job batch.json
 
-# Unattended (scripts / cron)
+# Unattended (scripts, cron)
 histv-cli --overwrite skip --fallback yes /path/to/videos/ 2>&1 | tee encode.log
 ```
 
 ## What it does with each file
 
-The target codec is resolved per-file from the source:
+The target codec follows the source:
 
 | Source codec | Target codec |
 |-------------|-------------|
@@ -69,22 +71,25 @@ The target codec is resolved per-file from the source:
 | AV1 (with `--preserve-av1`) | AV1 |
 | AV1 (without `--preserve-av1`) | HEVC |
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
-| With `--compat` | H.264 (all sources) |
+| Any, with `--compat` | H.264 |
 
-Then the encoding decision:
+Then the bitrate decides:
 
-| Situation | What happens |
+| Source | Result |
 |-----------|-------------|
-| Already small enough, same codec | **Copied as-is** - no re-encoding |
-| Already small enough, different codec | **Re-encoded for quality** using QP or CRF |
-| Too big | **Shrunk** to hit the target bitrate |
-| GIF, APNG, or animated WebP | **Always re-encoded** into a proper video |
+| At or below the target bitrate, any codec | Video **copied** |
+| Up to 15% above the target, already in the target codec | Video **copied** |
+| Above that | **Encoded** to the target bitrate (VBR) |
+| Unknown bitrate | **Encoded** at constant quality (QP or CRF) |
+| GIF, APNG or animated WebP | **Encoded** at constant quality, or to the target bitrate if above it |
 
-If an encode makes the file meaningfully bigger than it was (accounting for container overhead based on frame rate and audio streams), the CLI throws away the encode and copies the original into the new container instead.
+With `--compat`, a non-H.264 source is always re-encoded. Converting HDR to SDR also re-encodes.
+
+If an encode is larger than its source by more than the expected container overhead, the CLI discards it and remuxes the source into the new container.
 
 ### Dolby Vision and HDR10+
 
-When `--hdr` is active (the default for HDR sources), the CLI automatically preserves Dolby Vision and HDR10+ dynamic metadata through re-encoding:
+Unless `--no-hdr` is given, the CLI keeps Dolby Vision and HDR10+ metadata through re-encoding:
 
 | Source | Tools needed | Result |
 |--------|-------------|--------|
@@ -99,7 +104,7 @@ When `--hdr` is active (the default for HDR sources), the CLI automatically pres
 
 On Linux, a VAAPI encoder is replaced by libx265 for Dolby Vision. See the [main README](README.md#dolby-vision-and-hdr10) for the full routing table.
 
-The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
+The plan table shows each file's source size, estimated output size, resolution, HDR type (DV5, DV7, DV8, HDR10+, HDR10, HLG, SDR), source bitrate and target bitrate. Below it, warnings list files that will lose Dolby Vision or HDR10+ metadata.
 
 ## Options
 
@@ -108,9 +113,9 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Description |
 |------|-------------|
-| `[INPUTS]...` | Files and/or folders to encode |
-| `-j, --job <FILE>` | Load settings from a JSON job file |
-| `--export-job <FILE>` | Save current flags + inputs to a job file, then exit |
+| `[INPUTS]...` | Files and folders to encode |
+| `-j, --job <FILE>` | Load settings and files from a JSON job file |
+| `--export-job <FILE>` | Write the current flags and inputs to a job file, then exit |
 
 </details>
 
@@ -119,18 +124,18 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-c, --codec <CODEC>` | `auto` | `auto` (preserve source family), `hevc`, or `h264` |
-| `-e, --encoder <n>` | auto | Force a specific encoder (e.g. `hevc_nvenc`, `hevc_vulkan`, `hevc_d3d12va`, `libx265`, `libsvtav1`) |
-| `-b, --bitrate <MBPS>` | `4` | Target bitrate in Mbps - files above this get shrunk |
-| `--peak-multiplier <MULT>` | `1.5` | How much bitrate can spike on complex scenes (1.0-3.0) |
-| `--rc <MODE>` | `qp` | Quality mode for below-target files: `qp` (predictable size) or `crf` (better looking) |
-| `--qp-i <N>` | `20` | QP quality for key frames, 0–51 (lower = sharper, bigger) |
-| `--qp-p <N>` | `22` | QP quality for normal frames, 0–51 (lower = sharper, bigger) |
-| `--crf <N>` | `20` | CRF quality level, 0–51 (lower = sharper, bigger). Software encoders only. |
-| `--hdr` | auto | Keep HDR as-is |
-| `--no-hdr` | | Convert HDR to SDR with proper tonemapping |
-| `--compat` | | Force H.264/MP4/AC3 for maximum device compatibility. Conflicts with `--preserve-av1`. |
-| `--preserve-av1` | | Keep AV1 sources as AV1 instead of converting to HEVC. Conflicts with `--compat`. |
+| `-c, --codec <CODEC>` | `auto` | `auto` (follow the source), `hevc` or `h264` |
+| `-e, --encoder <NAME>` | auto | Use one encoder for every file (e.g. `hevc_nvenc`, `hevc_vulkan`, `hevc_d3d12va`, `libx265`) |
+| `-b, --bitrate <MBPS>` | `4` | Target video bitrate in Mbps |
+| `--peak-multiplier <MULT>` | `1.5` | VBR peak as a multiple of the target (1 or less means 1.5) |
+| `--rc <MODE>` | `qp` | Constant-quality mode: `qp` or `crf` |
+| `--qp-i <N>` | `20` | QP for I-frames, 0-51 (lower: better quality, larger file) |
+| `--qp-p <N>` | `22` | QP for P-frames, 0-51 |
+| `--crf <N>` | `20` | CRF, 0-51, software encoders only |
+| `--hdr` | on | Keep HDR |
+| `--no-hdr` | | Convert HDR to SDR with tone mapping |
+| `--compat` | | H.264 video and AAC audio in MP4. Conflicts with `--preserve-av1`. |
+| `--preserve-av1` | | Keep AV1 sources as AV1. Conflicts with `--compat`. |
 
 </details>
 
@@ -139,8 +144,8 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-a, --audio <CODEC>` | `auto` | `auto` (copy below cap, re-encode above), `ac3`, `eac3`, `aac`, `copy` |
-| `--audio-cap <KBPS>` | `640` | Audio tracks below this bitrate are copied as-is. Tracks above are re-encoded to the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD) fall back to EAC3. |
+| `-a, --audio <CODEC>` | `auto` | `auto`, `ac3`, `eac3`, `aac` or `copy`. `aac` converts to AAC; the other four currently behave the same. |
+| `--audio-cap <KBPS>` | `640` | Tracks at or below the cap are copied. Tracks above it are re-encoded in the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD), and codecs MP4 cannot hold, become EAC3. |
 
 </details>
 
@@ -149,11 +154,11 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-o, --output <DIR>` | `./output` | Where to save encoded files |
-| `--output-mode <MODE>` | `folder` | `folder` (use --output), `beside` (subfolder next to each input), `replace` (swap the original) |
-| `--container <FMT>` | `auto` | `auto` (preserve source: MKV/MP4/MOV kept, others become MKV), `mkv`, `mp4` |
-| `--overwrite <POLICY>` | `ask` | What to do when output already exists: `ask`, `yes`, `skip` |
-| `--delete-source` | | Delete the original after a successful encode |
+| `-o, --output <DIR>` | `./output` | Folder for encoded files (in `folder` mode) and logs (in every mode) |
+| `--output-mode <MODE>` | `folder` | `folder` (use `--output`), `beside` (an `output` folder next to each source), `replace` (swap the source) |
+| `--container <FMT>` | `auto` | `auto` (MP4 for .mp4 and .m4v sources, MKV for the rest), `mkv`, `mp4`. MP4 keeps text subtitles only. |
+| `--overwrite <POLICY>` | `ask` | When another file is at the output path: `ask`, `yes`, `skip` |
+| `--delete-source` | | Delete each source after a successful encode |
 
 </details>
 
@@ -162,9 +167,9 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--precision` | | Best quality mode - tests clips first, adapts strategy to your RAM, caps bitrate. Software CRF only. |
-| `--threads <N>` | `0` | Limit CPU threads, 0–64 (0 = use all available) |
-| `--low-priority` | | Don't slow down other apps while encoding |
+| `--precision` | | Software encoder; see [Precision mode](#precision-mode) |
+| `--threads <N>` | `0` | CPU threads for ffmpeg, 0-64 (0: ffmpeg chooses) |
+| `--low-priority` | | Run ffmpeg at below-normal priority |
 
 </details>
 
@@ -173,40 +178,52 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dry-run` | | Show the plan without encoding anything |
-| `--repair-tags` | | Fix stale MKV stream statistics tags on the input files, then exit. No encoding. |
-| `--deep-repair` | | Like `--repair-tags` but scans every packet for exact byte and frame counts. Slower, more accurate. |
-| `--fallback <POLICY>` | `ask` | If GPU encoding fails: `ask`, `yes` (auto-retry with software), `no` |
-| `--remote <POLICY>` | `auto` | Network files: `auto` (copy locally if needed), `always`, `never` |
-| `--local-tmp <DIR>` | system temp | Where to put local copies of network files |
-| `--disk-limit <PCT>` | `off` | Pause when disk usage hits this % (50-99). Turns on `--delete-source`. |
-| `--disk-resume <PCT>` | baseline | Resume when disk drops below this % |
-| `--post-command <CMD>` | | Run a command when the batch finishes |
-| `--save-log` | | Save a log file to the output folder |
+| `--dry-run` | | Print the plan without encoding |
+| `--repair-tags` | | Rewrite stale MKV statistics tags in the input files, then exit. Changes the files, even with `--dry-run`. |
+| `--deep-repair` | | Like `--repair-tags`, reading every packet for exact byte and frame counts |
+| `--fallback <POLICY>` | `ask` | When a hardware encoder fails: `ask`, `yes` (retry in software), `no` (stop). Asked once per batch. |
+| `--remote <POLICY>` | `auto` | Local copies of sources: `auto` (network drives), `always`, `never` |
+| `--local-tmp <DIR>` | | Sizes the staging groups and is watched by `--disk-limit`. Set `HISTV_TMP` to move the copies. |
+| `--disk-limit <PCT>` | `off` | Pause when the output drive reaches this usage (50-99). Turns on `--delete-source`. |
+| `--disk-resume <PCT>` | start level | Resume when free space reaches this percentage of the drive |
+| `--post-command <CMD>` | | Run a shell command when the batch ends |
+| `--save-log` | | Write a log file to the `--output` folder (which must exist in `replace` and `beside` modes) |
 | `--log-level <LEVEL>` | `normal` | `quiet`, `normal`, `verbose` |
 
 </details>
 
+## Temporary files
+
+Encodes are written to a hidden `.histv-tmp` folder beside their destination and moved into place when finished. After a crash, you can delete that folder by hand once no HISTV is running. It can hold a finished encode that could not be moved into place; the log names it.
+
+A `*.histv-bak-*` file beside a source is the original, set aside during a `replace` swap. If one remains after a crash, rename it back.
+
+## Sonarr and Radarr in replace mode
+
+A changed extension (for example .mkv to .mp4) makes Sonarr and Radarr see the old file as missing, and they may delete the sidecar files they track. See [the guide](Sonarr-Radarr-Integration.md#changed-extensions-and-sidecar-files).
+
 ## Precision mode
 
-`--precision` gives you the best quality the encoder can produce. It picks its strategy based on your system's RAM:
+`--precision` uses the software encoder. With `--rc crf`, constant-quality encodes also get:
 
-| Your RAM | What it does |
+- three 10-second test encodes (files of 2 minutes or more), switching to QP if the estimate exceeds the source bitrate
+- a peak bitrate cap of `--bitrate` times `--peak-multiplier`
+- a lookahead set by system RAM:
+
+| RAM | Method |
 |----------|-------------|
-| 16GB or more | Looks 250 frames ahead to plan bitrate (single pass) |
-| 8-16GB | Looks 120 frames ahead to plan bitrate (single pass) |
-| Under 8GB | Scans the whole file first, then encodes (two passes) |
+| 16 GB or more | 250-frame lookahead, one pass |
+| 8-16 GB | 120-frame lookahead, one pass |
+| Under 8 GB | Two passes |
 
-Before starting the full encode, it tests three 10-second clips from different parts of the file. If the estimated output would be bigger than the original, it switches to a safer mode automatically. Files under 2 minutes skip this check.
-
-Output bitrate is capped based on your `--bitrate` and `--peak-multiplier` settings.
+The desktop app's Precision checkbox selects CRF itself; on the command line, add `--rc crf`.
 
 ## Job files
 
 <details>
 <summary><strong>Format and example</strong></summary>
 
-A JSON file with the same settings as CLI flags, plus a `files` array. All fields are optional - anything you leave out uses the default. CLI flags override job file values.
+A JSON file holding settings and a `files` array. Every field is optional. A field in the job file overrides the matching command-line flag; `files` are added to the inputs on the command line. Unknown keys are ignored, and so is `postCommand`.
 
 ```json
 {
@@ -224,7 +241,7 @@ A JSON file with the same settings as CLI flags, plus a `files` array. All field
   "container": "auto",
   "overwrite": "ask",
   "deleteSource": false,
-  "compatibilityMode": false,
+  "compat": false,
   "preserveAv1": false,
   "fallback": "ask",
   "remote": "auto",
@@ -235,7 +252,7 @@ A JSON file with the same settings as CLI flags, plus a `files` array. All field
 }
 ```
 
-Generate a starter job file from your current flags:
+Write a job file from your current flags:
 
 ```bash
 histv-cli --export-job my-batch.json --codec hevc --bitrate 8 /srv/media/
@@ -248,7 +265,7 @@ histv-cli --export-job my-batch.json --codec hevc --bitrate 8 /srv/media/
 <details>
 <summary><strong>Details</strong></summary>
 
-When your files are on a network share (NFS, SMB, sshfs, etc.), the CLI stages them locally in waves before encoding so the network doesn't bottleneck the encoder. The wave planner groups remote files to fit available staging space, stages an entire wave at once, encodes the wave, cleans up, and repeats. Local files between waves are encoded in place.
+Files on a network share (NFS, SMB, sshfs, etc.) are copied to local storage in waves before encoding, so the network does not limit the encoder. Each wave is sized to the free space, encoded, copied back where the output belongs on the share, and cleaned up. Local files are encoded in place.
 
 | `--remote` value | Files on a network drive | Files on local disk |
 |------------------|-------------------------|---------------------|
@@ -256,35 +273,35 @@ When your files are on a network share (NFS, SMB, sshfs, etc.), the CLI stages t
 | `always` | Staged locally in waves | Staged locally in waves |
 | `never` | Encoded in place | Encoded in place |
 
-Detection is automatic on all platforms. The temp folder defaults to your system temp directory. Override with `--local-tmp`. The dry-run output shows the wave staging plan when remote files are present.
+Detection is automatic. Copies go to `histv-staging` in your system temp directory; set the `HISTV_TMP` environment variable to move them (`--local-tmp` does not). `--dry-run` shows the staging plan when remote files are present.
 
 </details>
 
 ## Signal handling
 
-| Signal | What happens |
+| Key | Result |
 |--------|-------------|
-| Ctrl+C (once) | Stops the current file, moves to the next |
-| Ctrl+C (twice quickly) | Stops everything |
+| Ctrl+C | Cancels the current file and continues with the next |
+| Ctrl+C twice within 2 seconds | Cancels the batch |
 
-Partial output files and temp copies are cleaned up automatically.
+Both remove partial output and temporary copies. Ending the process another way (for example `kill`) can leave them behind.
 
 ## Exit codes
 
 | Code | Meaning |
 |------|---------|
-| 0 | Everything worked |
-| 1 | Some files failed |
-| 2 | Cancelled |
-| 3 | Nothing to encode |
-| 4 | Something went wrong before encoding could start (ffmpeg missing, can't write to output, etc.) |
+| 0 | No file failed to encode (also `--dry-run`, `--repair-tags`, `--export-job`). Files that could not be probed are left out and do not change the code. |
+| 1 | At least one file failed |
+| 2 | Batch cancelled, or invalid command line |
+| 3 | Nothing encoded: no supported files, every probe failed, or every file skipped |
+| 4 | Setup failed: ffmpeg not found, bad job file, output folder not writable |
 
 ## Unattended usage
 
-When output is piped or redirected (not a terminal):
+When standard error is not a terminal (piped or redirected):
 
-- Overwrite prompts default to **skip**
-- GPU fallback prompts default to **yes** (auto-retry with software)
+- `--overwrite ask` skips
+- `--fallback ask` retries in software
 - No colours or progress bars
 
 ```bash
@@ -293,10 +310,10 @@ histv-cli --overwrite skip --fallback yes --log-level quiet /path/to/videos/
 
 ## Disk space monitoring
 
-`--disk-limit` pauses encoding when your output drive gets too full, and resumes when space frees up. Automatically turns on `--delete-source` (otherwise the drive would never free up).
+`--disk-limit` pauses before the next file while the `--output` drive is at or above the limit, and checks again every 30 seconds. It turns on `--delete-source`.
 
 ```bash
 histv-cli --disk-limit 90 /path/to/videos/
 ```
 
-`--dry-run` includes a disk space estimate showing how much space the batch will need.
+`--dry-run` prints a disk space estimate for the batch.
