@@ -11,15 +11,16 @@
 
   <description>
     <p>
-      A cross-platform batch video encoder that shrinks your video files to a
-      target quality level. Pick a target bitrate, add your files, and hit start.
-      The app figures out what to do with each file automatically.
+      A cross-platform batch video encoder that shrinks video files to a target
+      bitrate. Set the bitrate, add files and press Start; settings for each file
+      are chosen for you.
     </p>
     <p>
-      Supports GPU-accelerated encoding (AMF, NVENC, QSV, VAAPI, VideoToolbox),
-      HDR preservation and tonemapping, Dolby Vision and HDR10+ passthrough,
-      animated WebP/GIF/APNG conversion, AV1 encoding, precision mode with CRF
-      quality targeting, and 25+ input formats.
+      Supports GPU encoding (AMF, NVENC, QSV, VAAPI, Vulkan,
+      VideoToolbox), HDR preservation
+      and tone mapping, Dolby Vision and HDR10+ metadata, animated WebP, GIF and
+      APNG conversion, AV1 encoding, precision mode with CRF, and 25 input
+      formats.
     </p>
   </description>
 
