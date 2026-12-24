@@ -122,10 +122,11 @@ pub trait BatchControl: Send + Sync {
         false
     }
 
-    /// Originals in the queue that are not in the list handed to the encode
-    /// loop, which no output may replace either.
-    fn other_originals(&self) -> Vec<std::path::PathBuf> {
-        Vec::new()
+    /// True when `path` is a queued original that is not in the list handed
+    /// to the encode loop, which no output may replace either. Asked at each
+    /// check, so it covers files queued while the batch runs.
+    fn holds_original(&self, _path: &std::path::Path) -> bool {
+        false
     }
 
     // ── HW fallback policy ─────────────────────────────────────

@@ -110,7 +110,11 @@ struct Control<'a> {
     /// Folders the user added.
     inputs: Vec<PathBuf>,
     /// Originals in the queue but outside the batch.
-    originals: Vec<PathBuf>,
+    originals: Mutex<Vec<PathBuf>>,
+    /// Queued, or added as a folder, while the overwrite prompt is open.
+    queued_at_prompt: Option<PathBuf>,
+    folder_at_prompt: Option<PathBuf>,
+    added_folders: Mutex<Vec<PathBuf>>,
 }
 
 impl<'a> Control<'a> {
@@ -122,7 +126,10 @@ impl<'a> Control<'a> {
             fallback_offered: AtomicBool::new(false),
             prompts: Mutex::new(Vec::new()),
             inputs: Vec::new(),
-            originals: Vec::new(),
+            originals: Mutex::new(Vec::new()),
+            queued_at_prompt: None,
+            folder_at_prompt: None,
+            added_folders: Mutex::new(Vec::new()),
         }
     }
 }
@@ -144,13 +151,26 @@ impl BatchControl for Control<'_> {
     fn set_overwrite_always(&self) {}
     fn overwrite_prompt(&self, path: &str) -> String {
         self.prompts.lock().unwrap().push(path.to_string());
+        self.originals
+            .lock()
+            .unwrap()
+            .extend(self.queued_at_prompt.clone());
+        self.added_folders
+            .lock()
+            .unwrap()
+            .extend(self.folder_at_prompt.clone());
         self.overwrite.to_string()
     }
     fn keeps(&self, path: &Path) -> bool {
-        histv_lib::output_install::in_input_folder(path, &self.inputs)
+        let mut folders = self.inputs.clone();
+        folders.extend(self.added_folders.lock().unwrap().clone());
+        histv_lib::output_install::in_input_folder(path, &folders)
     }
-    fn other_originals(&self) -> Vec<PathBuf> {
-        self.originals.clone()
+    fn holds_original(&self, path: &Path) -> bool {
+        let originals = self.originals.lock().unwrap();
+        originals
+            .iter()
+            .any(|o| histv_lib::output_install::may_be_same_file(path, o))
     }
     fn hw_fallback_offered(&self) -> bool {
         self.fallback_offered.load(Ordering::SeqCst)
@@ -1229,11 +1249,60 @@ fn an_original_outside_the_batch_is_never_replaced() {
     let mut queue = vec![source(&dir.path().join("STUBSRC-row.avi"))];
     let sink = Sink::default();
     let mut ctrl = Control::new(&sink, "yes");
-    ctrl.originals = vec![original.clone()];
+    ctrl.originals = Mutex::new(vec![original.clone()]);
     let s = settings("folder", &out, "libx264", "h264");
     let (done, failed, ..) = run(&sink, &ctrl, &mut queue, &s, local_plan(1));
 
     let logs = sink.logs.lock().unwrap().join("\n");
     assert_eq!((done, failed), (0, 1), "{logs}");
     assert_eq!(read_string(&original), "an original", "{logs}");
+}
+
+/// The user adds the file, or its folder, to the queue after the overwrite
+/// was approved and before the encode is installed. It is left alone.
+#[test]
+fn a_file_or_folder_added_during_the_encode_is_not_replaced() {
+    setup();
+    for (mode, staged, folder) in [
+        ("folder", false, false),
+        ("folder", false, true),
+        ("folder", true, false),
+        ("folder", true, true),
+        ("replace", false, false),
+        ("replace", true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = if mode == "folder" {
+            dir.path().join("out")
+        } else {
+            dir.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&out).unwrap();
+        // Replace mode needs an output name that differs from the source's.
+        let src = dir.path().join("STUBSRC-added.avi");
+        let theirs = out.join("STUBSRC-added.mkv");
+        std::fs::write(&theirs, b"theirs").unwrap();
+        let mut queue = vec![source(&src)];
+        let sink = Sink::default();
+        let mut ctrl = Control::new(&sink, "yes");
+        if folder {
+            ctrl.folder_at_prompt = Some(out.clone());
+        } else {
+            ctrl.queued_at_prompt = Some(theirs.clone());
+        }
+        let s = settings(mode, &out, "libx264", "h264");
+        let (done, ..) = if !staged {
+            run(&sink, &ctrl, &mut queue, &s, local_plan(1))
+        } else if mode == "folder" {
+            run_remote_output(&sink, &ctrl, &mut queue, &s, wave(1))
+        } else {
+            run(&sink, &ctrl, &mut queue, &s, wave(1))
+        };
+
+        let case = format!("{mode} staged={staged} folder={folder}");
+        let logs = sink.logs.lock().unwrap().join("\n");
+        assert_eq!(done, 0, "{case}: {logs}");
+        assert_eq!(read_string(&theirs), "theirs", "{case}: {logs}");
+        assert_eq!(std::fs::read(&src).unwrap(), vec![b's'; 1000], "{case}");
+    }
 }

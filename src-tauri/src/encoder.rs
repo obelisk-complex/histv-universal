@@ -2473,6 +2473,7 @@ async fn handle_post_encode(
     audio_strategy: &AudioStrategy,
     log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
     write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    batch_control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> bool {
     // ── Post-encode: DV RPU injection + MP4Box packaging (Tier 1) ──
@@ -2729,6 +2730,18 @@ async fn handle_post_encode(
         if let Err(e) = crate::output_install::check_still_absent(output_file, dest_existed) {
             let msg = format!(
                 "  ERROR: {e}. The encoded file is kept at {}",
+                temp_output_file.display()
+            );
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::Failed;
+            sink.queue_item_updated(idx, "Failed");
+            return false;
+        }
+
+        if let Some(why) = protected_since_approval(batch_control, output_file, is_replace_mode) {
+            let msg = format!(
+                "  ERROR: {why}. The encoded file is kept at {}",
                 temp_output_file.display()
             );
             sink.log(&msg);
@@ -3137,7 +3150,7 @@ async fn encode_single_file(
         *dest_existed,
         same(&destination, std::path::Path::new(&item_full_path))
             || same(&destination, protected.source_path(idx)),
-        protected.is_other_source(&destination, idx),
+        protected.is_other_source(&destination, idx) || batch_control.holds_original(&destination),
         protected.is_sole_copy(&destination),
         is_replace_mode,
     );
@@ -4183,6 +4196,7 @@ async fn encode_single_file(
         &resolved.audio_strategy,
         log_writer,
         write_log,
+        batch_control,
         sink,
     )
     .await;
@@ -4222,6 +4236,31 @@ fn kept_file_message(path: &std::path::Path) -> String {
         "  Kept: {} already exists and was not replaced. Its folder overlaps a folder you added, so it may be an original. Move or rename it, or use an output folder outside your input folders.",
         path.display()
     )
+}
+
+/// Why the file at `dest` may no longer be replaced: it was queued, or its
+/// folder added, after the overwrite question was settled. Run just before
+/// an install.
+fn protected_since_approval(
+    batch_control: &dyn BatchControl,
+    dest: &std::path::Path,
+    replace_mode: bool,
+) -> Option<String> {
+    if !dest.exists() {
+        None
+    } else if batch_control.holds_original(dest) {
+        Some(format!(
+            "{} is now in the queue and was not replaced",
+            dest.display()
+        ))
+    } else if !replace_mode && batch_control.keeps(dest) {
+        Some(format!(
+            "{} is now inside a folder you added and was not replaced",
+            dest.display()
+        ))
+    } else {
+        None
+    }
 }
 
 /// How an output is matched against its own source. In Replace mode a match
@@ -4308,7 +4347,7 @@ async fn deliver_staged_output(
     let action = crate::output_install::delivery_action(
         dest_existed,
         own_source_test(is_replace)(&dest, remote),
-        protected.is_other_source(&dest, idx),
+        protected.is_other_source(&dest, idx) || batch_control.holds_original(&dest),
         protected.is_sole_copy(&dest),
         is_replace,
     );
@@ -4378,10 +4417,11 @@ async fn deliver_staged_output(
 
     let replaces_other =
         is_replace && dest_existed && !crate::output_install::is_same_file(&dest, remote);
+    let refusal = || protected_since_approval(batch_control, &dest, is_replace);
     let result = if is_replace {
-        replace_remote_source(&local_output, remote, &dest, dest_existed).await
+        replace_remote_source(&local_output, remote, &dest, dest_existed, &refusal).await
     } else {
-        crate::output_install::deliver(&local_output, &dest, dest_existed)
+        crate::output_install::deliver(&local_output, &dest, dest_existed, &refusal)
             .await
             .map(|()| format!("  Copied output to remote → {}", dest.display()))
             .map_err(|e| e.to_string())
@@ -4424,12 +4464,16 @@ async fn replace_remote_source(
     remote: &std::path::Path,
     dest: &std::path::Path,
     dest_existed: bool,
+    refusal: &(dyn Fn() -> Option<String> + Sync),
 ) -> Result<String, String> {
     let staged = crate::output_install::copy_beside(local, dest)
         .await
         .map_err(|e| e.to_string())?;
     if let Err(e) = crate::output_install::check_still_absent(dest, dest_existed) {
         return Err(e.to_string());
+    }
+    if let Some(why) = refusal() {
+        return Err(why);
     }
     let backup = crate::output_install::backup_path(remote);
     let backed_up = remote.exists() && crate::output_install::install(remote, &backup).is_ok();
@@ -4664,10 +4708,7 @@ async fn run_encode_loop_impl(
     // Every queued file's own path, taken before staging rewrites the paths
     // of remote files: a delivery must never replace another file's source.
     let protected = crate::output_install::ProtectedPaths::new(
-        queue
-            .iter()
-            .map(|q| std::path::PathBuf::from(&q.full_path))
-            .chain(batch_control.other_originals()),
+        queue.iter().map(|q| std::path::PathBuf::from(&q.full_path)),
     );
 
     // Declared outside the loop so cleanup runs even if `break 'outer` exits early.
@@ -8180,9 +8221,11 @@ mod tests {
         // Absent when checked, written by someone else since.
         std::fs::write(&dest, b"newcomer").unwrap();
 
-        assert!(replace_remote_source(&local, &remote, &dest, false)
-            .await
-            .is_err());
+        assert!(
+            replace_remote_source(&local, &remote, &dest, false, &|| None)
+                .await
+                .is_err()
+        );
         assert_eq!(std::fs::read(&dest).unwrap(), b"newcomer");
         assert_eq!(std::fs::read(&remote).unwrap(), b"source");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
