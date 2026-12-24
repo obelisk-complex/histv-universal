@@ -2213,126 +2213,125 @@ async fn encode_single_file(
             && proc_duration.as_secs() < 30
             && !matches!(decision, EncodeDecision::Copy)
             && *file_encoder != sw_fallback
+            && !batch_control.hw_fallback_offered()
         {
-            if !batch_control.hw_fallback_offered() {
-                batch_control.set_hw_fallback_offered();
-                sink.log(&format!("  HW encoder failed for {}", item_file_name));
-                let response = batch_control.fallback_prompt(&item_file_name);
+            batch_control.set_hw_fallback_offered();
+            sink.log(&format!("  HW encoder failed for {}", item_file_name));
+            let response = batch_control.fallback_prompt(&item_file_name);
 
-                if response == "yes" {
-                    sink.log(&format!(
-                        "  Falling back to software encoder ({})...",
-                        sw_fallback
-                    ));
-                    write_log(log_writer, &format!("  Fallback to {}", sw_fallback));
+            if response == "yes" {
+                sink.log(&format!(
+                    "  Falling back to software encoder ({})...",
+                    sw_fallback
+                ));
+                write_log(log_writer, &format!("  Fallback to {}", sw_fallback));
 
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                    }
-
-                    // Rebuild with software encoder
-                    let mut sw_video_args: Vec<String>;
-                    match &decision {
-                        EncodeDecision::Vbr {
-                            target_bps,
-                            peak_bps,
-                        } => {
-                            sw_video_args = vec!["-c:v".into(), sw_fallback.clone()];
-                            sw_video_args.extend(vbr_flags(
-                                &sw_fallback,
-                                &target_bps.to_string(),
-                                &peak_bps.to_string(),
-                            ));
-                        }
-                        _ => {
-                            sw_video_args = vec!["-c:v".into(), sw_fallback.clone()];
-                            sw_video_args.extend(cqp_flags(&sw_fallback, qi_str, qp_str));
-                        }
-                    }
-
-                    // Reuse audio args from the primary encode - inputs haven't changed
-                    let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
-                    let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
-                        input_path: &item_full_path,
-                        output_path: &output_str,
-                        video_args: &sw_ref,
-                        pix_fmt: file_pix_fmt,
-                        audio_map_args: &audio_map_args,
-                        audio_codec_args: &audio_codec_args,
-                        is_image_source,
-                        threads: settings.threads,
-                        tonemap_filter,
-                        codec_family: target_codec,
-                        colour_metadata: None, // SW encode propagates from input
-                        vaapi_hevc_bsf: None,  // SW encode doesn't need VAAPI crop fix
-                    });
-
-                    let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
-                    sink.batch_command(&sw_cmd);
-                    let sw_cmd_log = format!("  CMD (fallback): {sw_cmd}");
-                    sink.log(&sw_cmd_log);
-                    write_log(log_writer, &sw_cmd_log);
-
-                    // Use shared helper for progress, pause/cancel, low-priority (#6)
-                    match run_ffmpeg_with_progress(&sw_args, item_duration_secs, None, &ffmpeg_ctx)
-                        .await
-                    {
-                        Ok(r) if r.was_cancelled_all => {
-                            sink.log("  Cancelled (batch cancel during fallback)");
-                            write_log(log_writer, "  Cancelled (batch cancel during fallback)");
-                            if temp_output_file.exists() {
-                                let _ = std::fs::remove_file(&temp_output_file);
-                            }
-                            queue[idx].status = QueueItemStatus::Cancelled;
-                            sink.queue_item_updated(idx, "Cancelled");
-                            return EncodeFileResult::CancelledAll;
-                        }
-                        Ok(r) if r.was_cancelled_current => {
-                            sink.log("  Cancelled current file (during fallback)");
-                            write_log(log_writer, "  Cancelled (during fallback)");
-                            if temp_output_file.exists() {
-                                let _ = std::fs::remove_file(&temp_output_file);
-                                sink.log("  Partial output removed");
-                            }
-                            queue[idx].status = QueueItemStatus::Cancelled;
-                            sink.queue_item_updated(idx, "Cancelled");
-                            return EncodeFileResult::CancelledCurrent;
-                        }
-                        Ok(r) if r.exit_code != 0 => {
-                            sink.log("  ERROR: Software encoder also failed - stopping batch");
-                            write_log(log_writer, "  ERROR: Software encoder also failed");
-                            if temp_output_file.exists() {
-                                let _ = std::fs::remove_file(&temp_output_file);
-                            }
-                            queue[idx].status = QueueItemStatus::Failed;
-                            sink.queue_item_updated(idx, "Failed");
-                            // Original code: break 'outer after SW fallback failure.
-                            // Return CancelledAll to trigger the same outer break.
-                            return EncodeFileResult::CancelledAll;
-                        }
-                        Err(e) => {
-                            sink.log(&format!("  ERROR: Could not launch fallback: {e}"));
-                            write_log(log_writer, &format!("  ERROR: Fallback launch failed: {e}"));
-                            queue[idx].status = QueueItemStatus::Failed;
-                            sink.queue_item_updated(idx, "Failed");
-                            // Original code: break 'outer after fallback launch failure.
-                            return EncodeFileResult::CancelledAll;
-                        }
-                        Ok(r) => {
-                            final_frame_count = Some(r.frame_count);
-                        } // fallback encode OK
-                    }
-                } else {
-                    sink.log("  Stopping batch due to encoder failure");
-                    write_log(log_writer, "  Batch stopped (encoder failure)");
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                    }
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    // Original code: break 'outer when user declines fallback.
-                    return EncodeFileResult::CancelledAll;
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
                 }
+
+                // Rebuild with software encoder
+                let mut sw_video_args: Vec<String>;
+                match &decision {
+                    EncodeDecision::Vbr {
+                        target_bps,
+                        peak_bps,
+                    } => {
+                        sw_video_args = vec!["-c:v".into(), sw_fallback.clone()];
+                        sw_video_args.extend(vbr_flags(
+                            &sw_fallback,
+                            &target_bps.to_string(),
+                            &peak_bps.to_string(),
+                        ));
+                    }
+                    _ => {
+                        sw_video_args = vec!["-c:v".into(), sw_fallback.clone()];
+                        sw_video_args.extend(cqp_flags(&sw_fallback, qi_str, qp_str));
+                    }
+                }
+
+                // Reuse audio args from the primary encode - inputs haven't changed
+                let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
+                let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                    input_path: &item_full_path,
+                    output_path: &output_str,
+                    video_args: &sw_ref,
+                    pix_fmt: file_pix_fmt,
+                    audio_map_args: &audio_map_args,
+                    audio_codec_args: &audio_codec_args,
+                    is_image_source,
+                    threads: settings.threads,
+                    tonemap_filter,
+                    codec_family: target_codec,
+                    colour_metadata: None, // SW encode propagates from input
+                    vaapi_hevc_bsf: None,  // SW encode doesn't need VAAPI crop fix
+                });
+
+                let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
+                sink.batch_command(&sw_cmd);
+                let sw_cmd_log = format!("  CMD (fallback): {sw_cmd}");
+                sink.log(&sw_cmd_log);
+                write_log(log_writer, &sw_cmd_log);
+
+                // Use shared helper for progress, pause/cancel, low-priority (#6)
+                match run_ffmpeg_with_progress(&sw_args, item_duration_secs, None, &ffmpeg_ctx)
+                    .await
+                {
+                    Ok(r) if r.was_cancelled_all => {
+                        sink.log("  Cancelled (batch cancel during fallback)");
+                        write_log(log_writer, "  Cancelled (batch cancel during fallback)");
+                        if temp_output_file.exists() {
+                            let _ = std::fs::remove_file(&temp_output_file);
+                        }
+                        queue[idx].status = QueueItemStatus::Cancelled;
+                        sink.queue_item_updated(idx, "Cancelled");
+                        return EncodeFileResult::CancelledAll;
+                    }
+                    Ok(r) if r.was_cancelled_current => {
+                        sink.log("  Cancelled current file (during fallback)");
+                        write_log(log_writer, "  Cancelled (during fallback)");
+                        if temp_output_file.exists() {
+                            let _ = std::fs::remove_file(&temp_output_file);
+                            sink.log("  Partial output removed");
+                        }
+                        queue[idx].status = QueueItemStatus::Cancelled;
+                        sink.queue_item_updated(idx, "Cancelled");
+                        return EncodeFileResult::CancelledCurrent;
+                    }
+                    Ok(r) if r.exit_code != 0 => {
+                        sink.log("  ERROR: Software encoder also failed - stopping batch");
+                        write_log(log_writer, "  ERROR: Software encoder also failed");
+                        if temp_output_file.exists() {
+                            let _ = std::fs::remove_file(&temp_output_file);
+                        }
+                        queue[idx].status = QueueItemStatus::Failed;
+                        sink.queue_item_updated(idx, "Failed");
+                        // Original code: break 'outer after SW fallback failure.
+                        // Return CancelledAll to trigger the same outer break.
+                        return EncodeFileResult::CancelledAll;
+                    }
+                    Err(e) => {
+                        sink.log(&format!("  ERROR: Could not launch fallback: {e}"));
+                        write_log(log_writer, &format!("  ERROR: Fallback launch failed: {e}"));
+                        queue[idx].status = QueueItemStatus::Failed;
+                        sink.queue_item_updated(idx, "Failed");
+                        // Original code: break 'outer after fallback launch failure.
+                        return EncodeFileResult::CancelledAll;
+                    }
+                    Ok(r) => {
+                        final_frame_count = Some(r.frame_count);
+                    } // fallback encode OK
+                }
+            } else {
+                sink.log("  Stopping batch due to encoder failure");
+                write_log(log_writer, "  Batch stopped (encoder failure)");
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
+                }
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                // Original code: break 'outer when user declines fallback.
+                return EncodeFileResult::CancelledAll;
             }
         } else if exit_code != 0 {
             if batch_control.hw_fallback_offered() && *file_encoder != sw_fallback {

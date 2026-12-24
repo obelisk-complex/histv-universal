@@ -99,6 +99,12 @@
   </content_rating>
 
   <releases>
+    <release version="2.6.1" date="2026-12-24">
+      <description>
+        <p>Command line: flags typed after a file name now work. Before, they were read as more file names, so --dry-run encoded your files and options such as -o and --output-mode were ignored. A file name that begins with "-" now needs -- before it.</p>
+        <p>A failed hardware encode is no longer counted as done. After the software fallback had been offered once in a batch, a later quick failure could replace the source with a partial file in Replace mode, or delete the source when delete-source was on.</p>
+      </description>
+    </release>
     <release version="2.6.0" date="2026-04-13">
       <description>
         <p>Fix VAAPI/QSV GPU encoder detection on Linux: hardware device initialisation flags were missing from test-encode and production ffmpeg invocations, causing all hardware encoding to fail silently.</p>
