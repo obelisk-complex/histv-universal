@@ -287,6 +287,12 @@ Files are copied in groups that fit the free space.
 Folder for local copies of network files.
 Overrides
 .BR HISTV_TMP .
+Copies go in per-run
+.I .histv\-tmp\-*
+subfolders.
+A crash or power cut can leave one behind, holding a copy as large as the
+source.
+Delete it once no HISTV is running.
 .TP
 .BI \-\-disk\-limit " pct"
 Pause before the next file when the
