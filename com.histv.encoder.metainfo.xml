@@ -108,6 +108,7 @@
         <p>Network shares: in Replace mode, two files with the same name in different folders could leave one holding the other's video. With the output on a share, a file that could not be copied for encoding could be deleted by delete-source without its encode being delivered, a failed copy back was reported as done and the encode deleted, and overwrite "skip" was ignored.</p>
         <p>An existing file is now replaced only by a finished encode. Replace mode asks before overwriting a different file that has the new name, and two files in one batch can no longer overwrite each other's only copy. On the command line, scanning a folder again no longer queues the earlier encodes in its output folder.</p>
         <p>Delete-source does not remove originals that were copied from a network share for encoding, and now says so instead of reporting them deleted.</p>
+        <p>Dolby Vision and HDR10+: when a re-encode does not keep a file's dynamic metadata, the original is no longer removed. Replace mode leaves the file as it is and shows "Not converted"; delete-source keeps it. Stream copies of Dolby Vision into MP4 now keep the Dolby Vision configuration record.</p>
       </description>
     </release>
     <release version="2.6.0" date="2026-04-13">

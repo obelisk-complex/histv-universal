@@ -7,6 +7,7 @@ const {
   computeTargetBitrateLabel,
   computeEstimatedSize,
   formatEstimatedSize,
+  statusLabel,
 } = require('./lib.js');
 
 // ── formatBytes ────────────────────────────────────────────────
@@ -215,5 +216,19 @@ describe('formatEstimatedSize', () => {
     const item = { sourceBytes: 50000000, videoBitrateMbps: 0, videoCodec: 'hevc', durationSecs: 60 };
     const result = formatEstimatedSize(item, baseSettings);
     assert.ok(result.startsWith('~'));
+  });
+});
+
+// ── statusLabel ────────────────────────────────────────────────
+
+describe('statusLabel', () => {
+  it('spells out the two metadata statuses', () => {
+    assert.equal(statusLabel('NotConverted'), 'Not converted');
+    assert.equal(statusLabel('MetadataLost'), 'Metadata lost');
+  });
+
+  it('leaves other statuses as they are', () => {
+    assert.equal(statusLabel('Done'), 'Done');
+    assert.equal(statusLabel(undefined), 'Pending');
   });
 });

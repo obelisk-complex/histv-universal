@@ -344,9 +344,9 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 #queue-body tr.status-probing { background: var(--row-info); }
 #queue-body tr.status-encoding { background: linear-gradient(to right, var(--progress-fill) var(--encode-progress, 0%), var(--progress-bg) var(--encode-progress, 0%)); box-shadow: inset 3px 0 0 var(--accent); }
 #queue-body tr.status-done { background: var(--row-done); box-shadow: inset 3px 0 0 var(--icon-done); }
-#queue-body tr.status-failed { background: var(--row-failed); box-shadow: inset 3px 0 0 var(--icon-failed); }
+#queue-body tr.status-failed, #queue-body tr.status-notconverted { background: var(--row-failed); box-shadow: inset 3px 0 0 var(--icon-failed); }
 #queue-body tr.status-skipped { background: var(--row-cancelled); }
-#queue-body tr.status-cancelled { background: var(--row-cancelled); box-shadow: inset 3px 0 0 var(--icon-cancelled); }
+#queue-body tr.status-cancelled, #queue-body tr.status-metadatalost { background: var(--row-cancelled); box-shadow: inset 3px 0 0 var(--icon-cancelled); }
 #queue-body tr.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
 #queue-body tr.drag-over-above { box-shadow: inset 0 2px 0 0 var(--accent); }
 #queue-body tr.drag-over-below { box-shadow: inset 0 -2px 0 0 var(--accent); }
@@ -356,8 +356,8 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 .status-badge { display: inline-flex; align-items: center; gap: var(--s2); font-size: 11px; font-weight: 600; }
 .status-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
 tr.status-done .status-badge::before { background: var(--icon-done); }
-tr.status-failed .status-badge::before { background: var(--icon-failed); }
-tr.status-cancelled .status-badge::before { background: var(--icon-cancelled); }
+tr.status-failed .status-badge::before, tr.status-notconverted .status-badge::before { background: var(--icon-failed); }
+tr.status-cancelled .status-badge::before, tr.status-metadatalost .status-badge::before { background: var(--icon-cancelled); }
 tr.status-skipped .status-badge::before { background: var(--text-muted); }
 tr.status-probing .status-badge::before { background: var(--accent); }
 tr.status-encoding .status-badge::before { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }

@@ -953,6 +953,79 @@ pub struct BatchSettings {
     pub output_container: String,
 }
 
+/// A profile 5 stream in MP4 needs a `dvhe` sample entry, which ffmpeg
+/// cannot write.
+const P5_ENTRY_LOST: &str = "Dolby Vision profile 5 sample entry not kept in MP4";
+
+/// What an output does not keep of its source's Dolby Vision and HDR10+
+/// metadata, and why. While anything is recorded here the source is never
+/// removed.
+#[derive(Debug, Default)]
+struct MetadataLoss {
+    dovi: bool,
+    hdr10plus: bool,
+    reasons: Vec<String>,
+}
+
+impl MetadataLoss {
+    fn dovi(&mut self, reason: impl Into<String>) {
+        self.dovi = true;
+        self.reasons.push(reason.into());
+    }
+
+    fn hdr10plus(&mut self, reason: impl Into<String>) {
+        self.hdr10plus = true;
+        self.reasons.push(reason.into());
+    }
+
+    fn is_empty(&self) -> bool {
+        self.reasons.is_empty()
+    }
+
+    fn what(&self) -> &'static str {
+        match (self.dovi, self.hdr10plus) {
+            (true, true) => "Dolby Vision and HDR10+",
+            (true, false) => "Dolby Vision",
+            _ => "HDR10+",
+        }
+    }
+
+    /// Replace mode: why the file was not converted.
+    fn not_converted_message(&self, file_name: &str) -> String {
+        format!(
+            "  WARNING: {file_name}: Not converted, original kept: {} (for a copy without all of its {}, use output mode Folder or Beside)",
+            self.reasons.join("; "),
+            self.what()
+        )
+    }
+
+    /// The output was written elsewhere; `delete_source` was asked for.
+    fn kept_message(&self, file_name: &str, output: &str, delete_source: bool) -> String {
+        format!(
+            "  WARNING: {file_name}: Original kept{}: {} (output without all of its {}: {output})",
+            if delete_source { ", not deleted" } else { "" },
+            self.reasons.join("; "),
+            self.what()
+        )
+    }
+}
+
+/// Replace mode with metadata lost: say so and mark the row.
+fn refuse_replace(
+    idx: usize,
+    queue: &mut [QueueItem],
+    loss: &MetadataLoss,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) {
+    let msg = loss.not_converted_message(&queue[idx].file_name);
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::NotConverted;
+    sink.queue_item_updated(idx, "NotConverted");
+}
+
 /// Result of encoding a single file, returned by `encode_single_file`.
 /// The caller accumulates counters and decides whether to break the outer loop.
 enum EncodeFileResult {
@@ -985,9 +1058,11 @@ struct WaveWork {
 fn swap_in_dv_output(
     dv_staging: &std::path::Path,
     temp_output_file: &std::path::Path,
+    loss: &mut MetadataLoss,
     sink: &dyn EventSink,
 ) {
     if let Err(e) = crate::output_install::install(dv_staging, temp_output_file) {
+        loss.dovi(format!("Dolby Vision output could not be renamed ({e})"));
         sink.log(&format!(
             "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
         ));
@@ -1025,6 +1100,8 @@ async fn handle_post_encode(
     #[cfg(not(feature = "dovi"))] _extracted_hdr10plus: &Option<()>,
     settings: &BatchSettings,
     audio_strategy: &AudioStrategy,
+    // Filled with whatever the DV and HDR10+ steps here fail to keep.
+    loss: &mut MetadataLoss,
     log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
     write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
     sink: &dyn EventSink,
@@ -1049,12 +1126,13 @@ async fn handle_post_encode(
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
-                    swap_in_dv_output(&dv_staging, temp_output_file, sink);
+                    swap_in_dv_output(&dv_staging, temp_output_file, loss, sink);
                 }
                 Ok(result) => {
                     // MP4Box failed — fall through with original encode (HDR10 fallback)
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
+                    loss.dovi(result.message.trim_end_matches(" - falling back to HDR10"));
                     let _ = std::fs::remove_file(&dv_staging);
                 }
                 Err(e) => {
@@ -1062,6 +1140,7 @@ async fn handle_post_encode(
                         "  DV injection failed: {e} - output has HDR10 only"
                     ));
                     write_log(log_writer, &format!("  DV injection failed: {e}"));
+                    loss.dovi(format!("Dolby Vision injection failed ({e})"));
                     let _ = std::fs::remove_file(&dv_staging);
                 }
             }
@@ -1091,13 +1170,17 @@ async fn handle_post_encode(
                             crate::output_install::install(&injected_output, temp_output_file)
                         {
                             sink.log(&format!("  WARNING: Could not rename injected file: {e}"));
+                            loss.hdr10plus(format!("HDR10+ output could not be renamed ({e})"));
                             let _ = std::fs::remove_file(&injected_output);
                         }
+                    } else {
+                        loss.hdr10plus("HDR10+ injection produced no file");
                     }
                 }
                 Ok(result) => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
+                    loss.hdr10plus("HDR10+ remux failed");
                     let _ = std::fs::remove_file(&injected_output);
                 }
                 Err(e) => {
@@ -1105,10 +1188,23 @@ async fn handle_post_encode(
                         "  HDR10+ injection failed: {e} - output has static HDR10 only"
                     ));
                     write_log(log_writer, &format!("  HDR10+ injection failed: {e}"));
+                    // Some errors already begin with "HDR10+ injection failed: ".
+                    loss.hdr10plus(format!(
+                        "HDR10+ injection failed ({})",
+                        e.trim_start_matches("HDR10+ injection failed: ")
+                    ));
                     let _ = std::fs::remove_file(&injected_output);
                 }
             }
         }
+    }
+
+    // Replace mode never swaps a source for an output that lacks its
+    // metadata; the source stays as it is.
+    if is_replace_mode && !loss.is_empty() && temp_output_file.exists() {
+        let _ = std::fs::remove_file(temp_output_file);
+        refuse_replace(idx, queue, loss, log_writer, write_log, sink);
+        return false;
     }
 
     // Post-encode size check
@@ -1184,6 +1280,10 @@ async fn handle_post_encode(
                 ]);
             }
             remux_args.extend(audio_codec);
+            if ext == "mp4" && queue[idx].probe.dovi_profile.is_some() {
+                // Keep the source's DV configuration record (movenc drops it otherwise).
+                remux_args.extend(["-strict".into(), "unofficial".into()]);
+            }
             remux_args.push(output_str.into());
 
             let remux_refs: Vec<&str> = remux_args.iter().map(|s| s.as_str()).collect();
@@ -1207,6 +1307,14 @@ async fn handle_post_encode(
                         final_output_str
                     ));
                     write_log(log_writer, &format!("  Remuxed to {}", ext.to_uppercase()));
+                    if ext == "mp4" && queue[idx].probe.dovi_profile == Some(5) {
+                        loss.dovi(P5_ENTRY_LOST);
+                        if is_replace_mode {
+                            let _ = std::fs::remove_file(temp_output_file);
+                            refuse_replace(idx, queue, loss, log_writer, write_log, sink);
+                            return false;
+                        }
+                    }
                 }
                 _ => {
                     if let Some(ref o) = remux_status {
@@ -1356,7 +1464,8 @@ async fn handle_post_encode(
             };
             sink.log(&msg);
             write_log(log_writer, &msg);
-        } else if settings.delete_source && !input_staged && output_file.exists() {
+        } else if settings.delete_source && loss.is_empty() && !input_staged && output_file.exists()
+        {
             // Normal delete-source mode
             match std::fs::remove_file(item_full_path) {
                 Ok(_) => {
@@ -1371,8 +1480,20 @@ async fn handle_post_encode(
             }
         }
 
-        queue[idx].status = QueueItemStatus::Done;
-        sink.queue_item_updated(idx, "Done");
+        if loss.is_empty() {
+            queue[idx].status = QueueItemStatus::Done;
+            sink.queue_item_updated(idx, "Done");
+        } else {
+            let msg = loss.kept_message(
+                &queue[idx].file_name,
+                final_output_str,
+                settings.delete_source,
+            );
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::MetadataLost;
+            sink.queue_item_updated(idx, "MetadataLost");
+        }
         true
     } else {
         sink.log("  ERROR: Output file not found after encode");
@@ -1457,6 +1578,8 @@ async fn encode_single_file(
     // Outputs that are the only copy of a source this batch removed.
     sole_copies: &[std::path::PathBuf],
     input_staged: bool,
+    // Filled with the DV and HDR10+ metadata the output does not keep.
+    loss: &mut MetadataLoss,
 ) -> EncodeFileResult {
     // Extract read-only data from the queue item. Cloning individual
     // fields avoids a full QueueItem clone (which includes audio_streams
@@ -1748,8 +1871,39 @@ async fn encode_single_file(
     // Only extract when actually re-encoding (not copy). Extraction is
     // expensive (demux + full bitstream parse) so we skip it for copies
     // where the original bitstream (and its DV/HDR10+ data) is preserved.
-    #[cfg(feature = "dovi")]
     let is_copy = matches!(decision, EncodeDecision::Copy);
+
+    // Metadata this encode cannot keep at all.
+    let sdr = !preserve_hdr || settings.compatibility_mode;
+    if !is_copy && item_dovi_profile.is_some() && !is_dovi_tier1 {
+        loss.dovi(if sdr {
+            "Dolby Vision not kept in SDR output"
+        } else if !caps.can_process_dovi {
+            "Dolby Vision cannot be kept (this build has no Dolby Vision support)"
+        } else {
+            "Dolby Vision cannot be kept (MP4Box not found)"
+        });
+    }
+    #[cfg(feature = "dovi")]
+    let hdr10plus_tried = is_hdr10plus_tier2 && !sdr && file_codec_family == "hevc";
+    #[cfg(not(feature = "dovi"))]
+    let hdr10plus_tried = false;
+    if !is_copy && queue[idx].probe.has_hdr10plus && !hdr10plus_tried {
+        loss.hdr10plus(if sdr {
+            "HDR10+ not kept in SDR output"
+        } else if is_dovi_tier1 {
+            "HDR10+ not kept with Dolby Vision"
+        } else if file_codec_family != "hevc" {
+            "HDR10+ cannot be kept (HDR10+ is kept in HEVC output only)"
+        } else {
+            "HDR10+ cannot be kept (this build has no HDR10+ support)"
+        });
+    }
+    // A copy into MP4 keeps the RPUs and, with -strict unofficial, the
+    // configuration record; a profile 5 sample entry comes out wrong.
+    if is_copy && ext == "mp4" && item_dovi_profile == Some(5) {
+        loss.dovi(P5_ENTRY_LOST);
+    }
 
     #[cfg(feature = "dovi")]
     let extracted_rpus = if is_dovi_tier1 && !is_copy {
@@ -1766,8 +1920,14 @@ async fn encode_single_file(
         )
         .await
         {
-            Ok(rpus) => Some(rpus),
+            Ok(rpus) => {
+                if rpus.incomplete {
+                    loss.dovi("Dolby Vision RPU extraction incomplete (DV lines in the log)");
+                }
+                Some(rpus)
+            }
             Err(e) => {
+                loss.dovi(format!("Dolby Vision RPU extraction failed ({e})"));
                 sink.log(&format!(
                     "  DV extraction failed: {e} - falling back to HDR10"
                 ));
@@ -1787,8 +1947,14 @@ async fn encode_single_file(
         match hdr10plus_pipeline::extract_hdr10plus(std::path::Path::new(&item_full_path), sink)
             .await
         {
-            Ok(meta) => Some(meta),
+            Ok(meta) => {
+                if meta.encode_failures > 0 {
+                    loss.hdr10plus("HDR10+ extraction incomplete (HDR10+ lines in the log)");
+                }
+                Some(meta)
+            }
             Err(e) => {
+                loss.hdr10plus(format!("HDR10+ extraction failed ({e})"));
                 sink.log(&format!(
                     "  HDR10+ extraction failed: {e} - falling back to static HDR10"
                 ));
@@ -1802,9 +1968,20 @@ async fn encode_single_file(
     #[cfg(not(feature = "dovi"))]
     let extracted_hdr10plus: Option<()> = None;
 
+    // Nothing would be replaced, so do not spend the encode.
+    if is_replace_mode && !loss.is_empty() {
+        refuse_replace(idx, queue, loss, log_writer, write_log, sink);
+        return EncodeFileResult::Failed;
+    }
+
     // Build video args from the decision
     let mut video_args: Vec<String> = if matches!(decision, EncodeDecision::Copy) {
-        vec!["-c:v".into(), "copy".into()]
+        let mut copy_args: Vec<String> = vec!["-c:v".into(), "copy".into()];
+        if ext == "mp4" && item_dovi_profile.is_some() {
+            // Keep the source's DV configuration record (movenc drops it otherwise).
+            copy_args.extend(["-strict".into(), "unofficial".into()]);
+        }
+        copy_args
     } else {
         vec!["-c:v".into(), file_encoder.to_string()]
     };
@@ -2480,6 +2657,7 @@ async fn encode_single_file(
         &extracted_hdr10plus,
         settings,
         &resolved.audio_strategy,
+        loss,
         log_writer,
         write_log,
         sink,
@@ -2888,7 +3066,8 @@ async fn run_encode_loop_impl(
         // to its destination. A file whose staging failed writes in place.
         let needs_local_output = settings.output_mode != "folder" || stage_folder_output;
         // (index, local folder, destination existed before the encode)
-        let mut awaiting_delivery: Vec<(usize, std::path::PathBuf, bool)> = Vec::new();
+        let mut awaiting_delivery: Vec<(usize, std::path::PathBuf, bool, MetadataLoss)> =
+            Vec::new();
         let mut wave_out_dirs: Vec<std::path::PathBuf> = Vec::new();
 
         // ── Encode each file in this work unit ────────────────
@@ -2945,6 +3124,7 @@ async fn run_encode_loop_impl(
             let destination = destination_path(&original, settings);
             let dest_existed = destination.exists();
 
+            let mut loss = MetadataLoss::default();
             let result = encode_single_file(
                 idx,
                 queue,
@@ -2966,13 +3146,14 @@ async fn run_encode_loop_impl(
                 &sources,
                 &sole_copies,
                 input_staged,
+                &mut loss,
             )
             .await;
 
             match result {
                 // Counted once it has been delivered.
                 EncodeFileResult::Done if item_out_dir.is_some() => {
-                    awaiting_delivery.extend(item_out_dir.map(|d| (idx, d, dest_existed)));
+                    awaiting_delivery.extend(item_out_dir.map(|d| (idx, d, dest_existed, loss)));
                 }
                 EncodeFileResult::Done => {
                     done_count += 1;
@@ -2996,7 +3177,7 @@ async fn run_encode_loop_impl(
         for (idx, mut ctx, original_path) in wave_staging_contexts.drain(..) {
             queue[idx].full_path = original_path;
             if let Some(pos) = awaiting_delivery.iter().position(|a| a.0 == idx) {
-                let (_, out_dir, dest_existed) = awaiting_delivery.swap_remove(pos);
+                let (_, out_dir, dest_existed, loss) = awaiting_delivery.swap_remove(pos);
                 let destination = destination_path(&queue[idx], settings);
                 let local_output = out_dir.join(destination.file_name().unwrap_or_default());
                 let source = std::path::Path::new(&queue[idx].full_path);
@@ -3022,10 +3203,22 @@ async fn run_encode_loop_impl(
                 let status = match delivery {
                     Delivery::Delivered => {
                         done_count += 1;
+                        let sole_copy_name = destination.to_string_lossy().into_owned();
                         if !source.exists() || may_be_same_file(source, &destination) {
                             sole_copies.push(destination);
                         }
-                        QueueItemStatus::Done
+                        if loss.is_empty() {
+                            QueueItemStatus::Done
+                        } else {
+                            let msg = loss.kept_message(
+                                &queue[idx].file_name,
+                                &sole_copy_name,
+                                settings.delete_source,
+                            );
+                            sink.log(&msg);
+                            write_log(&mut log_writer, &msg);
+                            QueueItemStatus::MetadataLost
+                        }
                     }
                     Delivery::Declined => {
                         skip_count += 1;
@@ -4375,7 +4568,9 @@ mod tests {
         std::fs::write(&encode, b"hdr10 encode").unwrap();
         // No staged file, so the rename over the encode fails.
         let sink = crate::test_helpers::CapturingSink::new();
-        swap_in_dv_output(&dir.path().join("missing.mp4"), &encode, &sink);
+        let mut loss = MetadataLoss::default();
+        swap_in_dv_output(&dir.path().join("missing.mp4"), &encode, &mut loss, &sink);
+        assert!(!loss.is_empty(), "a failed swap loses Dolby Vision");
         assert_eq!(std::fs::read(&encode).unwrap(), b"hdr10 encode");
     }
 
