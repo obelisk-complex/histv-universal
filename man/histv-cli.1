@@ -255,14 +255,18 @@ When standard error is not a terminal,
 .B ask
 skips.
 A file that appears there during an encode is left alone.
-HISTV marks an output folder it finds empty or creates with a
-.B .histv\-output
-file.
-A folder search leaves the output folder out; without the marker, files
-already in it may be originals, so they are not replaced, whatever this
-option says.
-This includes outputs from earlier HISTV versions: move them, or choose
-another output folder.
+When the output folder is inside a folder named as an input, or contains
+one, a file already in the output folder is never replaced, whatever this
+option says, as it may be an original.
+This includes the default
+.I ./output
+when encoding
+.BR . ,
+and
+.B beside
+mode on a folder.
+To encode a file again, move or rename the earlier encode, or use an output
+folder outside the inputs.
 .TP
 .B \-\-delete\-source
 Delete each source after a successful encode.

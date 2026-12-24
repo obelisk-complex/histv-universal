@@ -45,7 +45,9 @@ fn a_second_folder_run_does_not_queue_the_first_runs_output() {
     video(&dir.path().join("v.mkv"));
     for run in 1..=2 {
         let (ok, err) = cli(dir.path(), &[".", "--overwrite", "yes"]);
-        assert!(ok, "run {run}: {err}");
+        // The second run keeps the first run's encode, so encodes nothing.
+        assert_eq!(ok, run == 1, "run {run}: {err}");
+        assert_eq!(err.contains("Kept: "), run == 2, "run {run}: {err}");
         assert!(err.contains("Collected 1 file "), "run {run}: {err}");
     }
     // Naming a file in the output folder still queues it.
@@ -92,7 +94,9 @@ fn a_second_beside_run_does_not_queue_the_first_runs_output() {
     let args = [".", "--output-mode", "beside", "--container", "mkv"];
     for run in 1..=2 {
         let (ok, err) = cli(dir.path(), &[&args[..], &["--overwrite", "yes"]].concat());
-        assert!(ok, "run {run}: {err}");
+        // The second run keeps the first run's encode, so encodes nothing.
+        assert_eq!(ok, run == 1, "run {run}: {err}");
+        assert_eq!(err.contains("Kept: "), run == 2, "run {run}: {err}");
         assert!(err.contains("Collected 1 file "), "run {run}: {err}");
     }
     // A file in `output` with no same-named video beside the folder queues.
@@ -142,5 +146,30 @@ fn an_original_in_the_output_folder_is_never_overwritten() {
                 "{mode} run {run}: {err}"
             );
         }
+    }
+}
+
+/// With the output folder inside an input folder, or around it, a file
+/// already there is kept: HISTV's own earlier encode cannot be told apart
+/// from an original.
+#[test]
+fn overlapping_input_and_output_folders_never_replace_a_file() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    // Output inside the input, then around it.
+    for (input, out) in [("lib", "lib/done"), ("lib/incoming", "lib")] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("lib/incoming")).unwrap();
+        video(&dir.path().join("lib/incoming/a.mkv"));
+        let args = [input, "-o", out, "--overwrite", "yes"];
+        let (ok, err) = cli(dir.path(), &args);
+        assert!(ok, "{err}");
+        let encode = dir.path().join(out).join("a.mkv");
+        std::fs::write(&encode, b"an original").unwrap();
+        let (_, err) = cli(dir.path(), &args);
+        assert_eq!(std::fs::read(&encode).unwrap(), b"an original", "{err}");
+        assert!(err.contains("Kept: "), "{err}");
     }
 }

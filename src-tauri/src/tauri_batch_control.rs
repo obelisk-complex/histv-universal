@@ -4,6 +4,7 @@
 //! Uses `tokio::task::block_in_place` to safely call async mutex operations
 //! from synchronous `BatchControl` trait methods within a tokio runtime.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter};
@@ -14,11 +15,23 @@ use crate::events::BatchControl;
 pub struct GuiBatchControl {
     state: Arc<crate::AppState>,
     app: AppHandle,
+    input_folders: Vec<PathBuf>,
+    other_originals: Vec<PathBuf>,
 }
 
 impl GuiBatchControl {
-    pub fn new(state: Arc<crate::AppState>, app: AppHandle) -> Self {
-        Self { state, app }
+    pub fn new(
+        state: Arc<crate::AppState>,
+        app: AppHandle,
+        input_folders: Vec<PathBuf>,
+        other_originals: Vec<PathBuf>,
+    ) -> Self {
+        Self {
+            state,
+            app,
+            input_folders,
+            other_originals,
+        }
     }
 
     /// Run an async block from a sync context within a tokio runtime.
@@ -72,6 +85,14 @@ impl BatchControl for GuiBatchControl {
             let mut b = self.state.batch.lock().await;
             b.overwrite_always = true;
         });
+    }
+
+    fn keeps(&self, path: &Path) -> bool {
+        crate::output_install::in_input_folder(path, &self.input_folders)
+    }
+
+    fn other_originals(&self) -> Vec<PathBuf> {
+        self.other_originals.clone()
     }
 
     fn overwrite_prompt(&self, path: &str) -> String {

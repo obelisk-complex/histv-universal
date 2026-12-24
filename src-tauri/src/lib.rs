@@ -49,6 +49,8 @@ pub use themes::Theme;
 /// Shared application state accessible from all Tauri commands.
 pub struct AppState {
     pub queue: RwLock<Vec<QueueItem>>,
+    /// Folders added to the queue since it was last empty.
+    pub input_folders: RwLock<Vec<std::path::PathBuf>>,
     pub batch: Mutex<BatchState>,
     pub detected_video_encoders: RwLock<Vec<EncoderInfo>>,
     pub detected_audio_encoders: RwLock<Vec<String>>,
@@ -222,6 +224,8 @@ mod gui_commands {
         paths: Vec<String>,
     ) -> Result<AddResult, String> {
         let mut q = state.queue.write().await;
+        let mut folders = state.input_folders.write().await;
+        queue::record_input_folders(&mut folders, q.is_empty(), &paths);
         let result = queue::add_paths_to_queue(&mut q, &paths);
         Ok(result)
     }
@@ -642,6 +646,8 @@ mod gui_commands {
         let batch_ctrl = Arc::new(tauri_batch_control::GuiBatchControl::new(
             state_arc.clone(),
             app.clone(),
+            state_arc.input_folders.read().await.clone(),
+            queue::originals_outside_batch(&state_arc.queue.read().await),
         ));
 
         // Build wave plan for remote file staging.
@@ -897,6 +903,7 @@ pub fn run() {
 
     let app_state = Arc::new(AppState {
         queue: RwLock::new(Vec::new()),
+        input_folders: RwLock::new(Vec::new()),
         batch: Mutex::new(BatchState::default()),
         detected_video_encoders: RwLock::new(Vec::new()),
         detected_audio_encoders: RwLock::new(Vec::new()),

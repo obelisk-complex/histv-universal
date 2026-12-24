@@ -279,6 +279,30 @@ pub fn remove_items(queue: &mut Vec<QueueItem>, indices: &mut [usize]) {
     }
 }
 
+/// The files of the rows a batch does not encode (every row that is not
+/// Pending). They are still originals that no output may replace.
+pub fn originals_outside_batch(queue: &[QueueItem]) -> Vec<std::path::PathBuf> {
+    queue
+        .iter()
+        .filter(|item| item.status != QueueItemStatus::Pending)
+        .map(|item| std::path::PathBuf::from(&item.full_path))
+        .collect()
+}
+
+/// Remember the folders among `paths`, the ones the user added. They are
+/// forgotten once the queue has been emptied (`queue_was_empty`).
+pub fn record_input_folders(
+    folders: &mut Vec<std::path::PathBuf>,
+    queue_was_empty: bool,
+    paths: &[String],
+) {
+    if queue_was_empty {
+        folders.clear();
+    }
+    let added = paths.iter().map(std::path::PathBuf::from);
+    folders.extend(added.filter(|p| p.is_dir()));
+}
+
 /// Reset selected items back to Pending (re-queue).
 /// Only resets items in a terminal state (Done, Failed, Skipped, Cancelled).
 pub fn requeue_items(queue: &mut [QueueItem], indices: &[usize]) {
@@ -644,5 +668,34 @@ mod tests {
         assert_eq!(apply_bitrate(&mut q, &path, 2_500_000), Some(0));
         assert_eq!(q[0].probe.video_bitrate_mbps, 2.5);
         assert_eq!(apply_bitrate(&mut q, "/tmp/gone", 1), None);
+    }
+
+    #[test]
+    fn every_row_outside_the_batch_stays_an_original() {
+        let queue = vec![
+            make_item("pending", QueueItemStatus::Pending),
+            make_item("failed", QueueItemStatus::Failed),
+            make_item("skipped", QueueItemStatus::Skipped),
+        ];
+        let paths: Vec<_> = queue[1..]
+            .iter()
+            .map(|i| std::path::PathBuf::from(&i.full_path))
+            .collect();
+        assert_eq!(originals_outside_batch(&queue), paths);
+    }
+
+    #[test]
+    fn added_folders_are_remembered_until_the_queue_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.mkv");
+        std::fs::write(&file, b"x").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let mut folders = Vec::new();
+        record_input_folders(&mut folders, true, &[text(dir.path()), text(&file)]);
+        assert_eq!(folders, [dir.path().to_path_buf()]);
+        record_input_folders(&mut folders, false, &[text(&file)]);
+        assert_eq!(folders.len(), 1);
+        record_input_folders(&mut folders, true, &[text(&file)]);
+        assert!(folders.is_empty());
     }
 }

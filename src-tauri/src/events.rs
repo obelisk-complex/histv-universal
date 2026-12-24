@@ -115,9 +115,17 @@ pub trait BatchControl: Send + Sync {
     /// Returns "yes" | "no" | "always" | "cancel".
     fn overwrite_prompt(&self, path: &str) -> String;
 
-    /// True for a file no encode may replace, whatever the overwrite answer.
+    /// True for an existing output no encode may replace, whatever the
+    /// overwrite answer (see `output_install::in_input_folder`). Not asked in
+    /// replace mode, which has no output folder.
     fn keeps(&self, _path: &std::path::Path) -> bool {
         false
+    }
+
+    /// Originals in the queue that are not in the list handed to the encode
+    /// loop, which no output may replace either.
+    fn other_originals(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
     }
 
     // ── HW fallback policy ─────────────────────────────────────
