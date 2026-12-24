@@ -768,3 +768,28 @@ fn without_delete_source_a_same_name_output_is_an_overwrite_question() {
     assert_eq!((done, failed, prompts), (2, 0, 1));
     assert!(y.ends_with("STUBSRC-stem-keep.mp4"), "{y}");
 }
+
+#[test]
+fn kept_encode_is_in_the_staging_folder_named_in_the_log() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    // A folder where the output file should go: the install must fail.
+    std::fs::create_dir(out.join("STUBSRC-blocked.mkv")).unwrap();
+    let mut queue = vec![source(&dir.path().join("STUBSRC-blocked.mkv"))];
+    let sink = Sink::default();
+    let ctrl = Control::new(&sink, "yes");
+    let s = settings("folder", &out, "libx264", "h264");
+    let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, local_plan(1));
+
+    assert_eq!((done, failed), (0, 1));
+    let logs = sink.logs.lock().unwrap();
+    let kept = logs
+        .iter()
+        .find_map(|l| l.split_once("It is kept at ").map(|(_, p)| Path::new(p)))
+        .expect("no kept-at line");
+    assert_eq!(kept.parent(), Some(out.join(".histv-tmp").as_path()));
+    assert!(read_string(kept).starts_with("ENCODED:"));
+    assert_eq!(names(&out.join(".histv-tmp")).len(), 1);
+}

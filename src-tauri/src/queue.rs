@@ -110,7 +110,13 @@ fn collect_files(paths: &[String]) -> Vec<String> {
                     // most platforms - critical on network mounts where each
                     // stat is a round-trip.
                     match entry.file_type() {
-                        Ok(ft) if ft.is_dir() => work.push_back(entry.path()),
+                        // Unfinished or undelivered encodes are not sources.
+                        // Naming the folder itself still queues them.
+                        Ok(ft) if ft.is_dir() => {
+                            if entry.file_name() != crate::output_install::STAGING_DIR {
+                                work.push_back(entry.path());
+                            }
+                        }
                         Ok(ft) if ft.is_file() => {
                             let p = entry.path();
                             // Reject non-UTF-8 paths on Unix rather than
@@ -311,6 +317,24 @@ mod tests {
             source_bytes: 0,
             probe: ProbeResult::default(),
         }
+    }
+
+    #[test]
+    fn folder_walk_skips_the_staging_folder_but_takes_it_when_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join(".histv-tmp");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(dir.path().join("film.mkv"), b"x").unwrap();
+        let left = staging.join("film.histv-tmp-1-0.mkv");
+        std::fs::write(&left, b"x").unwrap();
+
+        let mut q = Vec::new();
+        add_paths_to_queue(&mut q, &[dir.path().to_string_lossy().into_owned()]);
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].file_name, "film.mkv");
+
+        add_paths_to_queue(&mut q, &[staging.to_string_lossy().into_owned()]);
+        assert_eq!(q.len(), 2);
     }
 
     #[test]

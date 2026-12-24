@@ -1,14 +1,18 @@
 //! Staged output install.
 //!
 //! ffmpeg never writes to an output's final path. Each encode goes to a
-//! unique staged file in the same folder as its destination, and only a
-//! finished encode is moved onto the final path, by a rename on the same
-//! filesystem. A failed, cancelled or crashed encode therefore leaves any
+//! unique staged file in a `.histv-tmp` folder beside its destination
+//! (library scanners such as Sonarr and Radarr skip dot-named folders), and
+//! only a finished encode is moved onto the final path, by a rename on the
+//! same filesystem. A failed, cancelled or crashed encode therefore leaves any
 //! earlier output exactly as it was, and never leaves a partial file under
 //! the final name.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Folder, beside each destination, that holds its staged files.
+pub const STAGING_DIR: &str = ".histv-tmp";
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -31,7 +35,7 @@ fn fit(name: &str, reserved: usize) -> &str {
     &name[..end]
 }
 
-/// A staged path beside `final_path` that no other encode in any running
+/// A path in the staging folder beside `final_path` that no other encode in any running
 /// HISTV process uses. It keeps the final extension so ffmpeg picks the
 /// same muxer.
 pub fn staged_output_path(final_path: &Path) -> PathBuf {
@@ -64,7 +68,8 @@ pub fn staged_output_path_with(final_path: &Path, pid: u32, n: u64) -> PathBuf {
         None => format!(".histv-tmp-{pid}-{n}"),
     };
     // The staged name is never shown, so a long stem is simply shortened.
-    final_path.with_file_name(format!("{}{suffix}", fit(&stem, suffix.len())))
+    let name = format!("{}{suffix}", fit(&stem, suffix.len()));
+    final_path.with_file_name(STAGING_DIR).join(name)
 }
 
 /// What to do about a file already at the output path, decided before the
@@ -230,17 +235,59 @@ impl ProtectedPaths {
     }
 }
 
-/// Removes a staged encode when dropped, unless `keep` was called. Held
-/// for the whole encode, so every early return (failure, cancel, launch
-/// error) cleans up the staged file and only that file.
+/// Holds a staged path's folder open for one encode, and removes the staged
+/// file when dropped, unless `keep` was called. Held for the whole encode,
+/// so every early return (failure, cancel, launch error) cleans up the
+/// staged file and only that file.
+///
+/// The folder is shared between encodes and HISTV processes, and whoever
+/// finishes last removes it. A `<staged name>.hold` file keeps it non-empty,
+/// so it cannot be removed while this encode still has to write into it.
 pub struct StagedFileGuard {
     path: PathBuf,
+    hold: PathBuf,
     armed: bool,
 }
 
 impl StagedFileGuard {
-    pub fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    /// Create the staging folder for `path` (from `staged_output_path`) if
+    /// needed and hold it. The destination folder itself must exist.
+    pub fn reserve(path: PathBuf) -> std::io::Result<Self> {
+        let mut hold = path.clone().into_os_string();
+        hold.push(".hold");
+        let hold = PathBuf::from(hold);
+        let dir = path.parent().unwrap_or(Path::new("."));
+        let mut attempts = 0;
+        loop {
+            let made = match std::fs::create_dir(dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+                _ => std::fs::File::create(&hold),
+            };
+            match made {
+                Ok(_) => break,
+                // Another encode may remove the empty folder between the two
+                // calls (Windows reports a removal in progress as denied).
+                Err(e)
+                    if attempts < 100
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                {
+                    attempts += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Self {
+            path,
+            hold,
+            armed: true,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Hand the staged file on (to the post-encode install), so dropping
@@ -255,6 +302,11 @@ impl Drop for StagedFileGuard {
         if self.armed {
             let _ = std::fs::remove_file(&self.path);
         }
+        let _ = std::fs::remove_file(&self.hold);
+        // Fails, as it should, while anything is left in the folder.
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 }
 
@@ -268,17 +320,13 @@ pub fn install(staged: &Path, final_path: &Path) -> std::io::Result<()> {
     std::fs::rename(staged, final_path)
 }
 
-/// Copy a finished local encode to a staged file beside `dest`, ready for
-/// `install`. Removes the partial copy if the copy fails.
-pub async fn copy_beside(local: &Path, dest: &Path) -> std::io::Result<PathBuf> {
-    let staged = staged_output_path(dest);
-    match tokio::fs::copy(local, &staged).await {
-        Ok(_) => Ok(staged),
-        Err(e) => {
-            let _ = tokio::fs::remove_file(&staged).await;
-            Err(e)
-        }
-    }
+/// Copy a finished local encode to a staged file for `dest`, ready for
+/// `install`. Dropping the returned guard removes the copy, or, once it has
+/// been installed, just the staging folder. A failed copy leaves nothing.
+pub async fn copy_beside(local: &Path, dest: &Path) -> std::io::Result<StagedFileGuard> {
+    let staged = StagedFileGuard::reserve(staged_output_path(dest))?;
+    tokio::fs::copy(local, staged.path()).await?;
+    Ok(staged)
 }
 
 /// Errors with `AlreadyExists` when `dest` was absent when the overwrite
@@ -303,11 +351,8 @@ pub fn check_still_absent(dest: &Path, dest_existed: bool) -> std::io::Result<()
 /// error nothing is left at the destination and the local file is kept.
 pub async fn deliver(local: &Path, dest: &Path, dest_existed: bool) -> std::io::Result<()> {
     let staged = copy_beside(local, dest).await?;
-    if let Err(e) = check_still_absent(dest, dest_existed).and_then(|()| install(&staged, dest)) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e);
-    }
-    Ok(())
+    check_still_absent(dest, dest_existed)?;
+    install(staged.path(), dest)
 }
 
 #[cfg(test)]
@@ -315,11 +360,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn staged_path_is_beside_final_and_keeps_extension() {
+    fn staged_path_is_in_the_staging_folder_and_keeps_extension() {
         let p = staged_output_path_with(Path::new("/out/My Film.v2.mkv"), 42, 7);
-        assert_eq!(p, Path::new("/out/My Film.v2.histv-tmp-42-7.mkv"));
+        assert_eq!(
+            p,
+            Path::new("/out/.histv-tmp/My Film.v2.histv-tmp-42-7.mkv")
+        );
         let p = staged_output_path_with(Path::new("/out/noext"), 1, 0);
-        assert_eq!(p, Path::new("/out/noext.histv-tmp-1-0"));
+        assert_eq!(p, Path::new("/out/.histv-tmp/noext.histv-tmp-1-0"));
     }
 
     #[test]
@@ -346,7 +394,7 @@ mod tests {
         assert!(name.len() <= MAX_NAME_BYTES && name.contains(".histv-bak-"));
         // Short names are untouched.
         let short = staged_output_path_with(Path::new("/o/a.mkv"), 1, 2);
-        assert_eq!(short, Path::new("/o/a.histv-tmp-1-2.mkv"));
+        assert_eq!(short, Path::new("/o/.histv-tmp/a.histv-tmp-1-2.mkv"));
     }
 
     #[test]
@@ -355,7 +403,7 @@ mod tests {
         let b = staged_output_path(Path::new("/out/movie.mkv"));
         assert_ne!(a, b);
         assert_ne!(a, Path::new("/out/movie.mkv"));
-        assert_eq!(a.parent(), Some(Path::new("/out")));
+        assert_eq!(a.parent(), Some(Path::new("/out/.histv-tmp")));
     }
 
     #[test]
@@ -459,7 +507,7 @@ mod tests {
         assert!(queued.is_at(&src));
         assert!(!queued.is_at(&dir.path().join("other.mkv")));
 
-        let staged = dir.path().join("movie.histv-tmp-1-1.mkv");
+        let staged = dir.path().join("movie.new.mkv");
         std::fs::write(&staged, b"encoded").unwrap();
         install(&staged, &src).unwrap();
         assert!(!queued.is_at(&src));
@@ -470,21 +518,86 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("movie.mkv");
         std::fs::write(&out, b"user output").unwrap();
-        let staged = staged_output_path(&out);
+        let folder = dir.path().join(STAGING_DIR);
 
+        let staged = staged_output_path(&out);
+        let g = StagedFileGuard::reserve(staged.clone()).unwrap();
         std::fs::write(&staged, b"partial").unwrap();
-        drop(StagedFileGuard::new(staged.clone()));
-        assert!(!staged.exists());
+        drop(g);
+        assert!(!folder.exists(), "empty staging folder is removed");
         assert_eq!(std::fs::read(&out).unwrap(), b"user output");
 
+        let mut g = StagedFileGuard::reserve(staged.clone()).unwrap();
         std::fs::write(&staged, b"finished").unwrap();
-        let mut g = StagedFileGuard::new(staged.clone());
         g.keep();
         drop(g);
-        assert!(staged.exists());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"finished");
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
 
-        // Nothing written yet: dropping is harmless.
-        drop(StagedFileGuard::new(dir.path().join("never-written.mkv")));
+        // Nothing written yet: dropping is harmless, and the kept encode stays.
+        drop(StagedFileGuard::reserve(staged_output_path(&out)).unwrap());
+        assert!(staged.exists());
+    }
+
+    #[test]
+    fn reserved_staging_folder_survives_another_encode_finishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("movie.mkv");
+        let first = StagedFileGuard::reserve(staged_output_path(&out)).unwrap();
+        let staged = staged_output_path(&out);
+        let second = StagedFileGuard::reserve(staged.clone()).unwrap();
+        drop(first);
+        // The second encode has written nothing yet.
+        std::fs::write(&staged, b"later").unwrap();
+        // It may also remove and rewrite its staged file (remux fallback).
+        std::fs::remove_file(&staged).unwrap();
+        drop(StagedFileGuard::reserve(staged_output_path(&out)).unwrap());
+        std::fs::write(&staged, b"remux").unwrap();
+        drop(second);
+        assert!(!dir.path().join(STAGING_DIR).exists());
+    }
+
+    #[test]
+    fn concurrent_encodes_can_always_write_into_the_shared_staging_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("movie.mkv");
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..300 {
+                        let staged = staged_output_path(&out);
+                        let g = StagedFileGuard::reserve(staged.clone()).unwrap();
+                        std::fs::write(&staged, b"x").unwrap();
+                        drop(g);
+                    }
+                });
+            }
+        });
+        assert!(!dir.path().join(STAGING_DIR).exists());
+    }
+
+    #[test]
+    fn reserving_never_creates_the_destination_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = staged_output_path(&dir.path().join("gone").join("movie.mkv"));
+        assert!(StagedFileGuard::reserve(staged).is_err());
+        assert!(!dir.path().join("gone").exists());
+    }
+
+    #[tokio::test]
+    async fn copy_beside_stages_in_the_staging_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local.mkv");
+        std::fs::write(&local, b"encoded").unwrap();
+        let dest = dir.path().join("movie.mkv");
+        let staged = copy_beside(&local, &dest).await.unwrap();
+        assert_eq!(
+            staged.path().parent(),
+            Some(dir.path().join(STAGING_DIR).as_path())
+        );
+        assert_eq!(std::fs::read(staged.path()).unwrap(), b"encoded");
+        drop(staged);
+        assert!(!dir.path().join(STAGING_DIR).exists());
     }
 
     #[test]
@@ -493,6 +606,7 @@ mod tests {
         let fin = dir.path().join("out.mkv");
         std::fs::write(&fin, b"old").unwrap();
         let staged = staged_output_path(&fin);
+        std::fs::create_dir(staged.parent().unwrap()).unwrap();
         std::fs::write(&staged, b"new").unwrap();
         install(&staged, &fin).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
