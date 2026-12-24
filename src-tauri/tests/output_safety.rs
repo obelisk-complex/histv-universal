@@ -7,7 +7,8 @@
 //! ffmpeg. For an encode it writes `ENCODED:<input path>` to the output, or,
 //! when the input name contains `FAIL`, writes `partial` and exits 1. With
 //! `HWFAIL` in the input name only the NVENC encode fails that way. An input
-//! name containing `SLOW` makes it wait 5 s first.
+//! name containing `SLOW` makes it wait 5 s first. With `APPEAR` in it, a
+//! file turns up at the output path (same name) while the encode runs.
 //!
 //! Each file under tests/ is its own process, so `ffmpeg::init` and
 //! `HISTV_TMP` are set once here without affecting other tests.
@@ -41,6 +42,7 @@ case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
 case "$in" in *SLOW*) sleep 5 ;; esac
+case "$in" in *APPEAR*) n=$(basename "$in"); printf theirs > "$(dirname "$(dirname "$last")")/${{n%.*}}.mkv" ;; esac
 case "$in" in *HWFAIL*) case "$*" in *nvenc*) printf partial > "$last"; exit 1 ;; esac ;;
   *FAIL*) printf partial > "$last"; exit 1 ;; esac
 printf 'ENCODED:%s' "$in" > "$last"
@@ -234,7 +236,7 @@ fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .filter(|n| n != "ffmpeg_logs")
+        .filter(|n| n != "ffmpeg_logs" && n != ".histv-output")
         .collect();
     v.sort();
     v
@@ -743,6 +745,12 @@ fn local_output_never_replaces_another_queued_source() {
 /// the same name, so it is refused whatever the answer, and nothing asks.
 fn keeps_an_encode_that_replaced_its_source(plan: Option<Vec<WaveItem>>, name: &str) {
     setup();
+    // A wave is checked before either delivery, while x.mkv is still a source.
+    let why = if name.ends_with("wave") {
+        "is the source of another file"
+    } else {
+        "same name"
+    };
     let dir = tempfile::tempdir().unwrap();
     let avi = dir.path().join(format!("{name}.avi"));
     let mut queue = vec![
@@ -760,7 +768,7 @@ fn keeps_an_encode_that_replaced_its_source(plan: Option<Vec<WaveItem>>, name: &
     let mkv = read_string(&dir.path().join(format!("{name}.mkv")));
     assert!(mkv.ends_with(&format!("{name}.mkv")), "{mkv}");
     assert!(std::fs::read(&avi).unwrap() == vec![b's'; 1000]);
-    assert!(logs.contains("same name"), "{logs}");
+    assert!(logs.contains(why), "{logs}");
 }
 
 #[test]
@@ -1026,5 +1034,94 @@ fn replace_mode_logs_that_it_replaced_an_unrelated_file() {
             other.display()
         );
         assert_eq!(logs.matches(&line).count(), 1, "{logs}");
+    }
+}
+
+/// Overwrite "skip" for a remote destination is settled before the encode,
+/// so nothing is encoded and then left in the staging folder.
+#[test]
+fn staged_skip_is_decided_before_encoding() {
+    setup();
+    for (mode, remote_output) in [("folder", true), ("beside", false), ("replace", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = match mode {
+            "folder" => dir.path().join("out"),
+            "beside" => dir.path().join("output"),
+            _ => dir.path().to_path_buf(),
+        };
+        std::fs::create_dir_all(&out).unwrap();
+        // Replace mode needs an output name that differs from the source's.
+        let src = dir.path().join("STUBSRC-skip.avi");
+        let existing = out.join("STUBSRC-skip.mkv");
+        std::fs::write(&existing, b"theirs").unwrap();
+        let mut queue = vec![source(&src)];
+        let sink = Sink::default();
+        let ctrl = Control::new(&sink, "no");
+        let s = settings(mode, &out, "libx264", "h264");
+        let (done, failed, skipped, _) = if remote_output {
+            run_remote_output(&sink, &ctrl, &mut queue, &s, wave(1))
+        } else {
+            run(&sink, &ctrl, &mut queue, &s, wave(1))
+        };
+
+        let logs = sink.logs.lock().unwrap().join("\n");
+        assert_eq!((done, failed, skipped), (0, 0, 1), "{mode}: {logs}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"theirs");
+        assert!(!logs.contains("Encoded file kept"), "{mode}: {logs}");
+        assert_eq!(
+            *ctrl.prompts.lock().unwrap(),
+            [existing.to_string_lossy().into_owned()],
+            "{mode}"
+        );
+    }
+}
+
+/// "yes" given before the encode is not asked for again at the copy back.
+#[test]
+fn staged_overwrite_is_asked_once() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("STUBSRC-once.mkv"), b"theirs").unwrap();
+    let mut queue = vec![source(&dir.path().join("STUBSRC-once.mkv"))];
+    let sink = Sink::default();
+    let ctrl = Control::new(&sink, "yes");
+    let s = settings("folder", &out, "libx264", "h264");
+    let (done, ..) = run_remote_output(&sink, &ctrl, &mut queue, &s, wave(1));
+
+    assert_eq!(done, 1);
+    assert!(read_string(&out.join("STUBSRC-once.mkv")).starts_with("ENCODED:"));
+    assert_eq!(ctrl.prompts.lock().unwrap().len(), 1);
+}
+
+/// A file that turns up at the output path during the encode was never
+/// asked about, so it is left alone and the encode is kept.
+#[test]
+fn a_file_appearing_during_the_encode_is_not_overwritten() {
+    setup();
+    for mode in ["folder", "replace"] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = if mode == "folder" {
+            dir.path().join("out")
+        } else {
+            dir.path().to_path_buf()
+        };
+        std::fs::create_dir_all(&out).unwrap();
+        // Replace mode writes beside the source, under another extension.
+        let src = dir.path().join("STUBSRC-APPEAR.avi");
+        let theirs = out.join("STUBSRC-APPEAR.mkv");
+        let mut queue = vec![source(&src)];
+        let sink = Sink::default();
+        let ctrl = Control::new(&sink, "yes");
+        let mut s = settings(mode, &out, "libx264", "h264");
+        s.delete_source = true;
+        let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, local_plan(1));
+
+        let logs = sink.logs.lock().unwrap().join("\n");
+        assert_eq!((done, failed), (0, 1), "{mode}: {logs}");
+        assert_eq!(read_string(&theirs), "theirs", "{mode}: {logs}");
+        assert_eq!(std::fs::read(&src).unwrap(), vec![b's'; 1000], "{mode}");
+        assert!(logs.contains("The encoded file is kept at"), "{logs}");
     }
 }

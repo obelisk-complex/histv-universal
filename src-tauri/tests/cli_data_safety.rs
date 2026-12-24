@@ -105,3 +105,42 @@ fn a_second_beside_run_does_not_queue_the_first_runs_output() {
         assert!(err.contains(&format!("Collected {n}")), "{input}: {err}");
     }
 }
+
+/// An original that sits in the output folder is not searched, and no other
+/// file's encode replaces it, on this run or a later one.
+#[test]
+fn an_original_in_the_output_folder_is_never_overwritten() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    for mode in ["folder", "beside"] {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        let (source, kept, args): (_, _, &[&str]) = if mode == "folder" {
+            (
+                lib.join("Other/a.mkv"),
+                lib.join("Movies/a.mkv"),
+                &["lib", "-o", "lib/Movies"],
+            )
+        } else {
+            (
+                lib.join("a.mkv"),
+                lib.join("output/a.mkv"),
+                &["lib", "--output-mode", "beside"],
+            )
+        };
+        std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        video(&source);
+        std::fs::write(&kept, b"an original").unwrap();
+        for run in 1..=2 {
+            let (_, err) = cli(dir.path(), &[args, &["--overwrite", "yes"]].concat());
+            assert_eq!(
+                std::fs::read(&kept).unwrap(),
+                b"an original",
+                "{mode} run {run}: {err}"
+            );
+        }
+    }
+}

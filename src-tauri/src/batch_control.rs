@@ -18,10 +18,16 @@ pub struct CliBatchControl {
     is_tty: bool,
     overwrite_policy: OverwritePolicy,
     fallback_policy: FallbackPolicy,
+    /// Files no encode may replace.
+    keep: Vec<std::path::PathBuf>,
 }
 
 impl CliBatchControl {
-    pub fn new(overwrite_policy: OverwritePolicy, fallback_policy: FallbackPolicy) -> Arc<Self> {
+    pub fn new(
+        overwrite_policy: OverwritePolicy,
+        fallback_policy: FallbackPolicy,
+        keep: Vec<std::path::PathBuf>,
+    ) -> Arc<Self> {
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
         let state = Arc::new(Self {
             cancel_current: AtomicBool::new(false),
@@ -31,6 +37,7 @@ impl CliBatchControl {
             is_tty,
             overwrite_policy,
             fallback_policy,
+            keep,
         });
 
         // Register Ctrl+C handler
@@ -95,6 +102,12 @@ impl BatchControl for CliBatchControl {
 
     fn set_overwrite_always(&self) {
         self.overwrite_all.store(true, Ordering::SeqCst);
+    }
+
+    fn keeps(&self, path: &std::path::Path) -> bool {
+        self.keep
+            .iter()
+            .any(|k| histv_lib::output_install::is_same_file(k, path))
     }
 
     fn overwrite_prompt(&self, path: &str) -> String {
@@ -190,7 +203,7 @@ mod tests {
     // (already registered by another test) — that's fine, the
     // atomic fields are what we're testing.
     fn make_ctrl(ow: OverwritePolicy, fb: FallbackPolicy) -> Arc<CliBatchControl> {
-        CliBatchControl::new(ow, fb)
+        CliBatchControl::new(ow, fb, Vec::new())
     }
 
     // ── Initial state ──────────────────────────────────────────
