@@ -167,17 +167,44 @@ Conflicts with
 .SS Audio
 .TP
 .BR \-a ", " \-\-audio " \fIcodec\fR"
-.BR auto " (default), " ac3 ", " eac3 ", " aac " or " copy .
-.BR auto ", " ac3 ", " eac3 " and " copy
-currently behave the same: a track at or below the cap is copied, and a track
-above it is re\-encoded in its own codec at the cap.
+.BR auto " (default), " copy ", " ac3 ", " eac3 " or " aac .
+With
+.BR auto ,
+a track at or below the cap is copied, and a track above it is re\-encoded in
+its own codec at the cap.
 A track whose codec has no ffmpeg encoder (DTS, TrueHD), or cannot go in MP4,
 becomes EAC3.
+.IP
+.B copy
+keeps every track.
+In MP4, a track MP4 cannot hold becomes EAC3 at the cap.
+In MKV, Blu\-ray and DVD PCM become FLAC (lossless).
+.IP
+.BR ac3 " and " eac3
+copy a track already in that codec at or below the cap.
+Others are converted at their own bitrate, at least 192 kbps (448 kbps above
+stereo), never above the cap (AC3 stops at 640 kbps).
+A track of unknown bitrate is converted at the cap.
+These codecs stop at 5.1: a track with more channels keeps its original codec;
+if the container cannot hold that, it becomes FLAC in MKV or a 5.1 downmix in
+MP4.
+.IP
 .B aac
 converts every track that is not AAC at or below the cap to AAC.
+.IP
+With
+.BR \-\-compat ,
+audio is always AAC.
+Each track the choice could not apply to is noted in the log and in the
+.B \-\-dry\-run
+plan.
+A track with an unrecognised codec is left out of the output, whatever the
+choice.
 .TP
 .BI \-\-audio\-cap " kbps"
-Audio bitrate cap per track.
+Highest audio bitrate per track.
+.B \-\-audio copy
+ignores it.
 Default: 640.
 .SS Output
 .TP
@@ -256,13 +283,9 @@ Copying of sources to local storage before encoding:
 Files are copied in groups that fit the free space.
 .TP
 .BI \-\-local\-tmp " dir"
-Folder whose free space sizes the groups and is watched by
-.BR \-\-disk\-limit .
-Copies still go to the folder named under
-.BR ENVIRONMENT ;
-set
-.B HISTV_TMP
-to move them.
+Folder for local copies of network files.
+Overrides
+.BR HISTV_TMP .
 .TP
 .BI \-\-disk\-limit " pct"
 Pause before the next file when the
@@ -392,7 +415,9 @@ folder not writable.
 .SH ENVIRONMENT
 .TP
 .B HISTV_TMP
-Folder for local copies of network files.
+Folder for local copies of network files, unless
+.B \-\-local\-tmp
+is given.
 Default:
 .I $TMPDIR/histv\-staging
 (or

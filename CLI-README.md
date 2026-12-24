@@ -144,8 +144,15 @@ The plan table shows each file's source size, estimated output size, resolution,
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `-a, --audio <CODEC>` | `auto` | `auto`, `ac3`, `eac3`, `aac` or `copy`. `aac` converts to AAC; the other four currently behave the same. |
-| `--audio-cap <KBPS>` | `640` | Tracks at or below the cap are copied. Tracks above it are re-encoded in the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD), and codecs MP4 cannot hold, become EAC3. |
+| `-a, --audio <CODEC>` | `auto` | `auto`, `copy`, `ac3`, `eac3` or `aac`. See below. |
+| `--audio-cap <KBPS>` | `640` | Highest audio bitrate per track. `--audio copy` ignores it. |
+
+- `auto`: tracks at or below the cap are copied. Tracks above it are re-encoded in the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD), and codecs MP4 cannot hold, become EAC3.
+- `copy`: every track is copied. In MP4, a track MP4 cannot hold becomes EAC3 at the cap. In MKV, Blu-ray and DVD PCM become FLAC (lossless).
+- `ac3`, `eac3`: a track already in that codec, at or below the cap, is copied. Others are converted at their own bitrate, at least 192 kbps (448 kbps above stereo), never above the cap (AC3 stops at 640 kbps). A track of unknown bitrate is converted at the cap. These codecs stop at 5.1: a track with more channels keeps its original codec; if the container cannot hold that, it becomes FLAC in MKV or a 5.1 downmix in MP4.
+- `aac`: every track that is not AAC at or below the cap becomes AAC.
+
+With `--compat`, audio is always AAC. Each track the choice could not apply to is noted in the log and in the `--dry-run` plan. A track with an unrecognised codec is left out of the output, whatever the choice.
 
 </details>
 
@@ -183,7 +190,7 @@ The plan table shows each file's source size, estimated output size, resolution,
 | `--deep-repair` | | Like `--repair-tags`, reading every packet for exact byte and frame counts |
 | `--fallback <POLICY>` | `ask` | When a hardware encoder fails: `ask`, `yes` (retry in software), `no` (stop). Asked once per batch. |
 | `--remote <POLICY>` | `auto` | Local copies of sources: `auto` (network drives), `always`, `never` |
-| `--local-tmp <DIR>` | | Sizes the staging groups and is watched by `--disk-limit`. Set `HISTV_TMP` to move the copies. |
+| `--local-tmp <DIR>` | | Folder for local copies of network files. Overrides `HISTV_TMP`. |
 | `--disk-limit <PCT>` | `off` | Pause when the output drive reaches this usage (50-99). Turns on `--delete-source`. |
 | `--disk-resume <PCT>` | start level | Resume when free space reaches this percentage of the drive |
 | `--post-command <CMD>` | | Run a shell command when the batch ends |
@@ -273,7 +280,7 @@ Files on a network share (NFS, SMB, sshfs, etc.) are copied to local storage in 
 | `always` | Staged locally in waves | Staged locally in waves |
 | `never` | Encoded in place | Encoded in place |
 
-Detection is automatic. Copies go to `histv-staging` in your system temp directory; set the `HISTV_TMP` environment variable to move them (`--local-tmp` does not). `--dry-run` shows the staging plan when remote files are present.
+Detection is automatic. Copies go to `histv-staging` in your system temp directory; `--local-tmp <DIR>` or the `HISTV_TMP` environment variable moves them, the option taking precedence. `--dry-run` shows the staging plan when remote files are present.
 
 </details>
 
