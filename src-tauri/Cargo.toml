@@ -10,6 +10,12 @@ edition = "2021"
 name = "histv_lib"
 crate-type = ["lib", "cdylib", "staticlib"]
 
+# Skipped by CLI-only builds and tests, where `run()` is not compiled.
+[[bin]]
+name = "histv"
+path = "src/main.rs"
+required-features = ["custom-protocol"]
+
 [[bin]]
 name = "histv-cli"
 path = "src/cli_main.rs"

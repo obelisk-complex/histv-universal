@@ -1,5 +1,5 @@
 # CI. Pull requests run only what cannot be reproduced on a Linux dev machine
-# (the macOS and Windows compile checks) plus two cheap guards (ffmpeg pins,
+# (the macOS and Windows compile checks and tests) plus two cheap guards (ffmpeg pins,
 # dependency audit). The full Linux test job runs on push to main and on
 # demand; the audit also runs weekly, because advisories are published
 # without any code change. Run the Linux steps locally before pushing: see
@@ -126,7 +126,7 @@ jobs:
       - name: Frontend JS tests
         run: node --test src/js/lib.test.js
 
-  # Cross-platform cargo check (compilation only, no tests)
+  # Cross-platform compile check and tests
   check-platforms:
     if: github.event_name != 'schedule'
     strategy:
@@ -135,11 +135,19 @@ jobs:
         include:
           - os: macos-15
             features: "dovi,cli"
+            ffmpeg_asset: histv-ffmpeg-macos-arm64.zip
+            ffmpeg_sha: SHA256_MACOS_ARM64
           - os: windows-2022
             features: "dovi,cli"
+            ffmpeg_asset: histv-ffmpeg-windows-x64.zip
+            ffmpeg_sha: SHA256_WINDOWS_X64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
+      # Tests compare checked-in text files byte for byte.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -162,11 +170,30 @@ jobs:
         working-directory: src-tauri
         run: cargo check --features ${{ matrix.features }} --all-targets
 
-      # The release pipeline builds the CLI with this feature set. `--all-targets`
-      # does not compile with it (main.rs calls run(), gated on custom-protocol).
+      # The release pipeline builds the CLI with this feature set.
       - name: Cargo check (CLI-only, release feature set)
         working-directory: src-tauri
         run: cargo check --no-default-features --features cli --lib --bin histv-cli
+
+      # The pinned build the app downloads; tag and sha256 come from ffmpeg.rs.
+      - name: Put ffmpeg on PATH for the tests
+        shell: bash
+        run: |
+          tag=$(sed -n 's/.*pub const TAG: &str = "\(.*\)";.*/\1/p' src-tauri/src/ffmpeg.rs)
+          sha=$(grep -A1 "pub const ${{ matrix.ffmpeg_sha }}:" src-tauri/src/ffmpeg.rs | grep -oE '[0-9a-f]{64}')
+          curl -fsSL --retry 3 -o ffmpeg.zip \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/${{ matrix.ffmpeg_asset }}"
+          echo "${sha}  ffmpeg.zip" | shasum -a 256 -c -
+          unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
+          chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+
+      # Without the GUI feature, which the check above has compiled: less to
+      # build, and on Windows a test binary linking Tauri lacks the manifest
+      # it needs to start.
+      - name: Run tests (library, integration, CLI binary)
+        working-directory: src-tauri
+        run: cargo test --no-default-features --features cli,dovi,downloader
 
   # Scan the locked dependency tree for known RustSec advisories. Runs in
   # parallel with the test/check jobs so it doesn't add to the critical path.
