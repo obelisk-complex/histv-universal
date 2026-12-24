@@ -113,6 +113,15 @@ fn video_stems(dir: &Path) -> HashSet<std::ffi::OsString> {
         .collect()
 }
 
+/// Whether a folder's name is that of Beside mode's `output` folder.
+fn is_output_folder_name(name: &std::ffi::OsStr, ignore_case: bool) -> bool {
+    name == "output" || (ignore_case && name.eq_ignore_ascii_case("output"))
+}
+
+/// Windows and macOS filesystems ignore case by default, so Beside mode
+/// writes into an existing `Output` folder.
+const FOLDER_NAMES_IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
 /// Iteratively collect supported files from a list of paths (files and folders).
 /// Uses a VecDeque work queue instead of recursive allocation (#13).
 fn collect_files(
@@ -131,7 +140,10 @@ fn collect_files(
         if path.is_dir() {
             let source_stems = match skip {
                 WalkSkip::BesideEncodes
-                    if walked && path.file_name() == Some("output".as_ref()) =>
+                    if walked
+                        && path.file_name().is_some_and(|n| {
+                            is_output_folder_name(n, FOLDER_NAMES_IGNORE_CASE)
+                        }) =>
                 {
                     path.parent().map(video_stems).unwrap_or_default()
                 }
@@ -398,6 +410,14 @@ pub fn apply_bitrate(queue: &mut [QueueItem], path: &str, bitrate_bps: u64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_folder_name_ignores_case_only_where_the_filesystem_does() {
+        let is = |n: &str, ignore| is_output_folder_name(n.as_ref(), ignore);
+        assert!(is("Output", true) && is("OUTPUT", true) && is("output", true));
+        assert!(is("output", false) && !is("Output", false));
+        assert!(!is("outputs", true));
+    }
 
     fn make_item(name: &str, status: QueueItemStatus) -> QueueItem {
         QueueItem {

@@ -2490,7 +2490,7 @@ async fn handle_post_encode(
                     write_log(log_writer, &format!("  {}", result.message));
                     // Swap the DV MP4 in over the non-DV encode. A failed
                     // rename leaves that encode in place.
-                    if let Err(e) = std::fs::rename(&dv_staging, temp_output_file) {
+                    if let Err(e) = crate::output_install::install(&dv_staging, temp_output_file) {
                         sink.log(&format!(
                             "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
                         ));
@@ -2533,7 +2533,9 @@ async fn handle_post_encode(
                     write_log(log_writer, &format!("  {}", result.message));
                     // Replace the encoded file with the injected version
                     if injected_output.exists() {
-                        if let Err(e) = std::fs::rename(&injected_output, temp_output_file) {
+                        if let Err(e) =
+                            crate::output_install::install(&injected_output, temp_output_file)
+                        {
                             sink.log(&format!("  WARNING: Could not rename injected file: {e}"));
                             let _ = std::fs::remove_file(&injected_output);
                         }
@@ -2749,15 +2751,18 @@ async fn handle_post_encode(
         // rename fails (avoids TOCTOU data loss).
         if is_replace_mode && temp_output_file.exists() {
             let backup = crate::output_install::backup_path(std::path::Path::new(item_full_path));
-            let source_backed_up = match std::fs::rename(item_full_path, &backup) {
-                Ok(_) => true,
-                Err(e) => {
-                    let warn = format!("  WARNING: Could not back up source for replacement: {e}");
-                    sink.log(&warn);
-                    write_log(log_writer, &warn);
-                    false
-                }
-            };
+            let source_backed_up =
+                match crate::output_install::install(std::path::Path::new(item_full_path), &backup)
+                {
+                    Ok(_) => true,
+                    Err(e) => {
+                        let warn =
+                            format!("  WARNING: Could not back up source for replacement: {e}");
+                        sink.log(&warn);
+                        write_log(log_writer, &warn);
+                        false
+                    }
+                };
             // Move the staged encode onto the final path
             if let Err(e) = crate::output_install::install(temp_output_file, output_file) {
                 let warn = format!("  WARNING: Could not rename temp to final path: {e}");
@@ -2765,7 +2770,10 @@ async fn handle_post_encode(
                 write_log(log_writer, &warn);
                 // Restore the backup so the source is not lost
                 if source_backed_up {
-                    if let Err(re) = std::fs::rename(&backup, item_full_path) {
+                    if let Err(re) = crate::output_install::restore_source(
+                        &backup,
+                        std::path::Path::new(item_full_path),
+                    ) {
                         let msg = format!(
                             "  ERROR: Could not put the source back ({re}). The original is at {}",
                             backup.display()
@@ -3103,18 +3111,6 @@ async fn encode_single_file(
             (out, staged)
         }
     };
-    // On Windows, prepend the extended-length path prefix when the path
-    // exceeds 240 characters to avoid MAX_PATH (260) failures.
-    #[cfg(target_os = "windows")]
-    let final_output_str = {
-        let raw = output_file.to_string_lossy();
-        if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
-            format!("\\\\?\\{}", raw)
-        } else {
-            raw.to_string()
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
     let final_output_str = output_file.to_string_lossy().to_string();
 
     let log_msg = format!("[{}/{}] {}", file_counter, total, item_file_name);
@@ -3136,10 +3132,11 @@ async fn encode_single_file(
         _ => output_file.clone(),
     };
     *dest_existed = destination.exists();
+    let same = own_source_test(is_replace_mode);
     let existing = crate::output_install::delivery_action(
         *dest_existed,
-        crate::output_install::is_same_file(&destination, std::path::Path::new(&item_full_path))
-            || crate::output_install::is_same_file(&destination, protected.source_path(idx)),
+        same(&destination, std::path::Path::new(&item_full_path))
+            || same(&destination, protected.source_path(idx)),
         protected.is_other_source(&destination, idx),
         protected.is_sole_copy(&destination),
         is_replace_mode,
@@ -3217,18 +3214,8 @@ async fn encode_single_file(
 
     // The guard may have moved the staged file to a fallback folder.
     let temp_output_file = staged_guard.path().to_path_buf();
-    // On Windows, prepend the extended-length path prefix when the path
-    // exceeds 240 characters to avoid MAX_PATH (260) failures.
-    #[cfg(target_os = "windows")]
-    let output_str = {
-        let raw = temp_output_file.to_string_lossy();
-        if raw.len() > 240 && !raw.starts_with("\\\\?\\") {
-            format!("\\\\?\\{}", raw)
-        } else {
-            raw.to_string()
-        }
-    };
-    #[cfg(not(target_os = "windows"))]
+    // Plain paths: ffmpeg adds the Windows long-path prefix itself, and a
+    // hand-added one breaks UNC, relative and forward-slash paths.
     let output_str = temp_output_file.to_string_lossy().to_string();
 
     // Pre-decision bitrate check: derive the MKV's real bitrate from its
@@ -4237,6 +4224,17 @@ fn kept_file_message(path: &std::path::Path) -> String {
     )
 }
 
+/// How an output is matched against its own source. In Replace mode a match
+/// permits writing over it unasked, so it must be certain; otherwise a match
+/// protects the source, so doubt counts.
+fn own_source_test(replace_mode: bool) -> fn(&std::path::Path, &std::path::Path) -> bool {
+    if replace_mode {
+        crate::output_install::is_same_file
+    } else {
+        crate::output_install::may_be_same_file
+    }
+}
+
 /// Where a staged file's encode is delivered: the remote source's folder
 /// (replace), an `output` folder beside the source (beside), or the output
 /// folder (folder).
@@ -4309,7 +4307,7 @@ async fn deliver_staged_output(
     let dest_existed = dest.exists();
     let action = crate::output_install::delivery_action(
         dest_existed,
-        crate::output_install::is_same_file(&dest, remote),
+        own_source_test(is_replace)(&dest, remote),
         protected.is_other_source(&dest, idx),
         protected.is_sole_copy(&dest),
         is_replace,
@@ -4434,10 +4432,10 @@ async fn replace_remote_source(
         return Err(e.to_string());
     }
     let backup = crate::output_install::backup_path(remote);
-    let backed_up = remote.exists() && std::fs::rename(remote, &backup).is_ok();
+    let backed_up = remote.exists() && crate::output_install::install(remote, &backup).is_ok();
     if let Err(e) = crate::output_install::install(staged.path(), dest) {
         if backed_up {
-            if let Err(re) = std::fs::rename(&backup, remote) {
+            if let Err(re) = crate::output_install::restore_source(&backup, remote) {
                 return Err(format!(
                     "could not move the copy into place ({e}), and could not put the source back ({re}). The original is at {}",
                     backup.display()
