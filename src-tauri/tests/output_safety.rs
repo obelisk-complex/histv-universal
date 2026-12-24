@@ -171,7 +171,6 @@ fn encoders() -> Vec<EncoderInfo> {
 fn source(path: &Path) -> QueueItem {
     std::fs::write(path, vec![b's'; 1000]).unwrap();
     QueueItem {
-        scan_root: None,
         full_path: path.to_string_lossy().into_owned(),
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         base_name: path.file_stem().unwrap().to_string_lossy().into_owned(),
@@ -606,30 +605,34 @@ impl BatchControl for CancelAfterFirst<'_> {
 }
 
 #[test]
-fn a_folder_scan_leaves_earlier_outputs_alone() {
-    for (mode, plan) in [("local", local_plan as fn(usize) -> _), ("wave", wave_plan)] {
-        setup();
-        let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("output");
-        let root = Some(dir.path().to_string_lossy().into_owned());
-        let mut queue = vec![
-            source_with(&dir.path().join("STUBSRC-j.mkv"), "NEW"),
-            source_with(&out.join("STUBSRC-j.mkv"), "OLD"),
-        ];
-        for item in &mut queue {
-            item.scan_root = root.clone();
-        }
-        let s = settings("beside", &out, "libx264", "h264");
-
-        let got = run(
-            &Sink::default(),
-            &Control::default(),
-            &mut queue,
-            &s,
-            plan(2),
-        );
-
-        assert_eq!(got, (1, 0, 1, false), "{mode}");
-        assert_eq!(read(&out.join("STUBSRC-j.mkv")), "ENCODED:NEW", "{mode}");
+fn a_folder_walk_skips_only_this_runs_own_earlier_encodes() {
+    use histv_lib::queue::{add_paths_to_queue_excluding, WalkSkip};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("output")).unwrap();
+    for name in ["a.mkv", "output/a.mkv", "output/only.mkv"] {
+        std::fs::write(root.join(name), "x").unwrap();
     }
+    let out = root.join("output");
+    let path = |n: &str| root.join(n).to_string_lossy().into_owned();
+    let queued = |paths: &[String], skip| {
+        let mut queue = Vec::new();
+        add_paths_to_queue_excluding(&mut queue, paths, skip);
+        let mut got: Vec<String> = queue.into_iter().map(|q| q.full_path).collect();
+        got.sort();
+        got
+    };
+    let all = vec![path("a.mkv"), path("output/a.mkv"), path("output/only.mkv")];
+    let without_earlier = vec![path("a.mkv"), path("output/only.mkv")];
+    let walk = [root.to_string_lossy().into_owned()];
+
+    for skip in [WalkSkip::Folder(&out), WalkSkip::BesideEncodes] {
+        assert_eq!(queued(&walk, skip), without_earlier);
+    }
+    // Another output folder is chosen, or the file or its folder is named.
+    assert_eq!(queued(&walk, WalkSkip::Folder(root)), all);
+    let named = [path("a.mkv"), path("output/a.mkv")];
+    assert_eq!(queued(&named, WalkSkip::BesideEncodes), named);
+    let folder = [out.to_string_lossy().into_owned()];
+    assert_eq!(queued(&folder, WalkSkip::Folder(&out)).len(), 2);
 }

@@ -155,7 +155,21 @@ fn collect_and_probe_files(
         .collect();
 
     let mut queue_items: Vec<QueueItem> = Vec::new();
-    let add_result = queue::add_paths_to_queue(&mut queue_items, &input_paths);
+    // Earlier runs' encodes are not sources.
+    let skip = match args.output_mode {
+        _ if args.repair_tags || args.deep_repair => queue::WalkSkip::Nothing,
+        cli::OutputMode::Folder => queue::WalkSkip::Folder(&args.output),
+        cli::OutputMode::Beside => queue::WalkSkip::BesideEncodes,
+        cli::OutputMode::Replace => queue::WalkSkip::Nothing,
+    };
+    let (add_result, excluded) =
+        queue::add_paths_to_queue_excluding(&mut queue_items, &input_paths, skip);
+    for path in excluded {
+        sink.log(&format!(
+            "Not queueing an earlier encode: {}",
+            path.display()
+        ));
+    }
 
     if add_result.count == 0 {
         eprintln!("No supported video files found in the given inputs.");
@@ -1304,7 +1318,6 @@ mod tests {
             .to_string_lossy()
             .to_string();
         QueueItem {
-            scan_root: None,
             full_path: path.to_string(),
             file_name,
             base_name,
@@ -1329,7 +1342,6 @@ mod tests {
             .to_string_lossy()
             .to_string();
         QueueItem {
-            scan_root: None,
             full_path: path.to_string(),
             file_name,
             base_name,
