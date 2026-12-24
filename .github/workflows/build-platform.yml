@@ -325,6 +325,7 @@ jobs:
           # CLI full - tar.gz with ffmpeg
           mkdir -p bundle-cli
           cp "artefacts/histv-cli-linux" bundle-cli/
+          cp man/histv-cli.1 bundle-cli/
           cp ffmpeg-bin/ffmpeg bundle-cli/
           cp ffmpeg-bin/ffprobe bundle-cli/
           cp THIRD-PARTY-LICENCES bundle-cli/
@@ -373,6 +374,7 @@ jobs:
           # CLI full - tar.gz with ffmpeg
           mkdir -p bundle-cli
           cp "artefacts/histv-cli-$LABEL" bundle-cli/
+          cp man/histv-cli.1 bundle-cli/
           cp ffmpeg-bin/ffmpeg bundle-cli/
           cp ffmpeg-bin/ffprobe bundle-cli/
           cp THIRD-PARTY-LICENCES bundle-cli/

@@ -1,0 +1,463 @@
+'\" t
+.\" Hand-written. src-tauri/tests/man_page.rs fails when a long option is missing.
+.TH HISTV\-CLI 1 "2026-12-24" "histv 3.0.0\-dev" "User Commands"
+.SH NAME
+histv\-cli \- batch video encoder
+.SH SYNOPSIS
+.B histv\-cli
+.RI [ options ]
+.IR input ...
+.br
+.B histv\-cli
+.B \-\-job
+.I file
+.RI [ options ]
+.RI [ input ...]
+.br
+.B histv\-cli
+.B \-\-export\-job
+.I file
+.RI [ options ]
+.RI [ input ...]
+.SH DESCRIPTION
+.B histv\-cli
+probes each input, prints an encoding plan and then encodes the files.
+It uses the same engine as the Honey, I Shrunk The Vids desktop app.
+.PP
+An
+.I input
+is a video file or a folder.
+Folders are searched recursively.
+Folders named
+.I .histv\-tmp
+inside them are skipped.
+Supported extensions: mkv, mp4, avi, ts, m2ts, mts, wmv, mov, webm, m4v, mpg,
+mpeg, vob, flv, 3gp, 3g2, ogv, rmvb, rm, asf, f4v, y4m, gif, apng, webp.
+.PP
+.B ffmpeg
+and
+.B ffprobe
+are required.
+.B histv\-cli
+looks beside its own executable (unless that is a system folder), in the desktop
+app's download folder, in common install folders and on
+.BR PATH .
+It does not download them.
+Dolby Vision profile 7 also needs MP4Box (GPAC), as does any Dolby Vision file
+when ffmpeg cannot write Dolby Vision itself.
+.PP
+The plan and all messages go to standard error.
+.SS Per\-file decision
+Bitrates are compared with the target set by
+.BR \-\-bitrate .
+.TP
+At or below the target
+The video stream is copied, whatever its codec.
+.TP
+Above the target, same codec, by 15% or less
+The video stream is copied.
+.TP
+Above the target otherwise
+The video is encoded to the target bitrate (VBR).
+.TP
+Bitrate unknown
+The video is encoded at constant quality (see
+.BR \-\-rc ).
+.TP
+GIF, APNG or WebP source
+Never copied: constant quality at or below the target, VBR above it.
+.PP
+With
+.BR \-\-compat ,
+a source that is not H.264 is always re\-encoded.
+When HDR is converted to SDR, the video is re\-encoded.
+.PP
+The target codec is H.264 for H.264 sources, HEVC for HEVC sources, AV1 for AV1
+sources with
+.BR \-\-preserve\-av1 ,
+and HEVC for everything else.
+.PP
+If an encode is larger than its source by more than the expected container
+overhead, it is discarded and the source is remuxed into the output container.
+.SH OPTIONS
+.SS Input and job files
+.TP
+.BR \-j ", " \-\-job " \fIfile\fR"
+Load settings and inputs from a JSON job file.
+A setting in the job file overrides the same setting on the command line.
+See
+.BR "JOB FILES" .
+.TP
+.BI \-\-export\-job " file"
+Write the command\-line options and inputs to a job file and exit.
+.SS Video
+.TP
+.BR \-c ", " \-\-codec " \fIcodec\fR"
+.BR auto " (default), " hevc " or " h264 .
+.TP
+.BR \-e ", " \-\-encoder " \fIname\fR"
+Use one ffmpeg encoder for every file, for example
+.BR hevc_nvenc ", " hevc_vulkan ", " hevc_d3d12va " or " libx265 .
+Default: the first working hardware encoder for the file's codec, or software
+if there is none.
+.TP
+.BR \-b ", " \-\-bitrate " \fImbps\fR"
+Target video bitrate in Mbps.
+Default: 4.
+.TP
+.BI \-\-peak\-multiplier " mult"
+VBR peak as a multiple of the target.
+Default: 1.5.
+A value of 1 or less is treated as 1.5.
+.TP
+.BI \-\-rc " mode"
+Constant\-quality mode:
+.BR qp " (default) or " crf .
+.TP
+.BI \-\-qp\-i " n"
+QP for I\-frames, 0 to 51.
+Default: 20.
+Lower values give higher quality and larger files.
+.TP
+.BI \-\-qp\-p " n"
+QP for P\-frames, 0 to 51.
+Default: 22.
+.TP
+.BI \-\-crf " n"
+CRF value for software encoders, 0 to 51.
+Default: 20.
+.TP
+.B \-\-hdr
+Keep HDR.
+This is the default.
+Conflicts with
+.BR \-\-no\-hdr .
+.TP
+.B \-\-no\-hdr
+Convert HDR to SDR with tone mapping.
+.TP
+.BI \-\-threads " n"
+CPU threads for ffmpeg, 0 to 64.
+Default: 0 (ffmpeg chooses).
+.TP
+.B \-\-low\-priority
+Run ffmpeg at below\-normal process priority.
+.TP
+.B \-\-precision
+Use the software encoder.
+With
+.BR "\-\-rc crf" ,
+constant\-quality encodes also get the following: three 10\-second test encodes
+(files of 2 minutes or more), a switch to QP if the estimate exceeds the source
+bitrate, a peak bitrate cap of target times peak multiplier, and a lookahead of
+250 frames (16 GB of RAM or more), 120 frames (8 to 16 GB) or two passes (under
+8 GB).
+.TP
+.B \-\-compat
+H.264 video and AAC audio in MP4.
+Overrides
+.BR \-\-codec ", " \-\-container " and " \-\-audio .
+Conflicts with
+.BR \-\-preserve\-av1 .
+.TP
+.B \-\-preserve\-av1
+Keep AV1 sources as AV1.
+Conflicts with
+.BR \-\-compat .
+.SS Audio
+.TP
+.BR \-a ", " \-\-audio " \fIcodec\fR"
+.BR auto " (default), " ac3 ", " eac3 ", " aac " or " copy .
+.BR auto ", " ac3 ", " eac3 " and " copy
+currently behave the same: a track at or below the cap is copied, and a track
+above it is re\-encoded in its own codec at the cap.
+A track whose codec has no ffmpeg encoder (DTS, TrueHD), or cannot go in MP4,
+becomes EAC3.
+.B aac
+converts every track that is not AAC at or below the cap to AAC.
+.TP
+.BI \-\-audio\-cap " kbps"
+Audio bitrate cap per track.
+Default: 640.
+.SS Output
+.TP
+.BR \-o ", " \-\-output " \fIdir\fR"
+Output folder for
+.BR "\-\-output\-mode folder" .
+Logs are written here in every mode.
+Default:
+.IR ./output .
+.TP
+.BI \-\-output\-mode " mode"
+.RS
+.TP
+.B folder
+(default) Write to the
+.B \-\-output
+folder.
+.TP
+.B beside
+Write to an
+.I output
+folder next to each source.
+.TP
+.B replace
+Replace each source with its encode.
+The source is removed only after the encode has finished.
+See
+.BR "SONARR AND RADARR" .
+.RE
+.TP
+.BI \-\-container " fmt"
+.BR auto " (default), " mkv " or " mp4 .
+.B auto
+gives MP4 for .mp4 and .m4v sources and MKV for all others.
+Dolby Vision packaged by MP4Box is always MP4.
+MP4 keeps text subtitles only.
+.TP
+.BI \-\-overwrite " policy"
+Action when another file is already at the output path:
+.BR ask " (default), " yes " or " skip .
+When standard error is not a terminal,
+.B ask
+skips.
+.TP
+.B \-\-delete\-source
+Delete each source after a successful encode.
+No effect in replace mode.
+.SS Behaviour
+.TP
+.B \-\-dry\-run
+Probe the files, print the plan and exit without encoding.
+.TP
+.B \-\-repair\-tags
+Rewrite stale statistics tags (BPS, NUMBER_OF_BYTES, DURATION) in MKV inputs,
+then exit.
+This changes the files, also when
+.B \-\-dry\-run
+is given.
+.TP
+.B \-\-deep\-repair
+As
+.BR \-\-repair\-tags ,
+reading every packet to count bytes and frames exactly.
+.TP
+.BI \-\-fallback " policy"
+Action when a hardware encoder fails as a file starts:
+.BR ask " (default), " yes " (retry in software) or " no " (stop the batch)."
+When standard error is not a terminal,
+.B ask
+retries.
+The question is put once per batch.
+.TP
+.BI \-\-remote " policy"
+Copying of sources to local storage before encoding:
+.BR auto " (default, network drives only), " always " or " never .
+Files are copied in groups that fit the free space.
+.TP
+.BI \-\-local\-tmp " dir"
+Folder whose free space sizes the groups and is watched by
+.BR \-\-disk\-limit .
+Copies still go to the folder named under
+.BR ENVIRONMENT ;
+set
+.B HISTV_TMP
+to move them.
+.TP
+.BI \-\-disk\-limit " pct"
+Pause before the next file when the
+.B \-\-output
+drive (or the staging drive) is at or above this usage, 50 to 99.
+Default:
+.BR off .
+Any value other than
+.B off
+turns on
+.BR \-\-delete\-source .
+.TP
+.BI \-\-disk\-resume " pct"
+Resume when free space reaches this percentage of the drive.
+Default: the free space at the start of the batch.
+.TP
+.BI \-\-post\-command " cmd"
+Shell command to run when the batch ends
+.RB ( "sh \-c" ,
+or
+.B cmd /C
+on Windows).
+.TP
+.B \-\-save\-log
+Write
+.I encode_log_*.txt
+to the
+.B \-\-output
+folder.
+The folder must already exist in replace and beside modes.
+.TP
+.BI \-\-log\-level " level"
+.BR quiet ", " normal " (default) or " verbose .
+.TP
+.BR \-h ", " \-\-help
+Print help.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH JOB FILES
+A job file is a JSON object.
+Every key is optional.
+Paths in
+.B files
+are added to the inputs on the command line.
+A key that is present overrides the matching option.
+Unknown keys and unrecognised values are ignored.
+A file written by
+.B \-\-export\-job
+holds most keys, so it overrides those options when loaded.
+.PP
+.TS
+l l l.
+Key	Type	Option
+_
+files	array of strings	inputs
+codec	string	\-\-codec
+bitrate	number	\-\-bitrate
+peakMultiplier	number	\-\-peak\-multiplier
+rateControl	string	\-\-rc
+qpI, qpP, crf	number	\-\-qp\-i, \-\-qp\-p, \-\-crf
+hdr	boolean	\-\-hdr (false: \-\-no\-hdr)
+audioCodec	string	\-\-audio
+audioBitrateCap	number	\-\-audio\-cap
+output, outputMode	string	\-\-output, \-\-output\-mode
+container, overwrite	string	\-\-container, \-\-overwrite
+deleteSource	boolean	\-\-delete\-source
+fallback, remote	string	\-\-fallback, \-\-remote
+localTmp	string	\-\-local\-tmp
+diskLimit, diskResume	string	\-\-disk\-limit, \-\-disk\-resume
+saveLog	boolean	\-\-save\-log
+threads	number	\-\-threads
+lowPriority	boolean	\-\-low\-priority
+precisionMode	boolean	\-\-precision
+compat	boolean	\-\-compat
+preserveAv1	boolean	\-\-preserve\-av1
+.TE
+.PP
+.B postCommand
+is ignored, with a warning.
+.SH SONARR AND RADARR
+In replace mode, a changed extension (for example .mkv to .mp4) makes Sonarr and
+Radarr see the old file as missing.
+They may then delete sidecar files they track: subtitles, .nfo files and
+thumbnails.
+.B histv\-cli
+warns when such files are present.
+Turn on the recycle bin in Sonarr or Radarr, or keep the extension
+.RB ( "\-\-container auto"
+keeps .mkv and .mp4).
+With "unmonitor deleted movies" on, Radarr may also unmonitor the film.
+.SH SIGNALS
+.TP
+Ctrl+C
+Cancel the current file and continue with the next.
+.TP
+Ctrl+C twice within 2 seconds
+Cancel the batch.
+.PP
+Both remove partial output.
+Other ways of ending the process, such as SIGTERM, can leave staging files.
+.SH EXIT STATUS
+.TP
+.B 0
+No file failed to encode.
+Also returned by
+.BR \-\-dry\-run ,
+.BR \-\-repair\-tags ", " \-\-export\-job
+and
+.BR \-\-help .
+A file that could not be probed is reported and left out, and does not change the
+status.
+.TP
+.B 1
+At least one file failed.
+.TP
+.B 2
+The batch was cancelled, or the command line was invalid.
+.TP
+.B 3
+Nothing was encoded: no inputs, no supported files, every probe failed, or every
+file was skipped.
+.TP
+.B 4
+Setup failed: ffmpeg not found, job file unreadable or unwritable, or output
+folder not writable.
+.SH ENVIRONMENT
+.TP
+.B HISTV_TMP
+Folder for local copies of network files.
+Default:
+.I $TMPDIR/histv\-staging
+(or
+.IR /tmp/histv\-staging ),
+and
+.I %TEMP%\ehistv\-staging
+on Windows.
+.TP
+.B HISTV_ALLOW_VAAPI_DV
+Set to 1 to keep a VAAPI encoder for Dolby Vision (for testing).
+.SH FILES
+.TP
+.IR folder /.histv\-tmp/
+Encodes are written here, beside their destination, and moved into place when
+finished.
+The folder is removed when empty.
+After a crash it can be deleted by hand once no HISTV is running.
+It can hold a finished encode that could not be moved into place; the log names
+it.
+.TP
+.IR name .histv\-bak\- pid \- n
+The original file, set aside while replace mode swaps in the encode.
+If one remains after a crash, rename it back; do not delete it.
+.TP
+.IR output /ffmpeg_logs/
+ffmpeg error output, one file per batch, the newest 10 kept.
+.TP
+.IR output /encode_log_*.txt
+Batch log, with
+.BR \-\-save\-log .
+.SH EXAMPLES
+Show the plan for a folder:
+.PP
+.RS
+.EX
+histv\-cli \-\-dry\-run /srv/media/
+.EE
+.RE
+.PP
+Encode to HEVC at 3 Mbps into another folder:
+.PP
+.RS
+.EX
+histv\-cli \-c hevc \-b 3 \-o /srv/encoded /srv/media/
+.EE
+.RE
+.PP
+Replace files unattended, keeping .mkv and .mp4 extensions:
+.PP
+.RS
+.EX
+histv\-cli \-\-output\-mode replace \-\-overwrite skip \-\-fallback yes /srv/media/
+.EE
+.RE
+.PP
+Save settings to a job file, then run it:
+.PP
+.RS
+.EX
+histv\-cli \-\-export\-job batch.json \-\-codec hevc \-b 8 /srv/media/
+histv\-cli \-\-job batch.json
+.EE
+.RE
+.SH SEE ALSO
+.BR ffmpeg (1),
+.BR ffprobe (1)
+.PP
+https://github.com/obelisk\-complex/histv\-universal

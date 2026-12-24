@@ -1,16 +1,13 @@
-# Automatically Shrink Your Media Library with HISTV and Sonarr/Radarr
+# Using HISTV with Sonarr and Radarr
 
-This guide explains how to set up [Honey, I Shrunk The Vids](https://github.com/obelisk-complex/histv-universal) (HISTV) so that every time Sonarr or Radarr downloads a new TV episode or movie, HISTV automatically re-encodes it to save disk space - without you having to lift a finger.
+This guide explains how to set up [Honey, I Shrunk The Vids](https://github.com/obelisk-complex/histv-universal) (HISTV) so that each episode or film that Sonarr or Radarr imports is re-encoded if it is larger than your target.
 
-## What this does (and doesn't do)
+## What it does
 
-When Sonarr downloads a new episode of your favourite show (or Radarr grabs a movie), the file lands in your media library. Normally that's the end of the story. With this setup, a small script runs automatically after each download and asks HISTV to check whether the file is larger than it needs to be:
+A script runs after each import and passes the file to `histv-cli`, which compares the video bitrate with your target:
 
-- **If the file is already small enough** - nothing happens. HISTV copies it as-is, no quality loss.
-- **If the file is too big** - HISTV re-encodes it using your GPU (or CPU) to bring the bitrate down to your target, then replaces the original.
-- **If the file is a different codec but already small** - it stays untouched. HISTV won't re-encode a small H.264 file just because you asked for HEVC; that would risk losing quality for no benefit.
-
-This all happens in the background. You don't need to open HISTV or do anything manually.
+- **At or below the target**, in any codec: the video stream is copied, with no quality loss. The file is still rewritten: it gets the output container, and audio tracks above 640 kbps are re-encoded.
+- **Above the target**: the video is encoded with your GPU (or CPU) and replaces the original. A file already in the target codec and no more than 15% above the target is copied instead.
 
 ## What you need before starting
 
@@ -18,17 +15,15 @@ This all happens in the background. You don't need to open HISTV or do anything 
    - [Sonarr website](https://sonarr.tv/)
    - [Radarr website](https://radarr.video/)
 
-2. **histv-cli** - the command-line version of HISTV. Download it from the [Releases page](https://github.com/obelisk-complex/histv-universal/releases). You want the file called `histv-cli` (Linux/macOS) or `histv-cli.exe` (Windows).
+2. **histv-cli** - the command-line version of HISTV. Download it from the [Releases page](https://github.com/obelisk-complex/histv-universal/releases). The file is `histv-cli-linux`, `histv-cli-macos-arm64`, `histv-cli-macos-x64` or `histv-cli-windows.exe`. Rename it to `histv-cli` (`histv-cli.exe` on Windows) and put it on your PATH.
 
-3. **ffmpeg and ffprobe** - the tools HISTV uses to actually encode video. Most Linux systems can install these with `sudo apt install ffmpeg`. On Windows, download a static build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) or [BtbN's GitHub builds](https://github.com/BtbN/FFmpeg-Builds/releases).
+3. **ffmpeg and ffprobe** - HISTV encodes with these. Most Linux systems can install these with `sudo apt install ffmpeg`. On Windows, download a static build from [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) or [BtbN's GitHub builds](https://github.com/BtbN/FFmpeg-Builds/releases).
 
-All three tools must be accessible to whatever user account runs Sonarr/Radarr. If you can open a terminal, type `histv-cli --version` and `ffmpeg -version` and get responses from both, you're good.
+The user account that runs Sonarr or Radarr must be able to run all three. Check with `histv-cli --version`, `ffmpeg -version` and `ffprobe -version` as that user.
 
 ## How it works
 
-Sonarr and Radarr have a feature called **Custom Scripts** (under Settings > Connect). You can tell them to run a script every time a file is imported. The script receives information about the file (including its full path) through special variables called "environment variables". You don't need to understand how these work; just know that the script uses them to find out which file was just downloaded.
-
-The script we'll create simply takes that file path and passes it to `histv-cli` with the right settings.
+Sonarr and Radarr can run a **Custom Script** (Settings > Connect) after each import. They pass the file's path to the script in environment variables, and the script passes it to `histv-cli`.
 
 For full technical details on custom scripts, see the official documentation:
 
@@ -37,11 +32,11 @@ For full technical details on custom scripts, see the official documentation:
 
 ## Step 1: Create the script
 
-You only need one script. It works with both Sonarr and Radarr.
+One script serves both Sonarr and Radarr.
 
 ### Linux and macOS
 
-Open a text editor and paste the following. Save it as `/opt/scripts/histv-on-import.sh` (or anywhere you like, just remember the path).
+Save this as `/opt/scripts/histv-on-import.sh` (or another path, and use it in Step 2).
 
 ```bash
 #!/bin/bash
@@ -60,11 +55,11 @@ elif [ -n "$radarr_eventtype" ]; then
     EVENT="$radarr_eventtype"
     FILE="$radarr_moviefile_path"
 else
-    # Called by something else (e.g. the Test button) - just exit quietly
+    # Not called by Sonarr or Radarr
     exit 0
 fi
 
-# Only run when a file is actually imported (not on grab, rename, etc.)
+# Only run on import (the Test button, grab and rename exit here)
 if [ "$EVENT" != "Download" ]; then
     exit 0
 fi
@@ -81,14 +76,14 @@ histv-cli \
     --output-mode replace \
     --codec hevc \
     --bitrate 4 \
-    --container mkv \
+    --container auto \
     --overwrite yes \
     --fallback yes \
     --log-level quiet \
     "$FILE"
 ```
 
-After saving, make the script executable by running this in a terminal:
+Make the script executable:
 
 ```bash
 chmod +x /opt/scripts/histv-on-import.sh
@@ -96,7 +91,7 @@ chmod +x /opt/scripts/histv-on-import.sh
 
 ### Windows
 
-You need two small files. The first is a launcher that Sonarr/Radarr can call directly; the second is the real script.
+Windows needs two files: a launcher that Sonarr and Radarr can run, and the script.
 
 Save this as `C:\Scripts\histv-on-import.bat`:
 
@@ -145,7 +140,7 @@ if (-not $FilePath -or -not (Test-Path -LiteralPath $FilePath)) {
     --output-mode replace `
     --codec hevc `
     --bitrate 4 `
-    --container mkv `
+    --container auto `
     --overwrite yes `
     --fallback yes `
     --log-level quiet `
@@ -154,11 +149,9 @@ if (-not $FilePath -or -not (Test-Path -LiteralPath $FilePath)) {
 exit $LASTEXITCODE
 ```
 
-**Why two files on Windows?** Sonarr and Radarr on Windows expect to run a `.bat` or `.exe` file directly. The `.bat` file is a one-line launcher that calls the PowerShell script where the real logic lives.
-
 ## Step 2: Tell Sonarr/Radarr to use the script
 
-The steps are the same in both Sonarr and Radarr. Here's what to do in Sonarr (repeat the same process for Radarr if you use both):
+The steps are the same in Sonarr and Radarr:
 
 1. Open Sonarr's web interface (usually `http://your-server:8989`)
 2. Go to **Settings** in the left sidebar
@@ -174,60 +167,51 @@ The steps are the same in both Sonarr and Radarr. Here's what to do in Sonarr (r
    - **Path:** the full path to your script
      - Linux/macOS: `/opt/scripts/histv-on-import.sh`
      - Windows: `C:\Scripts\histv-on-import.bat`
-7. Click **Test** - you should see a green tick. (The test sends a fake event that the script safely ignores.)
+7. Click **Test**. A green tick appears; the script ignores the test event.
 8. Click **Save**
 
-That's it. The next time Sonarr imports an episode, HISTV will automatically encode it.
-
-For Radarr, the steps are identical but at `http://your-server:7878`.
+Radarr is usually at `http://your-server:7878`.
 
 ## Step 3: Choose your settings
 
-The script above uses these defaults, which work well for most people:
+The script uses these settings:
 
-| Setting | Value | What it means |
+| Setting | Value | Effect |
 |---------|-------|---------------|
-| `--codec hevc` | HEVC/H.265 | Modern codec, produces smaller files. If your TV or player can't handle HEVC, change to `h264`. |
-| `--bitrate 4` | 4 Mbps | Files above 4 Mbps get shrunk. Good for 1080p content. For 4K, try `8` or `10`. For aggressive space saving, try `2` or `3`. |
-| `--container mkv` | MKV format | MKV supports virtually everything. Use `mp4` if your player prefers it. |
-| `--fallback yes` | Auto-fallback | If GPU encoding fails, automatically retry with CPU. No manual intervention needed. |
+| `--codec hevc` | HEVC | Encoded files are HEVC. Use `h264` if your player cannot play HEVC. |
+| `--bitrate 4` | 4 Mbps | Video above this is encoded. 4 suits 1080p; for 4K try 8 or 10; to save more space try 2 or 3. |
+| `--container auto` | Keep | .mkv and .mp4 files keep their extension. Other files become .mkv. |
+| `--fallback yes` | Retry | If the GPU encoder fails, retry on the CPU. |
 
-### Example: different settings for different needs
+### Examples
 
-**"I mostly watch on a smart TV and want small files"**
+Replace the `histv-cli` command in the script with one of these.
 
-Change the `histv-cli` line in the script to:
+**Smaller files for a smart TV** (3 Mbps):
 ```
-histv-cli --output-mode replace --codec hevc --bitrate 3 --container mkv --overwrite yes --fallback yes --log-level quiet "$FILE"
+histv-cli --output-mode replace --codec hevc --bitrate 3 --container auto --overwrite yes --fallback yes --log-level quiet "$FILE"
 ```
-This targets 3 Mbps, which gives good quality on most TVs while keeping files compact.
 
-**"I stream to lots of different devices and want maximum compatibility"**
-
+**Widest device support** (H.264, AAC, MP4). This changes .mkv files to .mp4; read [Changed extensions and sidecar files](#changed-extensions-and-sidecar-files) first:
 ```
-histv-cli --output-mode replace --codec h264 --bitrate 6 --container mp4 --overwrite yes --fallback yes --log-level quiet "$FILE"
+histv-cli --output-mode replace --compat --bitrate 6 --overwrite yes --fallback yes --log-level quiet "$FILE"
 ```
-H.264 and MP4 play on virtually every device made in the last 15 years.
 
-**"I have 4K content and want to keep it looking great"**
-
+**4K content** (10 Mbps):
 ```
-histv-cli --output-mode replace --codec hevc --bitrate 10 --container mkv --overwrite yes --fallback yes --log-level quiet "$FILE"
+histv-cli --output-mode replace --codec hevc --bitrate 10 --container auto --overwrite yes --fallback yes --log-level quiet "$FILE"
 ```
-A higher bitrate target preserves the extra detail in 4K footage.
 
-**"I want the best possible quality and don't mind slower encodes"**
-
+**Precision mode** (software encoder, slower; `--rc crf` enables its test encodes for constant-quality encodes):
 ```
-histv-cli --output-mode replace --codec hevc --bitrate 5 --precision --container mkv --overwrite yes --fallback yes --log-level quiet "$FILE"
+histv-cli --output-mode replace --codec hevc --bitrate 5 --precision --rc crf --container auto --overwrite yes --fallback yes --log-level quiet "$FILE"
 ```
-The `--precision` flag makes HISTV test clips from the file first and use advanced encoding strategies. It's slower but produces the best results.
 
-To change a setting, just edit the script file. You don't need to redo the Sonarr/Radarr setup.
+Editing the script does not require changes in Sonarr or Radarr.
 
 ## Testing without encoding anything
 
-Before committing to real encodes, you can add `--dry-run` to the histv-cli command in your script. This makes HISTV report what it *would* do with each file without actually touching anything.
+Add `--dry-run` to the command in your script. HISTV prints the plan and changes nothing.
 
 For example, on Linux:
 ```bash
@@ -235,44 +219,55 @@ histv-cli \
     --output-mode replace \
     --codec hevc \
     --bitrate 4 \
-    --container mkv \
+    --container auto \
     --overwrite yes \
     --fallback yes \
     --dry-run \
     "$FILE"
 ```
 
-Check the Sonarr/Radarr logs (System > Logs) to see the output. Script output from `stdout` appears as Debug-level entries, and `stderr` appears as Info-level. Once you're happy with what HISTV reports, remove `--dry-run` from the script to start encoding for real.
+Check the Sonarr/Radarr logs (System > Logs) to see the output. Script output from `stdout` appears as Debug-level entries, and `stderr` appears as Info-level. Remove `--dry-run` to start encoding.
 
 ## Things to be aware of
 
+### Changed extensions and sidecar files
+
+In Replace mode, a changed extension (for example .mkv to .mp4) makes Sonarr and Radarr see the old file as missing. They may then delete the sidecar files they track: subtitles, .nfo files and thumbnails. HISTV warns when such files are present.
+
+To avoid losing them, do one of these:
+
+- Keep the extension: `--container auto` keeps .mkv and .mp4.
+- Turn on the recycle bin in Sonarr or Radarr, so deleted files can be restored.
+
+With "unmonitor deleted movies" on, Radarr may also unmonitor the film.
+
+The extension still changes for other source types (.avi, .m4v, .ts and so on), with `--compat`, and when Dolby Vision is packaged with MP4Box (MP4 output).
+
+### Temporary files
+
+HISTV stages each encode in a hidden `.histv-tmp` folder beside the destination and moves it into place when finished. After a crash, you can delete the folder by hand once no HISTV is running. It can hold a finished encode that could not be moved into place; the log names it.
+
+A `*.histv-bak-*` file is the original, set aside during the swap. If one remains after a crash, rename it back.
+
 ### Encoding takes time
 
-While HISTV is encoding a file, Sonarr/Radarr will wait for it to finish before processing the next import. For a single episode this is usually fine - a few minutes with GPU encoding, perhaps 10-15 minutes on CPU for a typical episode. If an entire season arrives at once, each episode will be encoded one after the other, and the import queue will be paused during that time. Nothing will be lost, it just takes a while.
-
-### Container format mismatches
-
-If Sonarr downloads a `.mp4` file but your script encodes to `.mkv` (or the other way round), the filename extension changes. Sonarr might then report the file as "missing" because it's looking for the old name.
-
-The easiest fix: match your `--container` setting to whatever format most of your library uses. If most of your files are `.mkv`, use `--container mkv`. If they're mostly `.mp4`, use `--container mp4`.
+Sonarr and Radarr wait for the script before processing the next import. An episode usually takes a few minutes on a GPU and longer on a CPU. A whole season is encoded one episode after another.
 
 ### Disk space
 
-HISTV encodes to a temporary file alongside the original, then swaps them. This means you briefly need enough space for both copies to exist at the same time. For a typical 2 GB episode, you'd need about 2 GB of temporary extra space.
-
-If your drive is nearly full, add `--disk-limit 90` to the command. This tells HISTV to pause encoding if the drive exceeds 90% usage, protecting you from running out of space.
+The original and the encode exist at the same time until the swap, so keep at least the size of the new file free. `--disk-limit` watches the drive holding the `--output` folder (by default `./output`), not the library, so it does not protect the library drive in Replace mode.
 
 ### HDR content
 
-By default, HISTV preserves HDR - your HDR films and shows will stay HDR. If you watch on a standard (SDR) screen and want HDR content converted to SDR with proper colour mapping so it looks right, add `--no-hdr` to the command.
+HDR is kept by default. Add `--no-hdr` to convert it to SDR with tone mapping.
 
-### Docker setups
+### Docker
 
-If Sonarr/Radarr run in Docker containers, the `histv-cli` and `ffmpeg` binaries need to be available inside the container. The simplest approach is to bind-mount the binaries into the container. This is a more advanced setup; the [LinuxServer.io Sonarr](https://hub.docker.com/r/linuxserver/sonarr) and [LinuxServer.io Radarr](https://hub.docker.com/r/linuxserver/radarr) documentation explains how volumes and bind mounts work.
+If Sonarr or Radarr runs in a container, `histv-cli`, `ffmpeg` and `ffprobe` must be available inside it, for example by bind-mounting them. The [LinuxServer.io Sonarr](https://hub.docker.com/r/linuxserver/sonarr) and [Radarr](https://hub.docker.com/r/linuxserver/radarr) pages explain volumes.
 
 ## Adding a log file (optional)
 
-If you want to keep a record of what HISTV does with each file, you can redirect the output to a log file.
+To keep a record of each import, redirect the output to a file.
 
 On Linux/macOS, change the last part of the script to:
 ```bash
@@ -280,10 +275,9 @@ histv-cli \
     --output-mode replace \
     --codec hevc \
     --bitrate 4 \
-    --container mkv \
+    --container auto \
     --overwrite yes \
     --fallback yes \
-    --save-log \
     --log-level normal \
     "$FILE" \
     >> /var/log/histv-import.log 2>&1
@@ -295,19 +289,16 @@ On Windows, change the PowerShell histv-cli call to:
     --output-mode replace `
     --codec hevc `
     --bitrate 4 `
-    --container mkv `
+    --container auto `
     --overwrite yes `
     --fallback yes `
-    --save-log `
     --log-level normal `
     "$FilePath" *>> "C:\Scripts\histv-import.log"
 ```
 
-Check these log files to see what happened with each import.
-
 ## Further reading
 
-- [HISTV CLI documentation](https://github.com/obelisk-complex/histv-universal/blob/main/CLI-README.md) - full list of flags and features
+- [CLI documentation](CLI-README.md) and the [man page](man/histv-cli.1) - all flags
 - [Sonarr Custom Scripts](https://wiki.servarr.com/sonarr/custom-scripts) - environment variables reference
 - [Radarr Custom Scripts](https://wiki.servarr.com/radarr/custom-scripts) - environment variables reference
 - [Servarr Wiki](https://wiki.servarr.com/) - the main documentation hub for Sonarr, Radarr, and related tools
