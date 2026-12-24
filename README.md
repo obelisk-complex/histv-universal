@@ -4,9 +4,9 @@
 
 > **Branch status.** This is `3.0.0-dev`, the long-lived integration branch for HISTV 3.0. `main` stays on the stable 2.x line. 3.0 is promoted to `main` only as an official release, after extensive testing on Linux and at least some testing on Windows and macOS. Stable builds are on the [Releases page](https://github.com/obelisk-complex/histv-universal/releases); this branch is built from source (see "Building from source" under Download). The Doublet and Classic style switch has been checked in headless Chromium only; checks on the real WebKitGTK and WebView2 engines are part of the pre-3.0 testing.
 
-A cross-platform batch video encoder that shrinks your video files to a target quality level. No need to babysit the queue or tweak settings per file - just pick a target bitrate, add your files, and hit start.
+A cross-platform batch video encoder that shrinks video files to a target bitrate. Set the bitrate, add files and press Start; settings for each file are chosen for you.
 
-Available as a desktop app and a headless CLI for servers (see [CLI-README.md](CLI-README.md)) The CLI can be used with Sonarr/Radarr via Custom Script; please see the [Sonarr-Radarr Guide](Sonarr-Radarr-Integration.md) for details. Both GUI and CLI use the same encoding engine for compatibility and maintainability. Portable binaries are on the GitHub [Releases page](https://github.com/obelisk-complex/histv-universal/releases).
+It comes as a desktop app and as a command-line tool for servers ([CLI-README.md](CLI-README.md), man page [`man/histv-cli.1`](man/histv-cli.1)), with the same encoding engine. The CLI works with Sonarr and Radarr as a Custom Script ([guide](Sonarr-Radarr-Integration.md)). Portable binaries are on the [Releases page](https://github.com/obelisk-complex/histv-universal/releases).
 
 ---
 
@@ -44,6 +44,8 @@ Changes on this branch that the 2.x line on `main` does not have.
 - **The CLI uses your GPU too.** Auto mode now picks the same hardware encoder as the GUI, per file and per codec family. It used to stay on software.
 - **Dolby Vision needs fewer extra tools.** ffmpeg writes the Dolby Vision data itself for profile 5 and 8 sources, so audio of any codec, subtitles and MKV output all survive, and MP4Box is only needed for profile 7, when a hardware encoder is kept, or when your ffmpeg cannot write Dolby Vision itself (HISTV's own build can). Profile 5 stays profile 5 on that route. A profile 7 source is now written as profile 8.1, because the output has no enhancement layer. See [Dolby Vision and HDR10+](#dolby-vision-and-hdr10).
 - **HDR10+ is found and kept.** HDR10+ sources are detected from the first frame, libx265 writes the dynamic metadata itself, and hardware HEVC encoders get it injected afterwards. Where it cannot be kept with the encoder auto mode picks, the pre-flight check and the CLI dry run say so before you start, and the log always says why.
+- **Temporary files stay out of media libraries.** Encodes are staged in a hidden `.histv-tmp` folder beside the destination. After a crash, delete it by hand once no HISTV is running; it can hold a finished encode that could not be moved into place.
+- **Replace mode and Sonarr/Radarr.** A changed extension (for example .mkv to .mp4) makes them see the old file as missing, and they may delete the sidecar files they track. HISTV warns when such files are present. [Details](Sonarr-Radarr-Integration.md#changed-extensions-and-sidecar-files).
 - **Every source frame is kept.** Video re-encodes no longer duplicate or drop frames, so Dolby Vision and HDR10+ metadata stays lined up with its pictures.
 - **Ubuntu's ffmpeg 6.1 works with `hevc_vaapi`,** and HEVC from VAAPI now has the right frame size instead of coming out padded or a few rows short.
 - **Animated GIF, APNG and WebP work with a forced hardware encoder.** APNG files now report their duration, which they previously failed to.
@@ -59,26 +61,26 @@ Changes on this branch that the 2.x line on `main` does not have.
 
 - **Queue management** - drag-and-drop, clipboard paste (Ctrl+V), file/folder picker. Click, Shift+click, Ctrl+click, Ctrl+A, Delete. Right-click context menu (also Shift+F10 for keyboard users). Drag to reorder.
 - **GIF/APNG/WebP support** - animated GIFs, APNGs, and WebPs are converted to proper video files automatically.
-- **Per-file codec resolution** - the app decides the codec, container, and audio handling for each file individually based on its source properties. H.264 stays H.264, HEVC stays HEVC, and everything else converts to HEVC. No manual codec selection needed.
+- **Settings per file** - codec, container and audio are chosen from each source. A re-encoded H.264 file stays H.264, HEVC stays HEVC, and other codecs become HEVC.
 - **AV1 support** - first-class AV1 encoding via libsvtav1 and hardware AV1 encoders where your ffmpeg offers them (AMF, NVENC, QSV, D3D12 and VAAPI are tried, and VideoToolbox on macOS). Enable Preserve AV1 to keep AV1 sources as AV1 instead of converting to HEVC.
 - **Compatibility Mode** - one checkbox to force H.264/MP4/AAC output for maximum device compatibility.
-- **Smart decisions** - the app figures out what to do with each file before you start. Files that are already small enough get copied untouched. Files that are too big get shrunk. The queue shows the plan in real time as you change settings.
-- **GPU encoding** - tests your GPU at startup and uses the first working hardware encoder for each codec family (HEVC, H.264, AV1), vendor encoders first. If the GPU encoder fails as a file starts, the app offers to retry it in software (the CLI retries without asking when it is not run in a terminal).
+- **Plan before you start** - the queue shows what happens to each file and updates as you change settings. Video at or below the target is copied; video above it is encoded.
+- **GPU encoding** - tests your GPU at startup and uses the first working hardware encoder for each codec family (HEVC, H.264, AV1), vendor encoders first. If the GPU encoder fails as a file starts, the app offers to retry it in software (the CLI retries without asking when not run in a terminal).
 - **QP / CRF quality modes** - two ways to control quality when files are below your target bitrate. QP gives predictable sizes; CRF gives better-looking results with less predictable sizes.
-- **Precision mode** - one checkbox for the best possible quality. Uses software encoding with smart analysis that adapts to your system's RAM. Tests a few short clips first to make sure it won't make the file bigger. Slower, but produces the smallest file that still looks great.
+- **Precision mode** - one checkbox for software encoding with CRF, a method chosen by system RAM, and test encodes to catch output that would grow. Slower.
 - **VBR peak ceiling** - controls how much the bitrate can spike on action-heavy scenes (1.5x to 4x). Higher values look better on complex content.
-- **Audio handling** - each audio track is handled separately. Tracks already below 640kbps are copied as-is. Tracks above the cap are re-encoded to the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD) fall back to EAC3. Compatibility Mode forces AAC.
+- **Audio handling** - each audio track is handled separately. Tracks already below 640kbps are copied as-is. Tracks above the cap are re-encoded to the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD), and codecs MP4 cannot hold, become EAC3. Compatibility Mode forces AAC.
 - **HDR support** - HDR videos are detected automatically and encoded in 10-bit. Dolby Vision and HDR10+ dynamic metadata are preserved automatically when the encoder and ffmpeg allow it (the app offers to download MP4Box when DV packaging needs it). When preservation isn't possible, the app falls back gracefully to HDR10 and tells you why. Untick the HDR checkbox to convert HDR to SDR with industry-standard tonemapping so colours look right on a normal screen.
 - **Pre-flight checks** - before encoding starts, the app scans your queue and warns you if any files won't get their best-possible encode (e.g. DV profile 7 files without MP4Box, or HDR10+ files whose encoder can't keep the metadata). Offers to download missing tools, encode anyway, or cancel.
-- **Subtitles** - all subtitle tracks are kept.
-- **Output options** - save to a folder, next to the source file, or replace the source. Container is preserved per-file (MKV stays MKV, MP4 stays MP4, MOV stays MOV; other formats default to MKV).
+- **Subtitles** - MKV output keeps every subtitle track. MP4 output keeps text subtitles; picture subtitles (PGS, DVD, DVB) are left out.
+- **Output options** - save to a folder, next to the source file, or replace the source. MKV and MP4 sources keep their container; M4V becomes MP4 and other formats become MKV.
 - **Queue columns** - source file size, estimated compressed size, resolution, HDR type badge (DV8, HDR10+, HDR10, HLG, SDR), source and target bitrates, and resizable column headers.
-- **Size safety net** - if the encoded file ends up meaningfully bigger than the original (accounting for container overhead based on frame rate and audio streams), the app throws it away and copies the original into the new container instead. Files already below the target threshold are copied without re-encoding.
+- **Size check** - an encode larger than its source by more than the expected container overhead is discarded, and the source is remuxed into the new container. Compatibility Mode keeps it when the source is not H.264.
 - **MKV tag repair** - detects and corrects stale stream statistics tags left behind by ffmpeg and third-party muxing tools, so bitrate decisions use the real numbers. Bitrates are always worked out from the file size, so your source files are never modified unless you choose Repair MKV tags. Encoded outputs are repaired automatically, with optional manual deep repair for severely corrupted metadata.
 - **Performance controls** - limit CPU threads and/or run encoding at low priority so your PC stays usable.
 - **ETA** - shows estimated time remaining in the progress bar and the window title, so you can see it from the taskbar.
 - **Batch controls** - start, pause, cancel current file, cancel everything. Progress bars per file and overall. Files added mid-batch are picked up automatically.
-- **Dry run** - shows what the app would do without actually encoding anything.
+- **Dry run** (CLI) - `--dry-run` prints the plan without encoding.
 - **Network drive support** - detects files on network shares and stages them locally in waves before encoding, so slow networks don't bottleneck the encoder. Wave planning groups files to fit available staging space, stages an entire wave at once, encodes, cleans up, and repeats.
 - **Disk space monitoring** - pauses encoding if your drive gets too full, resumes when space frees up.
 - **Post-batch actions** - shut down, sleep, log out, or run a custom command when the batch finishes.
@@ -88,16 +90,16 @@ Changes on this branch that the 2.x line on `main` does not have.
 - **Flatpak support** - available as a Flatpak bundle for Linux with host filesystem access so ffmpeg subprocesses can reach your files directly.
 - **Themes** - fourteen built-in themes: four Doublet pairings (Doublet, Doublet Dusk, Doublet Ember, Doublet Filigree), Default Dark, Default Light, Classic Dark, Classic Light, and six more palettes (Jessica Dark, Solarised Dark, Nord, Vempire, Creditor, Monokai). Create your own with just 6 colour values - the app derives everything else automatically. See [THEMES.md](THEMES.md).
 - **ffmpeg downloader** - offers to download ffmpeg for you if it's not installed. It fetches HISTV's own ffmpeg build first and checks it against a pinned SHA-256 before using it. If that download fails, it falls back to third-party static builds, which are not checksum-verified. A downloaded copy is used ahead of an ffmpeg in a system folder such as `/usr/bin`.
-- **Remembers settings** - everything is saved to config.json in the same folder as the .exe, and restored on next launch.
+- **Saved settings** - kept in `config.json` in the platform's app data folder and restored on next launch.
 - **CLI version** - same engine as a command-line tool for servers and scripts. Shows a persistent queue table during encoding matching the GUI's columns. See [CLI-README.md](CLI-README.md).
 
 </details>
 
 ## Download
 
-Grab the latest build from the GitHub **[Releases page](https://github.com/obelisk-complex/histv-universal/releases)**.
+Builds are on the **[Releases page](https://github.com/obelisk-complex/histv-universal/releases)**.
 
-Each platform has a standard build (you provide ffmpeg) and a **-full** build (ffmpeg included). The full builds are larger but work out of the box with no extra setup.
+Each platform has a standard build (you provide ffmpeg) and a larger **-full** build (ffmpeg included).
 
 **Standard builds** - ffmpeg not included:
 
@@ -108,7 +110,7 @@ Each platform has a standard build (you provide ffmpeg) and a **-full** build (f
 | **macOS (Apple Silicon)** | `.dmg` (arm64) | `histv-cli-macos-arm64` |
 | **macOS (Intel)** | `.dmg` (x64) | `histv-cli-macos-x64` |
 
-**Full builds** - ffmpeg included, no extra dependencies:
+**Full builds** - ffmpeg included:
 
 | Platform | GUI | CLI |
 |----------|-----|-----|
@@ -189,19 +191,17 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --bin histv-cli --no-
 
 You set a target bitrate and the app decides what to do with each file:
 
-| Situation | What happens |
+| Source | Result |
 |-----------|-------------|
-| Already small enough, same codec family | **Copied as-is** - no re-encoding |
-| Already small enough, different codec | **Re-encoded for quality** using QP or CRF into the target codec |
-| Too big | **Shrunk** to hit the target bitrate using VBR encoding |
-| Zero bitrate / unreadable header | **Re-encoded for quality** using QP or CRF |
-| GIF, APNG, or animated WebP | **Always re-encoded** into a proper video |
+| At or below the target bitrate, any codec | Video **copied** |
+| Up to 15% above the target, already in the target codec | Video **copied** |
+| Above that | **Encoded** to the target bitrate (VBR) |
+| Unknown bitrate | **Encoded** at constant quality (QP or CRF) |
+| GIF, APNG or animated WebP | **Encoded** at constant quality, or to the target bitrate if above it |
 
-The target codec is determined per-file: H.264 sources stay H.264, HEVC sources stay HEVC, and everything else (MPEG-2, VP9, etc.) converts to HEVC. With Preserve AV1 enabled, AV1 sources stay AV1. With Compatibility Mode, everything becomes H.264/MP4.
+The target codec follows the source: H.264 stays H.264, HEVC stays HEVC, and other codecs (MPEG-2, VP9, etc.) become HEVC. With Preserve AV1, AV1 stays AV1. With Compatibility Mode, everything becomes H.264 in MP4, and a source that is not H.264 is always re-encoded. Converting HDR to SDR also re-encodes.
 
-Files within 15% above the threshold that are already in the target codec are also copied rather than re-encoded, to avoid wasting time on marginal gains.
-
-If an encode makes the file meaningfully bigger than it was (accounting for container overhead), the app throws away the encode and copies the original into the new container instead. Small size increases from container format differences are tolerated.
+An encode larger than its source by more than the expected container overhead is discarded, and the source is remuxed into the new container.
 
 ### Dolby Vision and HDR10+
 
@@ -229,28 +229,28 @@ The bitstream is read from disk in a stream, so memory use grows with the number
 
 ### Precision mode
 
-One checkbox for the best quality the app can produce. It picks the smartest encoding strategy based on how much RAM your system has:
+The checkbox selects software encoding with CRF. The method depends on system RAM:
 
 | Your RAM | What it does |
 |----------|-------------|
-| 16GB or more | Looks 250 frames ahead to plan bitrate (single pass) |
-| 8-16GB | Looks 120 frames ahead to plan bitrate (single pass) |
-| Under 8GB | Scans the whole file first, then encodes (two passes) |
+| 16 GB or more | 250-frame lookahead, one pass |
+| 8-16 GB | 120-frame lookahead, one pass |
+| Under 8 GB | Two passes |
 
-Before starting the full encode, it tests a few short clips to make sure the result won't end up bigger than the original. If it would, the app switches to a safer mode automatically.
+For files of 2 minutes or more, three 10-second test encodes run first. If the estimate exceeds the source bitrate, the app switches to QP.
 
 ### Who HISTV is for
 
-People with a pile of video files at different sizes and formats who want to shrink the big ones without fiddling with every file individually. Set the target, add the files, walk away.
+People with many video files of mixed sizes and formats who want to shrink the large ones without setting up each file.
 
 ### How HISTV compares to other tools
 <details>
 
-**vs. HandBrake** - HandBrake is built for tweaking every file individually. HISTV is built for doing a whole folder at once without thinking about it. It figures out per-file whether to shrink, copy, or re-encode. If you want fine control over every setting on every file, HandBrake is the better tool.
+**vs. HandBrake** - HISTV processes a whole folder and decides for each file whether to copy or encode. HandBrake is the better tool for control over every setting of every file.
 
 **vs. Tdarr** - Tdarr runs as a server with plugins, Docker, and a web dashboard. HISTV is an app you open, use, and close.
 
-**vs. writing your own ffmpeg script** - HISTV handles the parts that are annoying to script: figuring out what each file needs, picking the right encoder, falling back when hardware fails, prompting for overwrites, pausing/resuming, and cleaning up after itself.
+**vs. your own ffmpeg script** - HISTV handles per-file decisions, encoder choice, hardware fallback, overwrite prompts, pause and resume (GUI) and clean-up.
 
 </details>
 
@@ -328,6 +328,7 @@ People with a pile of video files at different sizes and formats who want to shr
 ├── cargo-sources.json          # Vendored crate sources for the Flatpak
 ├── rust-toolchain.toml
 ├── docs/                       # Plans and specs
+├── man/                        # histv-cli.1
 ├── screenshots/
 ├── THEMES.md                   # Theme creation guide
 ├── CLI-README.md               # CLI documentation
@@ -345,7 +346,7 @@ People with a pile of video files at different sizes and formats who want to shr
 
 ### Third-party software
 
-The **-full** builds bundle [FFmpeg](https://ffmpeg.org) n8.1.3 and [MP4Box](https://gpac.io) (GPAC). The bundled ffmpeg and ffprobe are HISTV's own static builds, compiled from unmodified upstream source with `--enable-gpl --enable-version3` and linked against GPL libraries (x264, x265), so they are distributed under the [GNU General Public Licence v3+](https://www.gnu.org/licenses/gpl-3.0.html). They also contain SVT-AV1, dav1d, zimg, Opus, libogg, libvorbis and LAME (LGPL v2+), plus libva, libdrm, zlib and libvpl on Linux; every component and its licence is listed in [THIRD-PARTY-LICENCES](THIRD-PARTY-LICENCES). MP4Box is licensed under the [GNU Lesser General Public Licence v2.1+](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
+The **-full** builds bundle [FFmpeg](https://ffmpeg.org) n8.1.3. [MP4Box](https://gpac.io) (GPAC) is not bundled; the app offers to download it when Dolby Vision packaging needs it. The bundled ffmpeg and ffprobe are HISTV's own static builds, compiled from unmodified upstream source with `--enable-gpl --enable-version3` and linked against GPL libraries (x264, x265), so they are distributed under the [GNU General Public Licence v3+](https://www.gnu.org/licenses/gpl-3.0.html). They also contain SVT-AV1, dav1d, zimg, Opus, libogg, libvorbis and LAME (LGPL v2+), plus libva, libdrm, zlib and libvpl on Linux; every component and its licence is listed in [THIRD-PARTY-LICENCES](THIRD-PARTY-LICENCES). MP4Box is licensed under the [GNU Lesser General Public Licence v2.1+](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
 
 The corresponding source is the upstream source at the versions pinned in [`build-ffmpeg.yml`](.github/workflows/build-ffmpeg.yml), which is also the build recipe. Each archive ships a `BUILDINFO.txt` with every source pin and the exact configure line, and the archives are published as the `ffmpeg-*` [releases](https://github.com/obelisk-complex/histv-universal/releases). We will also provide the source on request for three years from the date of each release - file an issue on this repo.
 

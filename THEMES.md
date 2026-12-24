@@ -1,6 +1,6 @@
 # Creating Themes
 
-Honey, I Shrunk The Vids supports custom themes via simple JSON files. You pick 6 colours and the app derives everything else - borders, washes, status colours, progress bars - automatically.
+Honey, I Shrunk The Vids supports custom themes via simple JSON files. You pick 6 colours; the app derives borders, washes, status colours and progress bars from them.
 
 ## Built-in Doublet themes
 
@@ -38,7 +38,7 @@ A theme file is a JSON object with a `name` and a `colors` object containing 6 c
 }
 ```
 
-That's all you need. Save it as a `.json` file in the `themes/` folder, restart the app, and it appears in the dropdown.
+Save it as a `.json` file in the `themes/` folder, restart the app, and it appears in the dropdown.
 
 ## What each colour controls
 
@@ -70,7 +70,7 @@ Light backgrounds work: the derivation flips direction when `background` is ligh
 
 ## Optional overrides
 
-Power users can override any derived value by adding extra keys to the `colors` object. The app derives a value only if the key is absent from your JSON.
+You can override any derived value by adding extra keys to the `colors` object. The app derives a value only if the key is absent from your JSON.
 
 ```json
 {

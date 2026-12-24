@@ -1,6 +1,6 @@
 # dv-compare
 
-Did the Dolby Vision data and the picture survive a transcode? One command answers it with numbers, so "is this output subtly damaged?" does not need an afternoon of hand analysis.
+Checks whether the Dolby Vision data and the picture survived a transcode, and reports the numbers.
 
 ```
 tools/dv-compare/run.sh compare INPUT OUTPUT [--mode copy|reencode] [options]
