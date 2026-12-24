@@ -92,7 +92,15 @@ function formatEstimatedSize(item, settings) {
   return est.approx ? '~' + formatted : formatted;
 }
 
+// Queue status names as shown on a row.
+function statusLabel(status) {
+  if (status === 'NotConverted') return 'Not converted';
+  if (status === 'MetadataLost') return 'Metadata lost';
+  return status || 'Pending';
+}
+
 module.exports = {
+  statusLabel,
   formatBytes,
   formatDuration,
   formatEta,

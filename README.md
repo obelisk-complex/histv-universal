@@ -193,6 +193,8 @@ When "Preserve HDR" is ticked, the app automatically detects Dolby Vision and HD
 
 All bitstream processing uses streaming I/O so memory usage stays bounded regardless of file size. If a DV/HDR10+ pipeline step fails, the app falls back to the next best option and logs why.
 
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, HDR10+ on a Dolby Vision file or with H.264 or AV1 output, and conversion to SDR. In "Replace source" mode nothing is replaced and the file shows as "Not converted". In the other modes the output is written with a warning, the file shows as "Metadata lost" and delete source keeps the original. A Dolby Vision profile 5 stream copy into MP4 is treated the same way, because its MP4 sample entry is not kept.
+
 ### Precision mode
 
 One checkbox for the best quality the app can produce. It picks the smartest encoding strategy based on how much RAM your system has:

@@ -28,6 +28,8 @@ pub struct ExtractedRpus {
     pub source_profile: u8,
     /// Whether profile conversion to 8.1 was applied.
     pub converted_to_81: bool,
+    /// Some RPUs could not be read or converted.
+    pub incomplete: bool,
 }
 
 /// Result of the full DV pipeline (inject + MP4Box packaging).
@@ -80,12 +82,14 @@ pub async fn extract_rpus(
 
     let mut rpu_payloads: Vec<Vec<u8>> = Vec::with_capacity(nalu_data.len());
     let mut conversion_applied = false;
+    let mut incomplete = false;
 
     for (i, nalu) in nalu_data.iter().enumerate() {
         match DoviRpu::parse_unspec62_nalu(nalu) {
             Ok(mut rpu) => {
                 if needs_conversion {
                     if let Err(e) = rpu.convert_with_mode(ConversionMode::To81) {
+                        incomplete = true;
                         if i == 0 {
                             sink.log(&format!("  DV: Profile conversion warning: {e}"));
                         }
@@ -97,6 +101,7 @@ pub async fn extract_rpus(
                 match rpu.write_hevc_unspec62_nalu() {
                     Ok(bytes) => rpu_payloads.push(bytes),
                     Err(e) => {
+                        incomplete = true;
                         if i == 0 {
                             sink.log(&format!("  DV: RPU write error at frame {i}: {e}"));
                         }
@@ -105,6 +110,7 @@ pub async fn extract_rpus(
                 }
             }
             Err(e) => {
+                incomplete = true;
                 if i == 0 {
                     sink.log(&format!("  DV: RPU parse error at frame {i}: {e}"));
                 }
@@ -126,6 +132,7 @@ pub async fn extract_rpus(
         rpus: rpu_payloads,
         source_profile: dovi_profile,
         converted_to_81: conversion_applied,
+        incomplete,
     })
 }
 

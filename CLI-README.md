@@ -93,6 +93,11 @@ When `--hdr` is active (the default for HDR sources), the CLI automatically pres
 | DV without MP4Box | None | Falls back to HDR10 base layer. Warning logged. |
 | HDR10 / HLG | None | Preserved as-is. |
 
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, HDR10+ on a Dolby Vision file or with H.264 or AV1 output, and conversion to SDR. A Dolby Vision profile 5 stream copy into MP4 is treated the same way, because its MP4 sample entry is not kept.
+
+- `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed.
+- `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
+
 The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
 
 ## Options
@@ -147,7 +152,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--output-mode <MODE>` | `folder` | `folder` (use --output), `beside` (subfolder next to each input), `replace` (swap the original) |
 | `--container <FMT>` | `auto` | `auto` (preserve source: MKV/MP4/MOV kept, others become MKV), `mkv`, `mp4` |
 | `--overwrite <POLICY>` | `ask` | What to do when output already exists: `ask`, `yes`, `skip` |
-| `--delete-source` | | Delete the original after a successful encode |
+| `--delete-source` | | Delete the original after a successful encode, except where [Dolby Vision or HDR10+ metadata was lost](#dolby-vision-and-hdr10) |
 
 </details>
 
