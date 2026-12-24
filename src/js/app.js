@@ -93,6 +93,13 @@
 
     // Status icons. All strokes use currentColor, so each glyph takes the
     // colour of the status badge it sits in.
+    // Mirrors statusLabel in lib.js, which carries the unit tests.
+    function statusLabel(status) {
+      if (status === 'NotConverted') return 'Not converted';
+      if (status === 'MetadataLost') return 'Metadata lost';
+      return status || 'Pending';
+    }
+
     const STATUS_ICONS = {
       pending: '',
       probing: '<svg aria-hidden="true" class="spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10" stroke-dasharray="31.4 31.4" stroke-linecap="round"/></svg>',
@@ -101,6 +108,8 @@
       failed: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 6l12 12M18 6L6 18"/></svg>',
       skipped: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 5l14 7-14 7V5z"/><line x1="19" y1="5" x2="19" y2="19"/></svg>',
       cancelled: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+      notconverted: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+      metadatalost: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>'
 	};
 	
 	// Flatpak mode restrictions removed — with --filesystem=host, all
@@ -918,7 +927,7 @@
               iconSpan.innerHTML = icon;
               badge.appendChild(iconSpan);
             }
-            badge.appendChild(document.createTextNode(item.status || 'Pending'));
+            badge.appendChild(document.createTextNode(statusLabel(item.status)));
             tr.dataset.status = statusLower;
           }
         }
@@ -1024,7 +1033,7 @@
           iconSpan.innerHTML = icon;
           badge.appendChild(iconSpan);
         }
-        badge.appendChild(document.createTextNode(item.status || 'Pending'));
+        badge.appendChild(document.createTextNode(statusLabel(item.status)));
         tdStatus.appendChild(badge);
         tr.appendChild(tdStatus);
         fragment.appendChild(tr);
@@ -2304,12 +2313,12 @@
         const hasSelection = selectedRows.size > 0;
         const hasTerminal = queueData.some(i => {
           const s = (i.status || '').toLowerCase();
-          return s === 'done' || s === 'failed' || s === 'skipped' || s === 'cancelled';
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost'].includes(s);
         });
         const selectedHasTerminal = hasSelection && Array.from(selectedRows).some(idx => {
           if (idx >= queueData.length) return false;
           const s = (queueData[idx].status || '').toLowerCase();
-          return s === 'done' || s === 'failed' || s === 'skipped' || s === 'cancelled';
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost'].includes(s);
         });
 
         const setCtxState = (id, disabled) => {
@@ -3123,7 +3132,7 @@
               iconSpan.innerHTML = icon;
               badge.appendChild(iconSpan);
             }
-            badge.appendChild(document.createTextNode(status || 'Pending'));
+            badge.appendChild(document.createTextNode(statusLabel(status)));
             tr.dataset.status = statusLower;
           }
         } else {

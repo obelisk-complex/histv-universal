@@ -30,12 +30,17 @@ pub struct ExtractedRpus {
     pub converted_to_81: bool,
     /// Base-layer compatibility id of the source (8.1 PQ, 8.2 SDR, 8.4 HLG).
     pub source_compat: Option<u8>,
+    /// Some RPUs were not read, converted or matched to their pictures.
+    pub incomplete: bool,
 }
 
 /// Result of the full DV pipeline (inject + MP4Box packaging).
 pub struct DoviPipelineResult {
     pub output_path: PathBuf,
     pub success: bool,
+    /// RPUs were injected in decode order without a check against the
+    /// pictures.
+    pub order_unverified: bool,
     pub message: String,
 }
 
@@ -81,12 +86,14 @@ pub async fn extract_rpus(
 
     let mut rpu_payloads: Vec<Vec<u8>> = Vec::with_capacity(nalu_data.len());
     let mut conversion_applied = false;
+    let mut incomplete = false;
 
     for (i, nalu) in nalu_data.iter().enumerate() {
         match DoviRpu::parse_unspec62_nalu(nalu) {
             Ok(mut rpu) => {
                 if needs_conversion {
                     if let Err(e) = rpu.convert_with_mode(ConversionMode::To81) {
+                        incomplete = true;
                         if i == 0 {
                             sink.log(&format!("  DV: Profile conversion warning: {e}"));
                         }
@@ -98,6 +105,7 @@ pub async fn extract_rpus(
                 match rpu.write_hevc_unspec62_nalu() {
                     Ok(bytes) => rpu_payloads.push(bytes),
                     Err(e) => {
+                        incomplete = true;
                         if i == 0 {
                             sink.log(&format!("  DV: RPU write error at frame {i}: {e}"));
                         }
@@ -106,6 +114,7 @@ pub async fn extract_rpus(
                 }
             }
             Err(e) => {
+                incomplete = true;
                 if i == 0 {
                     sink.log(&format!("  DV: RPU parse error at frame {i}: {e}"));
                 }
@@ -116,6 +125,7 @@ pub async fn extract_rpus(
 
     let rpu_payloads = match source_order {
         Ok(order) => hevc_utils::decode_to_display(rpu_payloads, &order).unwrap_or_else(|p| {
+            incomplete = true;
             sink.log(&format!(
                 "  DV: Warning: {} RPUs for {} pictures - keeping decode order",
                 p.len(),
@@ -124,6 +134,7 @@ pub async fn extract_rpus(
             p
         }),
         Err(e) => {
+            incomplete = true;
             sink.log(&format!(
                 "  DV: Warning: could not read picture order ({e}) - keeping decode order"
             ));
@@ -145,6 +156,7 @@ pub async fn extract_rpus(
         source_profile: dovi_profile,
         converted_to_81: conversion_applied,
         source_compat: dovi_bl_compat_id,
+        incomplete,
     })
 }
 
@@ -211,6 +223,7 @@ pub async fn inject_and_package(
             None
         }
     };
+    let order_unverified = output_order.is_none();
     let output_order = output_order.as_deref();
 
     // Step 2: Stream through encoded bitstream, inject RPU NALUs
@@ -358,6 +371,7 @@ pub async fn inject_and_package(
         return Ok(DoviPipelineResult {
             output_path: final_mp4_path.to_path_buf(),
             success: false,
+            order_unverified,
             message: msg,
         });
     }
@@ -371,6 +385,7 @@ pub async fn inject_and_package(
     Ok(DoviPipelineResult {
         output_path: final_mp4_path.to_path_buf(),
         success: true,
+        order_unverified,
         message: format!("Dolby Vision preserved ({})", dv_profile_str),
     })
 }

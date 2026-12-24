@@ -102,6 +102,11 @@ Unless `--no-hdr` is given, the CLI keeps Dolby Vision and HDR10+ metadata throu
 | HDR10+, H.264 or AV1 output | None | Static HDR10 only. |
 | HDR10 / HLG | None | Preserved as-is. |
 
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, an encoder or codec that cannot carry the metadata, and `--no-hdr` or `--compat`. A stream copy keeps the metadata and is not affected.
+
+- `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed (exit code 1).
+- `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
+
 On Linux, a VAAPI encoder is replaced by libx265 for Dolby Vision. See the [main README](README.md#dolby-vision-and-hdr10) for the full routing table.
 
 The plan table shows each file's source size, estimated output size, resolution, HDR type (DV5, DV7, DV8, HDR10+, HDR10, HLG, SDR), source bitrate and target bitrate. Below it, warnings list files that will lose Dolby Vision or HDR10+ metadata.
@@ -165,7 +170,7 @@ With `--compat`, audio is always AAC. Each track the choice could not apply to i
 | `--output-mode <MODE>` | `folder` | `folder` (use `--output`), `beside` (an `output` folder next to each source; a folder search skips a file there that has the same name, extension aside, as a video beside the folder), `replace` (swap the source) |
 | `--container <FMT>` | `auto` | `auto` (MP4 for .mp4 and .m4v sources, MKV for the rest), `mkv`, `mp4`. MP4 keeps text subtitles only. |
 | `--overwrite <POLICY>` | `ask` | When another file is at the output path: `ask`, `yes`, `skip`. A file that appears there during an encode is left alone |
-| `--delete-source` | | Delete each source after a successful encode |
+| `--delete-source` | | Delete each source after a successful encode, except where [Dolby Vision or HDR10+ metadata was lost](#dolby-vision-and-hdr10) |
 
 When the output folder is inside a folder you named as an input, or contains one, a file already in the output folder is never replaced, whatever `--overwrite` says: it may be an original. This includes the default `./output` when you encode `.`, and `beside` mode on a folder, so to encode a file again, move or rename the earlier encode or use an output folder outside your inputs.
 

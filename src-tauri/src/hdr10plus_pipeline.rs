@@ -29,6 +29,8 @@ pub struct ExtractedHdr10Plus {
     pub metadata: Vec<Hdr10PlusMetadata>,
     /// Number of raw payloads that failed to encode (logged at extraction time).
     pub encode_failures: usize,
+    /// The metadata could not be put into picture order.
+    pub order_unverified: bool,
 }
 
 /// Result of HDR10+ injection.
@@ -109,8 +111,10 @@ pub async fn extract_hdr10plus(
         return Err("No HDR10+ metadata found in bitstream".to_string());
     }
 
+    let mut order_unverified = false;
     let metadata = match source_order {
         Ok(order) => hevc_utils::decode_to_display(parsed, &order).unwrap_or_else(|p| {
+            order_unverified = true;
             sink.log(&format!(
                 "  HDR10+: Warning: {} metadata frames for {} pictures - keeping decode order",
                 p.len(),
@@ -119,6 +123,7 @@ pub async fn extract_hdr10plus(
             p
         }),
         Err(e) => {
+            order_unverified = true;
             sink.log(&format!(
                 "  HDR10+: Warning: could not read picture order ({e}) - keeping decode order"
             ));
@@ -150,6 +155,7 @@ pub async fn extract_hdr10plus(
         sei_nalus,
         metadata,
         encode_failures,
+        order_unverified,
     })
 }
 

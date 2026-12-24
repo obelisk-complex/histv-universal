@@ -589,6 +589,7 @@ mod gui_commands {
             preserve_hdr: settings.pix_fmt == "p010le",
         };
         let mut warnings = encoder::preflight_scan(&q, &encoders, out);
+        encoder::mark_kept_originals(&mut warnings, &q, out, &settings);
         warnings.extend(encoder::sidecar_preflight(&q, &settings, &encoders));
         Ok(warnings)
     }

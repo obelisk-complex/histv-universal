@@ -21,6 +21,12 @@ pub enum QueueItemStatus {
     Failed,
     Skipped,
     Cancelled,
+    /// Replace mode: the output would not keep the source's Dolby Vision or
+    /// HDR10+ metadata, so nothing was replaced.
+    NotConverted,
+    /// The output was written without all of the source's Dolby Vision or
+    /// HDR10+ metadata. The source is kept.
+    MetadataLost,
 }
 
 impl std::fmt::Display for QueueItemStatus {
@@ -33,6 +39,8 @@ impl std::fmt::Display for QueueItemStatus {
             Self::Failed => write!(f, "Failed"),
             Self::Skipped => write!(f, "Skipped"),
             Self::Cancelled => write!(f, "Cancelled"),
+            Self::NotConverted => write!(f, "NotConverted"),
+            Self::MetadataLost => write!(f, "MetadataLost"),
         }
     }
 }
@@ -328,7 +336,9 @@ pub fn requeue_items(queue: &mut [QueueItem], indices: &[usize]) {
                 QueueItemStatus::Done
                 | QueueItemStatus::Failed
                 | QueueItemStatus::Skipped
-                | QueueItemStatus::Cancelled => {
+                | QueueItemStatus::Cancelled
+                | QueueItemStatus::NotConverted
+                | QueueItemStatus::MetadataLost => {
                     queue[idx].status = QueueItemStatus::Pending;
                 }
                 _ => {}
@@ -344,7 +354,9 @@ pub fn requeue_all(queue: &mut [QueueItem]) {
             QueueItemStatus::Done
             | QueueItemStatus::Failed
             | QueueItemStatus::Skipped
-            | QueueItemStatus::Cancelled => {
+            | QueueItemStatus::Cancelled
+            | QueueItemStatus::NotConverted
+            | QueueItemStatus::MetadataLost => {
                 item.status = QueueItemStatus::Pending;
             }
             _ => {}
