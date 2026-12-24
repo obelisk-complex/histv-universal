@@ -348,6 +348,35 @@ fn run_repair_tags(
     );
 }
 
+/// The settings the plan is worked out from.
+fn decision_settings(args: &cli::CliArgs) -> encoder::BatchSettings {
+    encoder::BatchSettings {
+        compatibility_mode: args.compat,
+        preserve_av1: args.preserve_av1,
+        precision_mode: args.precision_mode,
+        output_folder: String::new(),
+        output_mode: String::new(),
+        threshold: args.bitrate,
+        qp_i: args.qp_i,
+        qp_p: args.qp_p,
+        crf_val: args.crf,
+        rate_control_mode: args.rc.to_string().to_uppercase(),
+        pix_fmt: String::new(),
+        delete_source: false,
+        save_log: false,
+        post_command: None,
+        peak_multiplier: args.peak_multiplier,
+        threads: 0,
+        low_priority: false,
+        force_local: false,
+        video_encoder: batch_video_encoder(args),
+        codec_family: args.codec.to_string(),
+        audio_encoder: args.audio.to_string(),
+        audio_cap: args.audio_cap,
+        output_container: args.container.to_string(),
+    }
+}
+
 /// Compute encoding decisions for a set of pending queue items.
 /// Shared between `print_dry_run_plan` and `run_batch` (for live display init).
 fn compute_decisions(
@@ -356,6 +385,7 @@ fn compute_decisions(
     detected_encoders: &[EncoderInfo],
 ) -> Vec<EncodeDecision> {
     let rate_control_mode = args.rc.to_string().to_uppercase();
+    let settings = decision_settings(args);
     items
         .iter()
         .map(|item| {
@@ -366,31 +396,7 @@ fn compute_decisions(
             let resolved = encoder::resolve_file_settings(
                 &item.probe.video_codec,
                 &source_ext,
-                &encoder::BatchSettings {
-                    compatibility_mode: args.compat,
-                    preserve_av1: args.preserve_av1,
-                    precision_mode: args.precision_mode,
-                    output_folder: String::new(),
-                    output_mode: String::new(),
-                    threshold: args.bitrate,
-                    qp_i: args.qp_i,
-                    qp_p: args.qp_p,
-                    crf_val: args.crf,
-                    rate_control_mode: rate_control_mode.clone(),
-                    pix_fmt: String::new(),
-                    delete_source: false,
-                    save_log: false,
-                    post_command: None,
-                    peak_multiplier: args.peak_multiplier,
-                    threads: 0,
-                    low_priority: false,
-                    force_local: false,
-                    video_encoder: batch_video_encoder(args),
-                    codec_family: args.codec.to_string(),
-                    audio_encoder: args.audio.to_string(),
-                    audio_cap: args.audio_cap,
-                    output_container: args.container.to_string(),
-                },
+                &settings,
                 detected_encoders,
             );
             let rc = encoder::RateControlParams {
@@ -413,6 +419,34 @@ fn compute_decisions(
                 decision
             }
         })
+        .collect()
+}
+
+/// Replace-mode files in the plan whose extension will change while sidecar
+/// files sit beside them.
+fn sidecar_warning_lines(
+    items: &[&QueueItem],
+    args: &cli::CliArgs,
+    detected_encoders: &[EncoderInfo],
+) -> Vec<String> {
+    if !matches!(args.output_mode, cli::OutputMode::Replace) {
+        return Vec::new();
+    }
+    let settings = decision_settings(args);
+    items
+        .iter()
+        .filter_map(|item| {
+            let ext = encoder::resolve_output_ext(
+                &item.full_path,
+                &item.probe.video_codec,
+                item.probe.dovi_profile,
+                &settings,
+                !args.no_hdr,
+                detected_encoders,
+            );
+            histv_lib::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
+        })
+        .map(|change| format!("WARNING: {}", change.warning()))
         .collect()
 }
 
@@ -568,6 +602,10 @@ fn print_dry_run_plan(
             "         {} on remote mount (will stage locally)",
             remote_count
         );
+    }
+
+    for line in sidecar_warning_lines(&probed_items, args, detected_encoders) {
+        eprintln!("         {line}");
     }
 
     // DV/HDR10+ pre-flight warnings
@@ -1389,6 +1427,44 @@ mod tests {
                 is_hardware: false,
             },
         ]
+    }
+
+    #[test]
+    fn dry_run_warns_about_sidecars_only_in_replace_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        for n in ["a.mkv", "a.nfo"] {
+            std::fs::write(dir.path().join(n), b"x").unwrap();
+        }
+        let item = make_item(
+            &dir.path().join("a.mkv").to_string_lossy(),
+            "h264",
+            20.0,
+            60.0,
+            1000,
+        );
+        let lines = |argv: &[&str]| {
+            sidecar_warning_lines(
+                &[&item],
+                &cli::CliArgs::parse_from(argv),
+                &default_encoders(),
+            )
+        };
+        let w = lines(&[
+            "histv-cli",
+            "--output-mode",
+            "replace",
+            "--container",
+            "mp4",
+            "a.mkv",
+        ]);
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].starts_with("WARNING: a.mkv: extension changes mkv → mp4."),
+            "{}",
+            w[0]
+        );
+        assert!(lines(&["histv-cli", "--container", "mp4", "a.mkv"]).is_empty());
+        assert!(lines(&["histv-cli", "--output-mode", "replace", "a.mkv"]).is_empty());
     }
 
     // ── truncate_filename ──────────────────────────────────────
