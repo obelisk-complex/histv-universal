@@ -555,6 +555,7 @@ mod tests {
             codec: "eac3".into(),
             bitrate_kbps: 640,
             channels: 2,
+            channel_layout: String::new(),
         }];
         let decision = EncodeDecision::Vbr {
             target_bps: 4_000_000,

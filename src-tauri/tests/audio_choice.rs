@@ -266,3 +266,33 @@ fn compat_mode_uses_aac_and_says_the_choice_was_not_used() {
     assert_eq!(got, want(&[("aac", 2)]), "{log}");
     assert!(log.contains("--audio copy"), "{log}");
 }
+
+/// Six-channel layouts with a back centre or front centres, which AC3 and
+/// EAC3 lack: ffmpeg alone would write 5.0, one channel short.
+const NO_AC3_LAYOUT: [&str; 3] = ["6.0", "6.0(front)", "hexagonal"];
+
+#[test]
+fn a_layout_ac3_lacks_loses_no_channel_without_a_note() {
+    for codec in ["ac3", "eac3"] {
+        for (i, layout) in NO_AC3_LAYOUT.iter().enumerate() {
+            let src = dir(&format!("layout-{codec}-{i}")).join("in.mkv");
+            sample(&src, &[("flac", layout, 0)]);
+            // MKV can keep the track.
+            let (got, log) = encode(&src, codec, "mkv", false);
+            assert_eq!(got, want(&[("flac", 6)]), "{layout}: {log}");
+            assert!(log.contains("NOTE: Audio 0"), "{layout}: {log}");
+            // MP4 cannot: all six are mixed into 5.1.
+            let (got, log) = encode(&src, codec, "mp4", false);
+            assert_eq!(got, want(&[(codec, 6)]), "{layout}: {log}");
+            assert!(log.contains("downmixing to 5.1"), "{layout}: {log}");
+        }
+    }
+}
+
+#[test]
+fn copy_of_pcm_matroska_has_no_tag_for_becomes_flac() {
+    let src = dir("f32be").join("in.mov");
+    sample(&src, &[("pcm_f32be", "stereo", 0)]);
+    let (got, log) = encode(&src, "copy", "mkv", false);
+    assert_eq!(got, want(&[("flac", 2)]), "{log}");
+}

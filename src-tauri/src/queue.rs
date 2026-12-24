@@ -59,6 +59,9 @@ pub struct AudioStreamInfo {
     /// 0 when ffprobe does not report it.
     #[serde(default)]
     pub channels: u32,
+    /// ffprobe's name, e.g. "5.1(side)"; empty when it does not report one.
+    #[serde(default)]
+    pub channel_layout: String,
 }
 
 /// Batch control state, shared between the UI thread and the encoding task.

@@ -148,8 +148,8 @@ The plan table shows each file's source size, estimated output size, resolution,
 | `--audio-cap <KBPS>` | `640` | Highest audio bitrate per track. `--audio copy` ignores it. |
 
 - `auto`: tracks at or below the cap are copied. Tracks above it are re-encoded in the same codec at the cap. Codecs with no ffmpeg encoder (DTS, TrueHD), and codecs MP4 cannot hold, become EAC3.
-- `copy`: every track is copied. In MP4, a track MP4 cannot hold becomes EAC3 at the cap. In MKV, Blu-ray and DVD PCM become FLAC (lossless).
-- `ac3`, `eac3`: a track already in that codec, at or below the cap, is copied. Others are converted at their own bitrate, at least 192 kbps (448 kbps above stereo), never above the cap (AC3 stops at 640 kbps). A track of unknown bitrate is converted at the cap. These codecs stop at 5.1: a track with more channels keeps its original codec; if the container cannot hold that, it becomes FLAC in MKV or a 5.1 downmix in MP4.
+- `copy`: every track is copied. In MP4, a track MP4 cannot hold becomes EAC3 at the cap. In MKV, Blu-ray, DVD and other PCM that MKV cannot hold becomes FLAC (at most 24 bits).
+- `ac3`, `eac3`: a track already in that codec, at or below the cap, is copied. Others are converted at their own bitrate, at least 192 kbps (448 kbps above stereo), never above the cap (AC3 stops at 640 kbps). A track of unknown bitrate is converted at the cap. These codecs stop at 5.1 and lack some layouts (6.0, 6.0(front), hexagonal): a track they cannot carry in full keeps its original codec; if the container cannot hold that, it becomes FLAC in MKV or a 5.1 downmix in MP4.
 - `aac`: every track that is not AAC at or below the cap becomes AAC.
 
 With `--compat`, audio is always AAC. Each track the choice could not apply to is noted in the log and in the `--dry-run` plan. A track with an unrecognised codec is left out of the output, whatever the choice.

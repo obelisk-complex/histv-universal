@@ -278,6 +278,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                         .as_u64()
                         .and_then(|v| u32::try_from(v).ok())
                         .unwrap_or(0),
+                    channel_layout: s["channel_layout"].as_str().unwrap_or("").to_string(),
                 });
                 audio_index += 1;
             }

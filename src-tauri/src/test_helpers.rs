@@ -294,6 +294,7 @@ pub fn synthetic_probe(
             codec: "aac".to_string(),
             bitrate_kbps: 128,
             channels: 2,
+            channel_layout: String::new(),
         }],
         duration_secs,
         dovi_profile: None,

@@ -38,6 +38,20 @@ pub fn resolve_staging_dir(local_tmp: Option<&Path>) -> PathBuf {
     }
 }
 
+/// The subfolder of the staging folder that this process copies into.
+fn run_folder() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| crate::output_install::unique_name(crate::output_install::STAGING_DIR))
+}
+
+/// Remove a staged copy, and its run folder once that is empty.
+fn remove_staged(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Manages staging a single file: copy-in, path rewriting, and cleanup.
 ///
 /// Create one per file that needs staging. The staged copy is automatically
@@ -94,12 +108,18 @@ impl StagingContext {
             .unwrap_or_default()
             .to_string_lossy();
         let staged_name = format!("{}_{}", queue_index, file_name);
-        let mut staged_path = staging_dir.join(&staged_name);
-        // The folder may be one the user keeps files in (--local-tmp): never
-        // overwrite, and later delete, what is already there.
-        if staged_path.exists() {
-            staged_path = staging_dir.join(crate::output_install::unique_name(&staged_name));
+        // A subfolder of this run's own: the staging folder may hold the
+        // user's files (--local-tmp) or another run's copies, and the copy
+        // must keep its name, which the output name and container come from.
+        let dir = staging_dir.join(run_folder());
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+            sink.log(&format!(
+                "  WARNING: Could not create staging directory '{}': {e} - encoding in-place",
+                dir.display()
+            ));
+            return None;
         }
+        let staged_path = dir.join(staged_name);
 
         // Copy the file using async I/O to avoid blocking the runtime
         let size_str = crate::disk_monitor::format_bytes(source_size);
@@ -124,7 +144,7 @@ impl StagingContext {
                     "  WARNING: Staging failed: {e} - encoding in-place"
                 ));
                 // Clean up partial copy
-                let _ = tokio::fs::remove_file(&staged_path).await;
+                remove_staged(&staged_path);
                 None
             }
         }
@@ -138,7 +158,7 @@ impl StagingContext {
     /// Explicitly clean up the staged file and log the action.
     pub fn cleanup(&mut self, sink: &dyn EventSink) {
         if self.created {
-            let _ = std::fs::remove_file(&self.staged_path);
+            remove_staged(&self.staged_path);
             self.created = false;
             sink.log("  Cleaned up staged input");
         }
@@ -150,7 +170,7 @@ impl StagingContext {
 impl Drop for StagingContext {
     fn drop(&mut self) {
         if self.created {
-            let _ = std::fs::remove_file(&self.staged_path);
+            remove_staged(&self.staged_path);
             self.created = false;
         }
     }

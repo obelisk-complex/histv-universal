@@ -214,6 +214,7 @@ fn source(path: &Path) -> QueueItem {
                 codec: "aac".into(),
                 bitrate_kbps: 128,
                 channels: 2,
+                channel_layout: String::new(),
             }],
             duration_secs: 1.0,
             dovi_profile: None,
@@ -914,7 +915,11 @@ fn staged_copies_go_to_the_local_tmp_folder() {
     assert_eq!(done, 1, "{log}");
     let written = std::fs::read_to_string(out.join("STUBSRC.mkv")).unwrap();
     let staged_input = Path::new(written.strip_prefix("ENCODED:").unwrap());
-    assert_eq!(staged_input.parent(), Some(local_tmp.as_path()), "{log}");
+    assert_eq!(
+        staged_input.parent().and_then(Path::parent),
+        Some(local_tmp.as_path()),
+        "{log}"
+    );
     assert_eq!(names(&local_tmp), ["0_STUBSRC.mkv"], "{log}");
     assert_eq!(
         std::fs::read(local_tmp.join("0_STUBSRC.mkv")).unwrap(),

@@ -123,3 +123,29 @@ async fn stage_file_drop_cleans_up() {
         "Drop guard should clean up staged file"
     );
 }
+
+/// The staged copy keeps the source's name (the output container and name
+/// come from it), in a subfolder of this run's own, so nothing already in
+/// the staging folder is touched.
+#[tokio::test]
+async fn stage_file_keeps_the_name_and_leaves_existing_files_alone() {
+    let sink = NoopSink;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("a.mp4");
+    std::fs::write(&source, b"source").unwrap();
+    let staging_dir = tmp.path().join("staging");
+    std::fs::create_dir(&staging_dir).unwrap();
+    std::fs::write(staging_dir.join("0_a.mp4"), b"mine").unwrap();
+
+    let mut ctx = histv_lib::staging::StagingContext::stage_file(&source, &staging_dir, 0, &sink)
+        .await
+        .unwrap();
+    let staged = ctx.local_path().to_path_buf();
+    assert_eq!(staged.file_name().unwrap(), "0_a.mp4");
+    let run_dir = staged.parent().unwrap();
+    assert_eq!(run_dir.parent().unwrap(), staging_dir);
+
+    ctx.cleanup(&sink);
+    assert!(!run_dir.exists(), "the emptied run folder is removed");
+    assert_eq!(std::fs::read(staging_dir.join("0_a.mp4")).unwrap(), b"mine");
+}
