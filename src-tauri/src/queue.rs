@@ -45,6 +45,10 @@ pub struct QueueItem {
     pub base_name: String,
     pub status: QueueItemStatus,
     pub source_bytes: u64,
+    /// The named folder a scan found this file under; `None` for a file named
+    /// directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_root: Option<String>,
     #[serde(flatten)]
     pub probe: ProbeResult,
 }
@@ -97,12 +101,14 @@ fn is_supported_extension(path: &str) -> bool {
 
 /// Iteratively collect supported files from a list of paths (files and folders).
 /// Uses a VecDeque work queue instead of recursive allocation (#13).
-fn collect_files(paths: &[String]) -> Vec<String> {
+fn collect_files(paths: &[String]) -> Vec<(String, Option<String>)> {
     let mut result = Vec::new();
-    let mut work: VecDeque<std::path::PathBuf> =
-        paths.iter().map(std::path::PathBuf::from).collect();
+    let mut work: VecDeque<(std::path::PathBuf, Option<String>)> = paths
+        .iter()
+        .map(|p| (std::path::PathBuf::from(p), None))
+        .collect();
 
-    while let Some(path) = work.pop_front() {
+    while let Some((path, root)) = work.pop_front() {
         if path.is_dir() {
             if let Ok(entries) = std::fs::read_dir(&path) {
                 for entry in entries.flatten() {
@@ -110,7 +116,9 @@ fn collect_files(paths: &[String]) -> Vec<String> {
                     // most platforms - critical on network mounts where each
                     // stat is a round-trip.
                     match entry.file_type() {
-                        Ok(ft) if ft.is_dir() => work.push_back(entry.path()),
+                        Ok(ft) if ft.is_dir() => {
+                            work.push_back((entry.path(), Some(scan_root_of(&root, &path))))
+                        }
                         Ok(ft) if ft.is_file() => {
                             let p = entry.path();
                             // Reject non-UTF-8 paths on Unix rather than
@@ -121,7 +129,7 @@ fn collect_files(paths: &[String]) -> Vec<String> {
                             }
                             let path_str = p.to_string_lossy().to_string();
                             if is_supported_extension(&path_str) {
-                                result.push(path_str);
+                                result.push((path_str, Some(scan_root_of(&root, &path))));
                             }
                         }
                         _ => {}
@@ -137,11 +145,17 @@ fn collect_files(paths: &[String]) -> Vec<String> {
             }
             let path_str = path.to_string_lossy().to_string();
             if is_supported_extension(&path_str) {
-                result.push(path_str);
+                result.push((path_str, root));
             }
         }
     }
     result
+}
+
+/// The named folder a scan of `dir` belongs to.
+fn scan_root_of(root: &Option<String>, dir: &Path) -> String {
+    root.clone()
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned())
 }
 
 /// Add files/folders to the queue, filtering by extension and deduplicating.
@@ -154,7 +168,7 @@ pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddRe
     let existing: HashSet<String> = queue.iter().map(|item| item.full_path.clone()).collect();
     let start_index = queue.len();
 
-    for file_path in files {
+    for (file_path, scan_root) in files {
         if existing.contains(&file_path) {
             continue;
         }
@@ -179,6 +193,7 @@ pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddRe
             base_name,
             status: QueueItemStatus::Pending,
             source_bytes,
+            scan_root,
             probe: ProbeResult::default(),
         };
         queue.push(item);
@@ -263,6 +278,7 @@ mod tests {
 
     fn make_item(name: &str, status: QueueItemStatus) -> QueueItem {
         QueueItem {
+            scan_root: None,
             full_path: format!("/tmp/{name}"),
             file_name: name.to_string(),
             base_name: name.to_string(),

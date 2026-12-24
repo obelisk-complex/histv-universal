@@ -1012,6 +1012,10 @@ async fn handle_post_encode(
     item_full_path: &str,
     is_image_source: bool,
     is_replace_mode: bool,
+    // The wave loop copies this output to its destination afterwards.
+    deliver_later: bool,
+    input_staged: bool,
+    dest_existed: bool,
     item_duration_secs: f64,
     final_frame_count: Option<u64>,
     #[cfg(feature = "dovi")] extracted_rpus: &Option<dovi_pipeline::ExtractedRpus>,
@@ -1197,7 +1201,7 @@ async fn handle_post_encode(
                     sink.log(&format!(
                         "  Remuxed source to {} → {}",
                         ext.to_uppercase(),
-                        output_str
+                        final_output_str
                     ));
                     write_log(log_writer, &format!("  Remuxed to {}", ext.to_uppercase()));
                 }
@@ -1217,21 +1221,6 @@ async fn handle_post_encode(
                     return false;
                 }
             }
-        } else {
-            sink.log(&format!(
-                "  Done → {} ({:.1}MB from {:.1}MB)",
-                final_output_str,
-                dst_size as f64 / 1_000_000.0,
-                src_size as f64 / 1_000_000.0,
-            ));
-            write_log(
-                log_writer,
-                &format!(
-                    "  Done: {:.1}MB from {:.1}MB",
-                    dst_size as f64 / 1_000_000.0,
-                    src_size as f64 / 1_000_000.0,
-                ),
-            );
         }
 
         // Patch stale MKV stream statistics tags with the actual values.
@@ -1275,44 +1264,96 @@ async fn handle_post_encode(
             }
         }
 
-        // Replace mode: safely swap source with encoded output.
-        // Rename source to .bak first so we can recover if the final
-        // rename fails (avoids TOCTOU data loss).
-        if is_replace_mode && temp_output_file.exists() {
-            let backup = std::path::PathBuf::from(format!("{}.histv-bak", item_full_path));
-            let source_backed_up = match std::fs::rename(item_full_path, &backup) {
-                Ok(_) => true,
-                Err(e) => {
-                    let warn = format!("  WARNING: Could not back up source for replacement: {e}");
-                    sink.log(&warn);
-                    write_log(log_writer, &warn);
-                    false
-                }
-            };
-            // Rename temp to final
-            if temp_output_file != output_file {
-                if let Err(e) = std::fs::rename(temp_output_file, output_file) {
-                    let warn = format!("  WARNING: Could not rename temp to final path: {e}");
-                    sink.log(&warn);
-                    write_log(log_writer, &warn);
-                    // Restore the backup so the source is not lost
-                    if source_backed_up {
-                        let _ = std::fs::rename(&backup, item_full_path);
-                    }
-                } else {
-                    // Success — remove the backup
-                    if source_backed_up {
-                        let _ = std::fs::remove_file(&backup);
-                    }
-                    let msg = format!("  Replaced source → {}", final_output_str);
+        let fail = |queue: &mut [QueueItem],
+                    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+                    msg: String| {
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::Failed;
+            sink.queue_item_updated(idx, "Failed");
+            false
+        };
+        let kept = format!("The encoded file is kept at {}", temp_output_file.display());
+        let done = format!(
+            "{:.1}MB from {:.1}MB",
+            std::fs::metadata(temp_output_file)
+                .map(|m| m.len())
+                .unwrap_or(0) as f64
+                / 1_000_000.0,
+            std::fs::metadata(item_full_path)
+                .map(|m| m.len())
+                .unwrap_or(0) as f64
+                / 1_000_000.0,
+        );
+
+        if let Err(e) = crate::output_install::check_still_absent(output_file, dest_existed) {
+            return fail(queue, log_writer, format!("  ERROR: {e}. {kept}"));
+        }
+
+        // Replace mode on the source itself: set the source aside first, so
+        // it can be put back if the encode cannot be moved into place.
+        let source = std::path::Path::new(item_full_path);
+        let backup =
+            (is_replace_mode && !deliver_later).then(|| crate::output_install::backup_path(source));
+        let backup = backup.filter(|b| match std::fs::rename(source, b) {
+            Ok(_) => true,
+            Err(e) => {
+                let warn = format!("  WARNING: Could not back up source for replacement: {e}");
+                sink.log(&warn);
+                write_log(log_writer, &warn);
+                false
+            }
+        });
+
+        if let Err(e) = std::fs::rename(temp_output_file, output_file) {
+            if let Some(ref b) = backup {
+                if let Err(re) = std::fs::rename(b, source) {
+                    let msg = format!(
+                        "  ERROR: Could not put the source back ({re}). The original is at {}",
+                        b.display()
+                    );
                     sink.log(&msg);
                     write_log(log_writer, &msg);
                 }
-            } else if source_backed_up {
-                // temp_output_file == output_file, just clean up backup
-                let _ = std::fs::remove_file(&backup);
             }
-        } else if settings.delete_source && temp_output_file.exists() {
+            return fail(
+                queue,
+                log_writer,
+                format!(
+                    "  ERROR: Could not move the encoded file to {final_output_str}: {e}. {kept}"
+                ),
+            );
+        }
+
+        if input_staged && settings.delete_source && !is_replace_mode {
+            let msg = "  Source kept: delete source does not remove files copied from a network share for encoding";
+            sink.log(msg);
+            write_log(log_writer, msg);
+        }
+
+        if deliver_later {
+            sink.log(&format!(
+                "  Encoded ({done}), copying to its destination next"
+            ));
+            write_log(log_writer, &format!("  Encoded: {done}"));
+            return true;
+        }
+
+        sink.log(&format!("  Done → {final_output_str} ({done})"));
+        write_log(log_writer, &format!("  Done: {done}"));
+
+        if is_replace_mode {
+            if let Some(ref b) = backup {
+                let _ = std::fs::remove_file(b);
+            }
+            let msg = if source_was_replaced(source, output_file) {
+                format!("  Replaced source → {final_output_str}")
+            } else {
+                format!("  WARNING: Encoded to {final_output_str}, but the source could not be removed and is still at {item_full_path}")
+            };
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+        } else if settings.delete_source && !input_staged && output_file.exists() {
             // Normal delete-source mode
             match std::fs::remove_file(item_full_path) {
                 Ok(_) => {
@@ -1336,6 +1377,84 @@ async fn handle_post_encode(
         queue[idx].status = QueueItemStatus::Failed;
         sink.queue_item_updated(idx, "Failed");
         false
+    }
+}
+
+/// After an encode was installed at `output`, true when the source is really
+/// gone: removed, or the output now stands at its path.
+fn source_was_replaced(source: &std::path::Path, output: &std::path::Path) -> bool {
+    !source.exists() || is_same_file(source, output)
+}
+
+/// Where `item`'s output ends up, before any staging rewrites its path.
+fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::PathBuf {
+    let source_dir = std::path::Path::new(&item.full_path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let ext = resolve_output_ext(
+        &item.full_path,
+        item.probe.dovi_profile,
+        settings,
+        settings.pix_fmt == "p010le",
+    );
+    match settings.output_mode.as_str() {
+        "replace" => source_dir.to_path_buf(),
+        "beside" => source_dir.join("output"),
+        _ => std::path::PathBuf::from(&settings.output_folder),
+    }
+    .join(format!("{}.{}", item.base_name, ext))
+}
+
+/// Pending items that are an earlier run's output, picked up because a scan of
+/// a folder reached the output folder inside it. A file named directly, or
+/// lying at the top of the named folder, never counts.
+fn earlier_outputs(queue: &[QueueItem], settings: &BatchSettings) -> Vec<usize> {
+    if settings.output_mode == "replace" {
+        return Vec::new();
+    }
+    let parent = |p: &str| {
+        std::path::Path::new(p)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_path_buf()
+    };
+    let destinations: Vec<_> = queue
+        .iter()
+        .map(|q| destination_path(q, settings))
+        .collect();
+    (0..queue.len())
+        .filter(|&i| {
+            let item = &queue[i];
+            let Some(ref root) = item.scan_root else {
+                return false;
+            };
+            let dir = parent(&item.full_path);
+            if item.status != QueueItemStatus::Pending
+                || is_same_file(&dir, std::path::Path::new(root))
+            {
+                return false;
+            }
+            let in_output_folder = settings.output_mode == "folder"
+                && is_same_file(&dir, std::path::Path::new(&settings.output_folder));
+            let path = std::path::Path::new(&item.full_path);
+            in_output_folder
+                || destinations
+                    .iter()
+                    .enumerate()
+                    .any(|(j, d)| j != i && is_same_file(d, path))
+        })
+        .collect()
+}
+
+/// Removes an unfinished encode unless disarmed.
+struct RemoveOnDrop(Option<std::path::PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 
@@ -1382,6 +1501,9 @@ async fn encode_single_file(
     batch_control: &dyn BatchControl,
     batch_stderr_log: Option<SharedStderrLog>,
     sources: &[String],
+    // Outputs that are the only copy of a source this batch removed.
+    sole_copies: &[std::path::PathBuf],
+    input_staged: bool,
 ) -> EncodeFileResult {
     // Extract read-only data from the queue item. Cloning individual
     // fields avoids a full QueueItem clone (which includes audio_streams
@@ -1507,48 +1629,37 @@ async fn encode_single_file(
     let ext = file_ext.as_str();
     let is_replace_mode = settings.output_mode == "replace";
 
-    // Determine output path based on output mode (#8 - eliminate clone)
-    let (output_file, temp_output_file) = match settings.output_mode.as_str() {
-        "beside" => {
-            // Create an "output" subfolder next to the input file
-            let input_dir = std::path::Path::new(&item_full_path)
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let out_dir = input_dir.join("output");
-            if !out_dir.exists() {
-                if let Err(e) = std::fs::create_dir_all(&out_dir) {
-                    let err_msg = format!("  ERROR: Could not create output folder: {e}");
-                    sink.log(&err_msg);
-                    write_log(log_writer, &err_msg);
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
-                }
-            }
-            let out = out_dir.join(format!("{}.{}", item_base_name, ext));
-            (out.clone(), out)
-        }
-        "replace" => {
-            // Encode to a temp file in the same directory, then replace the source
-            let input_path = std::path::Path::new(&item_full_path);
-            let input_dir = input_path
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let final_path = input_dir.join(format!("{}.{}", item_base_name, ext));
-            let temp_path = input_dir.join(format!("{}.histv-tmp.{}", item_base_name, ext));
-            (final_path, temp_path)
-        }
-        _ => {
-            // "folder" - default: use the configured output folder. When that
-            // folder is on a remote mount, the wave loop passes a local override
-            // dir so the encode writes locally and is copied back afterwards
-            // (mirrors replace/beside: keeps the network to a single burst).
-            let folder: &std::path::Path = output_dir_override
-                .unwrap_or_else(|| std::path::Path::new(&settings.output_folder));
-            let out = folder.join(format!("{}.{}", item_base_name, ext));
-            (out.clone(), out)
-        }
+    // Where the output finally lands: `sources` holds the paths from before
+    // staging, so this is never the staged copy of a source.
+    let source_dir = std::path::Path::new(&sources[idx])
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let destination = match settings.output_mode.as_str() {
+        "replace" => source_dir.to_path_buf(),
+        "beside" => source_dir.join("output"),
+        _ => std::path::PathBuf::from(&settings.output_folder),
+    }
+    .join(format!("{}.{}", item_base_name, ext));
+    // A staged file encodes into its own local folder, which the wave loop
+    // copies to `destination`. ffmpeg always writes to `temp_output_file`;
+    // only a finished encode is renamed onto `output_file`.
+    let output_file = match output_dir_override {
+        Some(d) => d.join(format!("{}.{}", item_base_name, ext)),
+        None => destination.clone(),
     };
+    if let Some(out_dir) = output_file.parent() {
+        if settings.output_mode == "beside" && !out_dir.exists() {
+            if let Err(e) = std::fs::create_dir_all(out_dir) {
+                let err_msg = format!("  ERROR: Could not create output folder: {e}");
+                sink.log(&err_msg);
+                write_log(log_writer, &err_msg);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::Failed;
+            }
+        }
+    }
+    let temp_output_file = crate::output_install::staged_output_path(&output_file);
     // On Windows, prepend the extended-length path prefix when the path
     // exceeds 240 characters to avoid MAX_PATH (260) failures.
     #[cfg(target_os = "windows")]
@@ -1583,27 +1694,26 @@ async fn encode_single_file(
         sink.log("  HDR → SDR: tonemapping with Hable curve");
     }
 
-    // Never write over a queued source, whatever the overwrite answer.
-    // `sources` holds the paths from before staging, and the destination is
-    // where the output finally lands, not the staged copy of it.
-    let source_dir = std::path::Path::new(&sources[idx])
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let destination = match settings.output_mode.as_str() {
-        "replace" => source_dir.to_path_buf(),
-        "beside" => source_dir.join("output"),
-        _ => std::path::PathBuf::from(&settings.output_folder),
-    }
-    .join(format!("{}.{}", item_base_name, ext));
+    // Never write over a queued source, or the only copy of a removed one,
+    // whatever the overwrite answer.
+    let own_source = is_same_file(&destination, std::path::Path::new(&sources[idx]));
     let over_source = sources.iter().enumerate().any(|(i, source)| {
         // Replace mode replacing its own source is the point of the mode.
         !(is_replace_mode && i == idx) && is_same_file(&destination, std::path::Path::new(source))
     });
-    if over_source {
-        let msg = format!(
-            "  ERROR: The output {} would replace a source file. Choose a different output folder.",
-            destination.display()
-        );
+    let over_sole_copy = sole_copies.iter().any(|p| is_same_file(&destination, p));
+    if over_source || over_sole_copy {
+        let msg = if over_source {
+            format!(
+                "  ERROR: The output {} would replace a source file. Choose a different output folder.",
+                destination.display()
+            )
+        } else {
+            format!(
+                "  ERROR: Not encoded: {} is already the encode of another file in this batch, whose original is gone.",
+                destination.display()
+            )
+        };
         sink.log(&msg);
         write_log(log_writer, &msg);
         queue[idx].status = QueueItemStatus::Failed;
@@ -1611,10 +1721,11 @@ async fn encode_single_file(
         return EncodeFileResult::Failed;
     }
 
-    // Overwrite check - in replace mode, we're replacing the source so
-    // no overwrite prompt is needed. In other modes, check the final output.
-    if !is_replace_mode && output_file.exists() && !batch_control.overwrite_always() {
-        let response = batch_control.overwrite_prompt(&final_output_str);
+    // Overwrite check. Replace mode replacing its own source needs no prompt;
+    // any other file at the destination does.
+    let dest_existed = destination.exists();
+    if dest_existed && !(is_replace_mode && own_source) && !batch_control.overwrite_always() {
+        let response = batch_control.overwrite_prompt(&destination.to_string_lossy());
         match response.as_str() {
             "no" | "skip" => {
                 sink.log("  Skipped (output exists)");
@@ -1632,6 +1743,7 @@ async fn encode_single_file(
             _ => {} // "yes" - proceed
         }
     }
+    let mut temp_guard = RemoveOnDrop(Some(temp_output_file.clone()));
 
     // Pre-decision MKV tag repair: fix stale statistics tags on input
     // files so the encoding decision uses the actual bitrate. This is
@@ -2407,6 +2519,8 @@ async fn encode_single_file(
     }
 
     // ── Post-encode processing ──
+    // From here the staged file is installed, or kept and its path logged.
+    temp_guard.0 = None;
     let success = handle_post_encode(
         idx,
         queue,
@@ -2419,6 +2533,10 @@ async fn encode_single_file(
         &item_full_path,
         is_image_source,
         is_replace_mode,
+        output_dir_override.is_some(),
+        input_staged,
+        // A local output folder starts empty, so nothing is "still absent".
+        dest_existed || output_dir_override.is_some(),
         item_duration_secs,
         final_frame_count,
         &extracted_rpus,
@@ -2438,6 +2556,139 @@ async fn encode_single_file(
     }
 }
 
+/// How copying a staged file's finished encode to its destination went.
+enum Delivery {
+    Delivered,
+    /// A file appeared at the destination and was not to be overwritten.
+    Declined,
+    /// Cancel was chosen, or a prompt was needed after the batch was cancelled.
+    Cancelled,
+    Failed,
+}
+
+/// Copy a finished local encode to `dest`: beside it first, then renamed into
+/// place. Whenever it is not delivered, the local encode is kept and its path
+/// logged. `dest_existed` is what the overwrite question was settled on.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_staged_output(
+    local_output: &std::path::Path,
+    source: &std::path::Path,
+    dest: &std::path::Path,
+    mut dest_existed: bool,
+    is_replace: bool,
+    other_sources: &[&String],
+    sole_copies: &[std::path::PathBuf],
+    batch_control: &dyn BatchControl,
+    batch_cancelled: bool,
+    sink: &dyn EventSink,
+) -> Delivery {
+    let kept = || {
+        sink.log(&format!(
+            "  Encoded file preserved at: {}",
+            local_output.display()
+        ))
+    };
+    if !local_output.exists() {
+        sink.log(&format!(
+            "  ERROR: Expected output {} not found - nothing copied back",
+            local_output.display()
+        ));
+        return Delivery::Failed;
+    }
+    if dest.exists() {
+        let own_source = is_same_file(dest, source);
+        let refused = (own_source && !is_replace)
+            || other_sources
+                .iter()
+                .any(|s| is_same_file(dest, std::path::Path::new(s.as_str())))
+            || sole_copies.iter().any(|p| is_same_file(dest, p));
+        if refused {
+            sink.log(&format!(
+                "  ERROR: Not copied back: {} is a source, or the only copy of one",
+                dest.display()
+            ));
+            kept();
+            return Delivery::Failed;
+        }
+        // Appeared since the check before the encode: ask about it now.
+        if !dest_existed && !own_source {
+            let answer = if batch_cancelled {
+                "cancel".to_string()
+            } else if batch_control.overwrite_always() {
+                "yes".to_string()
+            } else {
+                batch_control.overwrite_prompt(&dest.to_string_lossy())
+            };
+            match answer.as_str() {
+                "no" | "skip" => {
+                    sink.log(&format!("  Skipped (output exists): {}", dest.display()));
+                    kept();
+                    return Delivery::Declined;
+                }
+                "cancel" => {
+                    kept();
+                    return Delivery::Cancelled;
+                }
+                "always" => batch_control.set_overwrite_always(),
+                _ => {}
+            }
+        }
+        dest_existed = true;
+    }
+
+    sink.log(&format!(
+        "  Moving staged output to remote: {} → {}",
+        local_output.display(),
+        dest.display()
+    ));
+    let partial = crate::output_install::staged_output_path(dest);
+    let _remove_partial = RemoveOnDrop(Some(partial.clone()));
+    let result: std::io::Result<()> = async {
+        if let Some(dir) = dest.parent() {
+            tokio::fs::create_dir_all(dir).await?;
+        }
+        tokio::fs::copy(local_output, &partial).await?;
+        crate::output_install::check_still_absent(dest, dest_existed)?;
+        let backup = crate::output_install::backup_path(source);
+        let backed_up = is_replace && std::fs::rename(source, &backup).is_ok();
+        if let Err(e) = std::fs::rename(&partial, dest) {
+            if backed_up {
+                if let Err(re) = std::fs::rename(&backup, source) {
+                    sink.log(&format!(
+                        "  ERROR: Could not put the source back ({re}). The original is at {}",
+                        backup.display()
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        if backed_up {
+            let _ = std::fs::remove_file(&backup);
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = result {
+        sink.log(&format!(
+            "  ERROR: Could not copy output to remote mount: {e}"
+        ));
+        kept();
+        return Delivery::Failed;
+    }
+    let _ = std::fs::remove_file(local_output);
+    sink.log(&match (is_replace, source_was_replaced(source, dest)) {
+        (true, true) => format!("  Replaced remote source → {}", dest.display()),
+        (true, false) => format!(
+            "  WARNING: Copied output to remote → {}, but the source could not be removed and is still at {}",
+            dest.display(),
+            source.display()
+        ),
+        _ => format!("  Copied output to remote → {}", dest.display()),
+    });
+    Delivery::Delivered
+}
+
 /// Shared encoding loop used by the CLI. Takes trait objects for output and
 /// control, and a mutable queue of items to encode.
 ///
@@ -2450,6 +2701,54 @@ pub async fn run_encode_loop(
     detected_encoders: &[EncoderInfo],
     wave_plan: Option<Vec<WaveItem>>,
     disk_monitor: Option<&crate::disk_monitor::DiskMonitor>,
+) -> (u32, u32, u32, bool) {
+    run_encode_loop_impl(
+        sink,
+        batch_control,
+        queue,
+        settings,
+        detected_encoders,
+        wave_plan,
+        disk_monitor,
+        false,
+    )
+    .await
+}
+
+/// `run_encode_loop` treating the output folder as a remote mount, so tests
+/// can cover the copy-back path without one.
+#[doc(hidden)]
+pub async fn run_encode_loop_with_remote_output(
+    sink: &dyn EventSink,
+    batch_control: &dyn BatchControl,
+    queue: &mut [QueueItem],
+    settings: &BatchSettings,
+    detected_encoders: &[EncoderInfo],
+    wave_plan: Option<Vec<WaveItem>>,
+) -> (u32, u32, u32, bool) {
+    run_encode_loop_impl(
+        sink,
+        batch_control,
+        queue,
+        settings,
+        detected_encoders,
+        wave_plan,
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_encode_loop_impl(
+    sink: &dyn EventSink,
+    batch_control: &dyn BatchControl,
+    queue: &mut [QueueItem],
+    settings: &BatchSettings,
+    detected_encoders: &[EncoderInfo],
+    wave_plan: Option<Vec<WaveItem>>,
+    disk_monitor: Option<&crate::disk_monitor::DiskMonitor>,
+    output_is_remote: bool,
 ) -> (u32, u32, u32, bool) {
     let qi_str = settings.qp_i.to_string();
     let qp_str = settings.qp_p.to_string();
@@ -2469,7 +2768,7 @@ pub async fn run_encode_loop(
 
     let total = pending_indices.len();
     // Taken before staging rewrites any path.
-    let sources: Vec<String> = queue.iter().map(|item| item.full_path.clone()).collect();
+    let mut sources: Vec<String> = queue.iter().map(|item| item.full_path.clone()).collect();
     let mut done_count: u32 = 0;
     let mut fail_count: u32 = 0;
     let mut skip_count: u32 = 0;
@@ -2486,7 +2785,7 @@ pub async fn run_encode_loop(
     // replace/beside back-copy. Computed once: a single mount lookup.
     let stage_folder_output = settings.output_mode == "folder" && {
         let mut mc = crate::remote::MountCache::new();
-        mc.is_remote(std::path::Path::new(&settings.output_folder))
+        output_is_remote || mc.is_remote(std::path::Path::new(&settings.output_folder))
     };
 
     // ── Incremental log file (#7) ──
@@ -2547,6 +2846,21 @@ pub async fn run_encode_loop(
     };
 
     sink.batch_started();
+
+    for idx in earlier_outputs(queue, settings) {
+        let msg = format!(
+            "Skipped (output of an earlier run): {}",
+            queue[idx].full_path
+        );
+        sink.log(&msg);
+        write_log(&mut log_writer, &msg);
+        queue[idx].status = QueueItemStatus::Skipped;
+        sink.queue_item_updated(idx, "Skipped");
+        skip_count += 1;
+        // No longer a source to protect: overwrite policy covers it.
+        sources[idx].clear();
+    }
+    let mut sole_copies: Vec<std::path::PathBuf> = Vec::new();
 
     // ── Wave-aware iteration (Phase 3) ────────────────────────
     //
@@ -2615,6 +2929,9 @@ pub async fn run_encode_loop(
             ));
 
             for (file_in_wave, &idx) in work.indices.iter().enumerate() {
+                if queue[idx].status != QueueItemStatus::Pending {
+                    continue;
+                }
                 if batch_control.should_cancel_all() {
                     was_cancelled = true;
                     break 'outer;
@@ -2644,22 +2961,22 @@ pub async fn run_encode_loop(
             }
         }
 
-        // Local override dir for folder-mode output when the output folder is
-        // remote: the encode writes here, then wave cleanup copies it back to
-        // the remote output folder. None unless this wave stages and the output
-        // folder is remote, so the common path is unchanged.
-        let folder_output_override: Option<std::path::PathBuf> =
-            match (work.staging_dir.as_ref(), stage_folder_output) {
-                (Some(sd), true) => {
-                    let d = sd.join("folder-output");
-                    let _ = tokio::fs::create_dir_all(&d).await;
-                    Some(d)
-                }
-                _ => None,
-            };
+        // Each staged file writes its output into its own local folder
+        // (replace and beside modes, and folder mode when the output folder is
+        // remote), so same-named files stay apart; the wave cleanup copies it
+        // to its destination. A file whose staging failed writes in place.
+        let needs_local_output = settings.output_mode != "folder" || stage_folder_output;
+        // (index, local folder, destination existed before the encode)
+        let mut awaiting_delivery: Vec<(usize, std::path::PathBuf, bool)> = Vec::new();
+        let mut wave_out_dirs: Vec<std::path::PathBuf> = Vec::new();
 
         // ── Encode each file in this work unit ────────────────
+        // Cancel leaves this loop with `break`, not `break 'outer`, so the
+        // wave cleanup still delivers the files that already finished.
         for &idx in &work.indices {
+            if queue[idx].status != QueueItemStatus::Pending {
+                continue;
+            }
             // Pause / cancel check - wait while paused before starting next file
             while batch_control.is_paused() {
                 if batch_control.should_cancel_all() {
@@ -2669,7 +2986,7 @@ pub async fn run_encode_loop(
             }
             if batch_control.should_cancel_all() {
                 was_cancelled = true;
-                break 'outer;
+                break;
             }
             batch_control.clear_cancel_current();
 
@@ -2677,18 +2994,44 @@ pub async fn run_encode_loop(
             if let Some(dm) = disk_monitor {
                 if !dm.check_and_wait(sink, batch_control).await {
                     was_cancelled = true;
-                    break 'outer;
+                    break;
                 }
             }
 
             file_counter += 1;
             sink.batch_progress(file_counter, total);
 
+            let input_staged = wave_staging_contexts.iter().any(|(i, _, _)| *i == idx);
+            let item_out_dir = match work.staging_dir.as_ref() {
+                Some(sd) if needs_local_output && input_staged => {
+                    let d = sd.join(crate::output_install::unique_name("histv-out"));
+                    if let Err(e) = tokio::fs::create_dir_all(&d).await {
+                        let msg = format!(
+                            "  ERROR: Could not create a local output folder in {}: {e}",
+                            sd.display()
+                        );
+                        sink.log(&msg);
+                        write_log(&mut log_writer, &msg);
+                        queue[idx].status = QueueItemStatus::Failed;
+                        sink.queue_item_updated(idx, "Failed");
+                        fail_count += 1;
+                        continue;
+                    }
+                    wave_out_dirs.push(d.clone());
+                    Some(d)
+                }
+                _ => None,
+            };
+            let mut original = queue[idx].clone();
+            original.full_path.clone_from(&sources[idx]);
+            let destination = destination_path(&original, settings);
+            let dest_existed = destination.exists();
+
             let result = encode_single_file(
                 idx,
                 queue,
                 settings,
-                folder_output_override.as_deref(),
+                item_out_dir.as_deref(),
                 detected_encoders,
                 preserve_hdr,
                 cached_ram_gb,
@@ -2703,187 +3046,92 @@ pub async fn run_encode_loop(
                 batch_control,
                 batch_stderr_log.clone(),
                 &sources,
+                &sole_copies,
+                input_staged,
             )
             .await;
 
             match result {
-                EncodeFileResult::Done => done_count += 1,
+                // Counted once it has been delivered.
+                EncodeFileResult::Done if item_out_dir.is_some() => {
+                    awaiting_delivery.extend(item_out_dir.map(|d| (idx, d, dest_existed)));
+                }
+                EncodeFileResult::Done => {
+                    done_count += 1;
+                    let source = std::path::Path::new(&sources[idx]);
+                    if source_was_replaced(source, &destination) {
+                        sole_copies.push(destination);
+                    }
+                }
                 EncodeFileResult::Failed => fail_count += 1,
                 EncodeFileResult::Skipped => skip_count += 1,
                 EncodeFileResult::CancelledCurrent => {}
                 EncodeFileResult::CancelledAll => {
                     was_cancelled = true;
-                    break 'outer;
+                    break;
                 }
             }
         } // end per-file loop
 
-        // ── Wave cleanup: restore original paths and clean up staged files ──
-        let is_replace_or_beside =
-            settings.output_mode == "replace" || settings.output_mode == "beside";
+        // ── Wave cleanup: deliver finished outputs, restore original paths
+        // and clean up staged files ──
         for (idx, mut ctx, original_path) in wave_staging_contexts.drain(..) {
-            // Copy output back to remote mount for replace/beside modes
-            if is_replace_or_beside && queue[idx].status == QueueItemStatus::Done {
-                let remote = std::path::Path::new(&original_path);
-                let remote_dir = remote.parent().unwrap_or(std::path::Path::new("."));
-                let base_name = remote.file_stem().unwrap_or_default().to_string_lossy();
-                // Resolve the extension with the shared helper so the back-copy
-                // looks for exactly the file the encode wrote, including the DV
-                // Tier-1 / compatibility-mode MP4 override.
-                let ext = resolve_output_ext(
-                    &original_path,
-                    queue[idx].probe.dovi_profile,
-                    settings,
-                    preserve_hdr,
-                );
-                let is_replace = settings.output_mode == "replace";
-
-                let (local_output, final_remote) = if is_replace {
-                    let staging_dir = work.staging_dir.as_ref().unwrap();
-                    let local = staging_dir.join(format!("{}.{}", base_name, ext));
-                    let remote_dest = remote_dir.join(format!("{}.{}", base_name, ext));
-                    (local, remote_dest)
-                } else {
-                    let staging_dir = work.staging_dir.as_ref().unwrap();
-                    let local = staging_dir
-                        .join("output")
-                        .join(format!("{}.{}", base_name, ext));
-                    let remote_dest_dir = remote_dir.join("output");
-                    let remote_dest = remote_dest_dir.join(format!("{}.{}", base_name, ext));
-                    let _ = std::fs::create_dir_all(&remote_dest_dir);
-                    (local, remote_dest)
-                };
-
-                if local_output.exists() {
-                    sink.log(&format!(
-                        "  Moving staged output to remote: {} → {}",
-                        local_output.display(),
-                        final_remote.display()
-                    ));
-
-                    if is_replace {
-                        let temp_remote =
-                            remote_dir.join(format!("{}.histv-tmp.{}", base_name, ext));
-                        match tokio::fs::copy(&local_output, &temp_remote).await {
-                            Ok(_) => {
-                                // Backup-rename-delete pattern (mirrors local replace mode)
-                                let backup =
-                                    remote_dir.join(format!("{}.histv-bak.{}", base_name, ext));
-                                let backed_up = if remote.exists() {
-                                    std::fs::rename(remote, &backup).is_ok()
-                                } else {
-                                    false
-                                };
-                                if let Err(e) = std::fs::rename(&temp_remote, &final_remote) {
-                                    sink.log(&format!(
-                                        "  WARNING: Could not rename temp to final on remote: {e}"
-                                    ));
-                                    // Restore the backup so the original is not lost
-                                    if backed_up {
-                                        let _ = std::fs::rename(&backup, remote);
-                                    }
-                                } else {
-                                    // Success — remove backup
-                                    if backed_up {
-                                        let _ = std::fs::remove_file(&backup);
-                                    }
-                                    sink.log(&format!(
-                                        "  Replaced remote source → {}",
-                                        final_remote.display()
-                                    ));
-                                }
-                                let _ = std::fs::remove_file(&local_output);
-                            }
-                            Err(e) => {
-                                sink.log(&format!(
-                                    "  ERROR: Could not copy output to remote mount: {e}"
-                                ));
-                                let _ = std::fs::remove_file(&temp_remote);
-                                sink.log(&format!(
-                                    "  Encoded file preserved at: {}",
-                                    local_output.display()
-                                ));
-                            }
-                        }
-                    } else {
-                        match tokio::fs::copy(&local_output, &final_remote).await {
-                            Ok(_) => {
-                                let _ = std::fs::remove_file(&local_output);
-                                sink.log(&format!(
-                                    "  Copied output to remote → {}",
-                                    final_remote.display()
-                                ));
-                            }
-                            Err(e) => {
-                                sink.log(&format!(
-                                    "  ERROR: Could not copy output to remote mount: {e}"
-                                ));
-                                sink.log(&format!(
-                                    "  Encoded file preserved at: {}",
-                                    local_output.display()
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Folder mode: copy the locally-staged output back to the remote
-            // output folder (the encode wrote to folder_output_override). Uses
-            // the same extension-resolution as the beside back-copy above.
-            if let Some(ref local_dir) = folder_output_override {
-                if queue[idx].status == QueueItemStatus::Done {
-                    let remote = std::path::Path::new(&original_path);
-                    // Shared helper: identical extension rule to the encode path
-                    // and the replace/beside back-copy (DV Tier-1 / compat → MP4).
-                    let ext = resolve_output_ext(
-                        &original_path,
-                        queue[idx].probe.dovi_profile,
-                        settings,
-                        preserve_hdr,
-                    );
-                    let base_name = remote.file_stem().unwrap_or_default().to_string_lossy();
-                    let local_output = local_dir.join(format!("{}.{}", base_name, ext));
-                    let remote_dir = std::path::Path::new(&settings.output_folder);
-                    let remote_dest = remote_dir.join(format!("{}.{}", base_name, ext));
-                    if local_output.exists() {
-                        let _ = std::fs::create_dir_all(remote_dir);
-                        sink.log(&format!(
-                            "  Moving staged output to remote: {} → {}",
-                            local_output.display(),
-                            remote_dest.display()
-                        ));
-                        match tokio::fs::copy(&local_output, &remote_dest).await {
-                            Ok(_) => {
-                                let _ = std::fs::remove_file(&local_output);
-                                sink.log(&format!(
-                                    "  Copied output to remote → {}",
-                                    remote_dest.display()
-                                ));
-                            }
-                            Err(e) => {
-                                sink.log(&format!(
-                                    "  ERROR: Could not copy output to remote mount: {e}"
-                                ));
-                                sink.log(&format!(
-                                    "  Encoded file preserved at: {}",
-                                    local_output.display()
-                                ));
-                            }
-                        }
-                    } else {
-                        sink.log(&format!(
-                            "  WARNING: expected output {} not found - remote folder not updated",
-                            local_output.display()
-                        ));
-                    }
-                }
-            }
-
-            // Restore original remote path
             queue[idx].full_path = original_path;
+            if let Some(pos) = awaiting_delivery.iter().position(|a| a.0 == idx) {
+                let (_, out_dir, dest_existed) = awaiting_delivery.swap_remove(pos);
+                let destination = destination_path(&queue[idx], settings);
+                let local_output = out_dir.join(destination.file_name().unwrap_or_default());
+                let source = std::path::Path::new(&queue[idx].full_path);
+                let other_sources: Vec<&String> = sources
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, s)| *i != idx && !s.is_empty())
+                    .map(|(_, s)| s)
+                    .collect();
+                let delivery = deliver_staged_output(
+                    &local_output,
+                    source,
+                    &destination,
+                    dest_existed,
+                    settings.output_mode == "replace",
+                    &other_sources,
+                    &sole_copies,
+                    batch_control,
+                    was_cancelled,
+                    sink,
+                )
+                .await;
+                let status = match delivery {
+                    Delivery::Delivered => {
+                        done_count += 1;
+                        if source_was_replaced(source, &destination) {
+                            sole_copies.push(destination);
+                        }
+                        QueueItemStatus::Done
+                    }
+                    Delivery::Declined => {
+                        skip_count += 1;
+                        QueueItemStatus::Skipped
+                    }
+                    Delivery::Cancelled => {
+                        was_cancelled = true;
+                        QueueItemStatus::Cancelled
+                    }
+                    Delivery::Failed => {
+                        fail_count += 1;
+                        QueueItemStatus::Failed
+                    }
+                };
+                sink.queue_item_updated(idx, &status.to_string());
+                queue[idx].status = status;
+            }
             // Clean up the staged input copy
             ctx.cleanup(sink);
+        }
+        // Remove the per-file output folders; one that still holds an encode
+        // that was not delivered is kept.
+        for d in wave_out_dirs.drain(..) {
+            let _ = std::fs::remove_dir(&d);
         }
 
         if was_cancelled {
@@ -2896,15 +3144,6 @@ pub async fn run_encode_loop(
     for (idx, mut ctx, original_path) in wave_staging_contexts.drain(..) {
         queue[idx].full_path = original_path;
         ctx.cleanup(sink);
-    }
-
-    // Best-effort: remove the folder-mode output staging dir. Empty on the
-    // success path (outputs are copied back and removed individually); may
-    // hold a partial output after a mid-wave cancel. Covers both.
-    if stage_folder_output {
-        let _ = std::fs::remove_dir_all(
-            crate::staging::resolve_staging_dir(None).join("folder-output"),
-        );
     }
 
     // Batch completion

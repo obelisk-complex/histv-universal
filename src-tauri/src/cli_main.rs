@@ -1304,6 +1304,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         QueueItem {
+            scan_root: None,
             full_path: path.to_string(),
             file_name,
             base_name,
@@ -1328,6 +1329,7 @@ mod tests {
             .to_string_lossy()
             .to_string();
         QueueItem {
+            scan_root: None,
             full_path: path.to_string(),
             file_name,
             base_name,

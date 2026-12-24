@@ -12,7 +12,9 @@
 
 #![cfg(unix)]
 
-use histv_lib::encoder::{run_encode_loop, BatchSettings, EncoderInfo};
+use histv_lib::encoder::{
+    run_encode_loop, run_encode_loop_with_remote_output, BatchSettings, EncoderInfo,
+};
 use histv_lib::events::{BatchControl, EventSink};
 use histv_lib::probe::ProbeResult;
 use histv_lib::queue::{AudioStreamInfo, QueueItem, QueueItemStatus};
@@ -39,7 +41,8 @@ case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
 case "$in" in *HWFAIL*) case "$*" in *nvenc*) printf partial > "$last"; exit 1 ;; esac ;; esac
-printf 'ENCODED:%s' "$in" > "$last"
+case "$in" in *ENCFAIL*) printf partial > "$last"; exit 1 ;; esac
+{{ printf 'ENCODED:'; cat "$in"; }} > "$last"
 exit 0
 "#,
             real = real.display()
@@ -87,6 +90,8 @@ impl EventSink for Sink {
 #[derive(Default)]
 struct Control {
     fallback_offered: AtomicBool,
+    /// Answer to every overwrite prompt; `None` answers "yes".
+    answer: Option<&'static str>,
 }
 
 impl BatchControl for Control {
@@ -105,7 +110,7 @@ impl BatchControl for Control {
     }
     fn set_overwrite_always(&self) {}
     fn overwrite_prompt(&self, _: &str) -> String {
-        "yes".to_string()
+        self.answer.unwrap_or("yes").to_string()
     }
     fn hw_fallback_offered(&self) -> bool {
         self.fallback_offered.load(Ordering::SeqCst)
@@ -166,6 +171,7 @@ fn encoders() -> Vec<EncoderInfo> {
 fn source(path: &Path) -> QueueItem {
     std::fs::write(path, vec![b's'; 1000]).unwrap();
     QueueItem {
+        scan_root: None,
         full_path: path.to_string_lossy().into_owned(),
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         base_name: path.file_stem().unwrap().to_string_lossy().into_owned(),
@@ -330,4 +336,303 @@ fn another_queued_files_source_is_not_overwritten() {
         local_plan,
     );
     assert_eq!(got, (0, 2));
+}
+
+// ── Delivery safety ────────────────────────────────────────────
+
+/// A source holding `content`, so an output shows which file it came from.
+fn source_with(path: &Path, content: &str) -> QueueItem {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let item = source(path);
+    std::fs::write(path, content).unwrap();
+    item
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_default()
+}
+
+fn skipping() -> Control {
+    Control {
+        answer: Some("no"),
+        ..Control::default()
+    }
+}
+
+/// Run with the output folder treated as a remote mount.
+fn run_remote_output(
+    sink: &Sink,
+    ctrl: &Control,
+    queue: &mut [QueueItem],
+    s: &BatchSettings,
+    plan: Option<Vec<WaveItem>>,
+) -> (u32, u32, u32, bool) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(run_encode_loop_with_remote_output(
+        sink,
+        ctrl,
+        queue,
+        s,
+        &encoders(),
+        plan,
+    ))
+}
+
+#[test]
+fn replace_keeps_same_named_staged_files_apart() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a/STUBSRC-ep.mkv");
+    let b = dir.path().join("b/STUBSRC-ep.mkv");
+    let mut queue = vec![source_with(&a, "AAAA"), source_with(&b, "BBBB")];
+    let s = settings("replace", dir.path(), "libx264", "h264");
+
+    let sink = Sink::default();
+    let got = run(&sink, &Control::default(), &mut queue, &s, wave_plan(2));
+
+    assert_eq!(got, (2, 0, 0, false), "{:#?}", sink.logs.lock().unwrap());
+    assert_eq!(read(&a), "ENCODED:AAAA");
+    assert_eq!(read(&b), "ENCODED:BBBB");
+}
+
+#[test]
+fn a_source_that_cannot_be_staged_is_still_delivered_before_deletion() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    // The "0_" staging prefix pushes this past the 255-byte name limit.
+    let name = format!("STUBSRC-{}.mkv", "x".repeat(242));
+    let src = dir.path().join(&name);
+    let mut queue = vec![source_with(&src, "AAAA")];
+    let mut s = settings("folder", &out, "libx264", "h264");
+    s.delete_source = true;
+
+    let got = run_remote_output(
+        &Sink::default(),
+        &Control::default(),
+        &mut queue,
+        &s,
+        wave_plan(1),
+    );
+
+    assert_eq!(read(&out.join(&name)), "ENCODED:AAAA");
+    assert!(!src.exists());
+    assert_eq!(got, (1, 0, 0, false));
+}
+
+#[test]
+fn a_failed_copy_back_is_failed_and_keeps_the_encode() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    // A folder where the output belongs makes the copy-back fail.
+    std::fs::create_dir_all(out.join("STUBSRC-c.mkv")).unwrap();
+    let src = dir.path().join("STUBSRC-c.mkv");
+    let mut queue = vec![source_with(&src, "CCCC")];
+    let mut s = settings("folder", &out, "libx264", "h264");
+    s.delete_source = true;
+    let sink = Sink::default();
+
+    let got = run_remote_output(&sink, &Control::default(), &mut queue, &s, wave_plan(1));
+
+    assert_eq!(got, (0, 1, 0, false));
+    assert_eq!(queue[0].status, QueueItemStatus::Failed);
+    assert_eq!(read(&src), "CCCC");
+    let logs = sink.logs.lock().unwrap();
+    let kept = logs
+        .iter()
+        .find_map(|l| l.trim().strip_prefix("Encoded file preserved at: "))
+        .expect("no preserved path logged");
+    assert_eq!(read(Path::new(kept)), "ENCODED:CCCC");
+}
+
+#[test]
+fn a_remote_output_folder_honours_overwrite_skip() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("STUBSRC-d.mkv"), "PRECIOUS").unwrap();
+    let mut queue = vec![source_with(&dir.path().join("STUBSRC-d.mkv"), "DDDD")];
+    let s = settings("folder", &out, "libx264", "h264");
+
+    let got = run_remote_output(&Sink::default(), &skipping(), &mut queue, &s, wave_plan(1));
+
+    assert_eq!(read(&out.join("STUBSRC-d.mkv")), "PRECIOUS");
+    assert_eq!(got, (0, 0, 1, false));
+}
+
+#[test]
+fn beside_a_staged_source_honours_overwrite_skip() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("output/STUBSRC-e.mkv");
+    std::fs::create_dir(dir.path().join("output")).unwrap();
+    std::fs::write(&old, "PRECIOUS").unwrap();
+    let mut queue = vec![source_with(&dir.path().join("STUBSRC-e.mkv"), "EEEE")];
+    let s = settings("beside", dir.path(), "libx264", "h264");
+
+    let got = run(&Sink::default(), &skipping(), &mut queue, &s, wave_plan(1));
+
+    assert_eq!(read(&old), "PRECIOUS");
+    assert_eq!(got, (0, 0, 1, false));
+}
+
+#[test]
+fn replace_asks_before_overwriting_an_unrelated_file() {
+    for plan in [local_plan, wave_plan] {
+        setup();
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("STUBSRC-f.mp4");
+        let other = dir.path().join("STUBSRC-f.mkv");
+        std::fs::write(&other, "PRECIOUS").unwrap();
+        let mut queue = vec![source_with(&src, "FFFF")];
+        let s = settings("replace", dir.path(), "libx264", "h264");
+
+        let got = run(&Sink::default(), &skipping(), &mut queue, &s, plan(1));
+
+        assert_eq!(read(&other), "PRECIOUS");
+        assert_eq!(read(&src), "FFFF");
+        assert_eq!(got, (0, 0, 1, false));
+    }
+}
+
+#[test]
+fn a_failed_encode_keeps_the_output_it_was_to_overwrite() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("STUBSRC-ENCFAIL.mkv"), "PRECIOUS").unwrap();
+    let mut queue = vec![source_with(&dir.path().join("STUBSRC-ENCFAIL.mkv"), "GGGG")];
+    let s = settings("folder", &out, "libx264", "h264");
+
+    run(
+        &Sink::default(),
+        &Control::default(),
+        &mut queue,
+        &s,
+        local_plan(1),
+    );
+
+    assert_eq!(read(&out.join("STUBSRC-ENCFAIL.mkv")), "PRECIOUS");
+    assert_eq!(names(&out), vec!["STUBSRC-ENCFAIL.mkv"]);
+}
+
+#[test]
+fn replace_never_overwrites_the_only_copy_of_a_replaced_source() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let mut queue = vec![
+        source_with(&dir.path().join("STUBSRC-h.avi"), "AVI"),
+        source_with(&dir.path().join("STUBSRC-h.mp4"), "MP4"),
+    ];
+    let s = settings("replace", dir.path(), "libx264", "h264");
+
+    let got = run(
+        &Sink::default(),
+        &Control::default(),
+        &mut queue,
+        &s,
+        local_plan(2),
+    );
+
+    assert_eq!(read(&dir.path().join("STUBSRC-h.mkv")), "ENCODED:AVI");
+    assert_eq!(read(&dir.path().join("STUBSRC-h.mp4")), "MP4");
+    assert_eq!(got, (1, 1, 0, false));
+}
+
+#[test]
+fn cancelling_a_wave_still_delivers_what_was_reported_done() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let mut queue = vec![
+        source_with(&dir.path().join("STUBSRC-i1.mkv"), "ONE"),
+        source_with(&dir.path().join("STUBSRC-i2.mkv"), "TWO"),
+    ];
+    let s = settings("folder", &out, "libx264", "h264");
+    let sink = Sink::default();
+    let ctrl = CancelAfterFirst(Control::default(), Some(&sink));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let got = rt.block_on(run_encode_loop_with_remote_output(
+        &sink,
+        &ctrl,
+        &mut queue,
+        &s,
+        &encoders(),
+        wave_plan(2),
+    ));
+
+    assert_eq!(got, (1, 0, 0, true));
+    assert_eq!(queue[0].status, QueueItemStatus::Done);
+    assert_eq!(read(&out.join("STUBSRC-i1.mkv")), "ENCODED:ONE");
+}
+
+/// Cancels the batch once the first file has been encoded.
+#[derive(Default)]
+struct CancelAfterFirst<'a>(Control, Option<&'a Sink>);
+
+impl BatchControl for CancelAfterFirst<'_> {
+    fn should_cancel_current(&self) -> bool {
+        false
+    }
+    fn should_cancel_all(&self) -> bool {
+        self.1.is_some_and(|sink| {
+            let logs = sink.logs.lock().unwrap();
+            logs.iter().any(|l| l.starts_with("  Encoded ("))
+        })
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn clear_cancel_current(&self) {}
+    fn overwrite_always(&self) -> bool {
+        false
+    }
+    fn set_overwrite_always(&self) {}
+    fn overwrite_prompt(&self, p: &str) -> String {
+        self.0.overwrite_prompt(p)
+    }
+    fn hw_fallback_offered(&self) -> bool {
+        false
+    }
+    fn set_hw_fallback_offered(&self) {}
+    fn fallback_prompt(&self, p: &str) -> String {
+        self.0.fallback_prompt(p)
+    }
+}
+
+#[test]
+fn a_folder_scan_leaves_earlier_outputs_alone() {
+    for (mode, plan) in [
+        ("folder", local_plan as fn(usize) -> _),
+        ("beside", wave_plan),
+    ] {
+        setup();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("output");
+        let root = Some(dir.path().to_string_lossy().into_owned());
+        let mut queue = vec![
+            source_with(&dir.path().join("STUBSRC-j.mkv"), "NEW"),
+            source_with(&out.join("STUBSRC-j.mkv"), "OLD"),
+        ];
+        for item in &mut queue {
+            item.scan_root = root.clone();
+        }
+        let s = settings(mode, &out, "libx264", "h264");
+
+        let got = run(
+            &Sink::default(),
+            &Control::default(),
+            &mut queue,
+            &s,
+            plan(2),
+        );
+
+        assert_eq!(got, (1, 0, 1, false), "{mode}");
+        assert_eq!(read(&out.join("STUBSRC-j.mkv")), "ENCODED:NEW", "{mode}");
+    }
 }
