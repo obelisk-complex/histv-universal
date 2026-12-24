@@ -1405,45 +1405,74 @@ fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::Pa
     .join(format!("{}.{}", item.base_name, ext))
 }
 
-/// Pending items that are an earlier run's output, picked up because a scan of
-/// a folder reached the output folder inside it. A file named directly, or
-/// lying at the top of the named folder, never counts.
+/// Pending items that are an earlier run's default output, picked up because a
+/// scan of a folder reached it. In folder mode that is HISTV's default output
+/// folder, marked by an earlier run's `ffmpeg_logs`; in beside mode an `output`
+/// folder. Either way the file must be exactly where another item would write.
+/// Anything else stays a protected source.
+///
+/// Call before this run creates `ffmpeg_logs`.
 fn earlier_outputs(queue: &[QueueItem], settings: &BatchSettings) -> Vec<usize> {
-    if settings.output_mode == "replace" {
-        return Vec::new();
-    }
-    let parent = |p: &str| {
-        std::path::Path::new(p)
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf()
+    use std::path::{Path, PathBuf};
+    let mut canonical_dirs = std::collections::HashMap::<PathBuf, PathBuf>::new();
+    let mut canonical = |dir: &Path| {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        canonical_dirs
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()))
+            .clone()
     };
-    let destinations: Vec<_> = queue
-        .iter()
-        .map(|q| destination_path(q, settings))
-        .collect();
-    (0..queue.len())
-        .filter(|&i| {
-            let item = &queue[i];
-            let Some(ref root) = item.scan_root else {
-                return false;
-            };
-            let dir = parent(&item.full_path);
-            if item.status != QueueItemStatus::Pending
-                || is_same_file(&dir, std::path::Path::new(root))
-            {
-                return false;
+    // The folder mode output folder, when it is a default one used before.
+    let default_output = match settings.output_mode.as_str() {
+        "beside" => None,
+        "folder" => {
+            let chosen = canonical(Path::new(&settings.output_folder));
+            let is_default = [std::env::current_dir().ok(), Some(resolve_base_dir())]
+                .into_iter()
+                .flatten()
+                .any(|base| canonical(&base.join("output")) == chosen);
+            if !is_default || !chosen.join("ffmpeg_logs").is_dir() {
+                return Vec::new();
             }
-            let in_output_folder = settings.output_mode == "folder"
-                && is_same_file(&dir, std::path::Path::new(&settings.output_folder));
-            let path = std::path::Path::new(&item.full_path);
-            in_output_folder
-                || destinations
-                    .iter()
-                    .enumerate()
-                    .any(|(j, d)| j != i && is_same_file(d, path))
-        })
+            Some(chosen)
+        }
+        _ => return Vec::new(),
+    };
+
+    let mut candidates = Vec::new();
+    let mut destinations = std::collections::HashSet::new();
+    for (i, item) in queue.iter().enumerate() {
+        if item.status != QueueItemStatus::Pending {
+            continue;
+        }
+        let path = Path::new(&item.full_path);
+        let dir = canonical(path.parent().unwrap_or(Path::new(".")));
+        let in_output = match default_output {
+            Some(ref out) => dir == *out,
+            None => dir.file_name().is_some_and(|n| n == "output"),
+        };
+        let destination = destination_path(item, settings);
+        if let (Some(parent), Some(name)) = (destination.parent(), destination.file_name()) {
+            // In folder mode a file already in the output folder writes to
+            // itself, which says nothing about where it came from.
+            if !(in_output && default_output.is_some()) {
+                destinations.insert(canonical(parent).join(name));
+            }
+        }
+        if let (true, Some(root), Some(name)) = (in_output, &item.scan_root, path.file_name()) {
+            if dir != canonical(Path::new(root)) {
+                candidates.push((i, dir.join(name)));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|(_, path)| destinations.contains(path))
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -2788,6 +2817,9 @@ async fn run_encode_loop_impl(
         output_is_remote || mc.is_remote(std::path::Path::new(&settings.output_folder))
     };
 
+    // Before this run adds anything to the output folder.
+    let earlier = earlier_outputs(queue, settings);
+
     // ── Incremental log file (#7) ──
     // Open the log file at batch start and append each line as it's produced,
     // instead of buffering all lines in a Vec<String>.
@@ -2847,7 +2879,7 @@ async fn run_encode_loop_impl(
 
     sink.batch_started();
 
-    for idx in earlier_outputs(queue, settings) {
+    for idx in earlier {
         let msg = format!(
             "Skipped (output of an earlier run): {}",
             queue[idx].full_path

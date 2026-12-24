@@ -185,3 +185,39 @@ fn a_second_run_over_the_same_folder_succeeds() {
         assert!(out.status.success(), "run {attempt}: {err}");
     }
 }
+
+/// Only HISTV's default output folder is taken for an earlier run's output.
+#[test]
+fn a_chosen_output_folder_inside_the_scan_keeps_its_sources() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    for chosen in ["Movies", "output"] {
+        let home = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for sub in [chosen, "Other"] {
+            std::fs::create_dir_all(dir.path().join("lib").join(sub)).unwrap();
+        }
+        let original = dir.path().join("lib").join(chosen).join("a.mkv");
+        stale_tag_mkv(&original);
+        stale_tag_mkv(&dir.path().join("lib/Other/a.mkv"));
+        let before = std::fs::metadata(&original).unwrap().len();
+
+        let run = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+            .args(["lib", "-o", &format!("lib/{chosen}"), "--overwrite", "yes"])
+            .args(["-e", "libx264", "-b", "0.05"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        let err = String::from_utf8_lossy(&run.stderr);
+        // Tag repair may touch the original; an encode would shrink it.
+        let after = std::fs::metadata(&original).unwrap().len();
+        assert!(after.abs_diff(before) < 1024, "{chosen}: {err}");
+        assert!(!run.status.success(), "{chosen}: {err}");
+    }
+}
