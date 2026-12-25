@@ -29,7 +29,6 @@ tauri = { version = "2", features = ["tray-icon"], optional = true }
 tauri-plugin-dialog = { version = "2", optional = true }
 tauri-plugin-notification = { version = "2", optional = true }
 tauri-plugin-clipboard-manager = { version = "2", optional = true }
-tauri-plugin-fs = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "io-util", "io-std", "test-util"] }
@@ -54,7 +53,6 @@ custom-protocol = [
     "dep:tauri-plugin-dialog",
     "dep:tauri-plugin-notification",
     "dep:tauri-plugin-clipboard-manager",
-    "dep:tauri-plugin-fs",
 ]
 downloader = ["dep:reqwest", "dep:futures-util"]
 cli = ["dep:clap", "dep:indicatif", "dep:ctrlc", "dep:console"]
