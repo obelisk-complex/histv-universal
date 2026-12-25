@@ -62,6 +62,9 @@ pub struct AppState {
     /// The running batch, to stop it when the app closes.
     #[cfg(feature = "custom-protocol")]
     pub batch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Stops the running post-batch command.
+    #[cfg(feature = "custom-protocol")]
+    pub command_cancel: tokio::sync::Notify,
 }
 
 // ── Tauri commands ──────────────────────────────────────────────
@@ -806,9 +809,22 @@ mod gui_commands {
     }
 
     #[tauri::command]
-    pub async fn run_custom_command(app: tauri::AppHandle, command: String) {
+    pub async fn run_custom_command(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, Arc<AppState>>,
+        command: String,
+    ) -> Result<(), String> {
         let sink = tauri_sink::TauriSink::new(app);
-        encoder::run_custom_command(&command, &sink).await;
+        encoder::run_custom_command(&command, &sink, &state.command_cancel).await;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn cancel_custom_command(
+        state: tauri::State<'_, Arc<AppState>>,
+    ) -> Result<(), String> {
+        state.command_cancel.notify_waiters();
+        Ok(())
     }
 
     #[tauri::command]
@@ -914,6 +930,7 @@ pub fn run() {
         ffmpeg_missing: AtomicBool::new(false),
         themes: RwLock::new(Vec::new()),
         batch_task: std::sync::Mutex::new(None),
+        command_cancel: tokio::sync::Notify::new(),
     });
     let state_for_exit = app_state.clone();
 
@@ -955,6 +972,7 @@ pub fn run() {
             respond_fallback,
             execute_post_batch_action,
             run_custom_command,
+            cancel_custom_command,
             check_ffmpeg_available,
             get_ffmpeg_dir,
             download_ffmpeg,

@@ -4872,7 +4872,7 @@ pub fn post_batch_wanted(action: &str, cancelled: bool) -> bool {
 /// Run the command the user typed, through the system's shell, and log how it
 /// ended. `command` must be their text and nothing else: no file names or
 /// media metadata.
-pub async fn run_custom_command(command: &str, sink: &dyn EventSink) {
+pub async fn run_custom_command(command: &str, sink: &dyn EventSink, cancel: &tokio::sync::Notify) {
     use tokio::io::AsyncReadExt;
     const TAIL: usize = 4096;
     if command.trim().is_empty() {
@@ -4896,6 +4896,9 @@ pub async fn run_custom_command(command: &str, sink: &dyn EventSink) {
     proc.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
+    // Its own group, so that a cancel reaches what the shell started.
+    #[cfg(unix)]
+    proc.process_group(0);
     let mut child = match proc.spawn() {
         Ok(child) => child,
         Err(e) => return sink.log(&format!("[post-batch] Could not run the command: {e}")),
@@ -4914,7 +4917,15 @@ pub async fn run_custom_command(command: &str, sink: &dyn EventSink) {
             }
         })
     });
-    let status = child.wait().await;
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = cancel.notified() => {
+            kill_tree(child.id()).await;
+            let _ = child.kill().await;
+            sink.log("[post-batch] Command cancelled");
+            return;
+        }
+    };
     // A program the command left running keeps the pipe open: do not wait.
     if let Some(reader) = reader {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader).await;
@@ -4932,6 +4943,28 @@ pub async fn run_custom_command(command: &str, sink: &dyn EventSink) {
         .unwrap_or_default();
     if !text.is_empty() {
         sink.log(&format!("[post-batch] Error output:\n{text}"));
+    }
+}
+
+/// Kill the process `pid` and everything it started.
+async fn kill_tree(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // A negative number is the whole group; 9 is SIGKILL.
+        if let Ok(group @ 2..) = i32::try_from(pid) {
+            unsafe { kill(-group, 9) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut proc = Command::new("taskkill");
+        proc.args(["/T", "/F", "/PID", &pid.to_string()]);
+        ffbin::hide_window(&mut proc);
+        let _ = proc.status().await;
     }
 }
 

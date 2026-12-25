@@ -6,6 +6,7 @@ use histv_lib::encoder::{post_batch_wanted, run_custom_command};
 use histv_lib::events::EventSink;
 use histv_lib::queue::QueueItem;
 use std::sync::Mutex;
+use tokio::sync::Notify;
 
 #[derive(Default)]
 struct Sink(Mutex<Vec<String>>);
@@ -30,7 +31,7 @@ impl EventSink for Sink {
 
 async fn log_of(command: &str) -> String {
     let sink = Sink::default();
-    run_custom_command(command, &sink).await;
+    run_custom_command(command, &sink, &Notify::new()).await;
     let log = sink.0.lock().unwrap().join("\n");
     log
 }
@@ -71,4 +72,25 @@ fn nothing_runs_after_a_cancelled_batch() {
         assert!(!post_batch_wanted(action, true), "{action}");
     }
     assert!(!post_batch_wanted("None", false));
+}
+
+#[tokio::test]
+async fn a_cancel_stops_the_command_and_what_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = format!(
+        "cd '{}' && (sleep 2; touch child) & sleep 2; touch '{}/shell'",
+        dir.path().display(),
+        dir.path().display()
+    );
+    let (sink, cancel) = (Sink::default(), Notify::new());
+    let start = std::time::Instant::now();
+    tokio::join!(run_custom_command(&command, &sink, &cancel), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        cancel.notify_waiters();
+    });
+    assert!(start.elapsed().as_millis() < 1500);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    let log = sink.0.lock().unwrap().join("\n");
+    assert!(log.contains("Command cancelled"), "{log}");
 }
