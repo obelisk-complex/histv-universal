@@ -1394,6 +1394,11 @@ fn try_writing(destination: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn cannot_write_message(name: &str, dir: &std::path::Path, e: &std::io::Error) -> String {
+    // A bare file name has an empty folder: the working directory.
+    let dir = match std::path::absolute(dir.join(".")) {
+        Ok(full) => full.components().collect(),
+        Err(_) => dir.to_path_buf(),
+    };
     format!(
         "  ERROR: {name}: Not converted: cannot write to {} ({e}). \
          Check that you can save files in that folder.",

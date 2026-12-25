@@ -291,3 +291,47 @@ fn a_compatibility_mode_plan_does_not_copy_10_bit_h264() {
     );
     assert!(!plan.contains("Copy"), "{plan}");
 }
+
+/// Run histv-cli on `args` from `cwd` while `locked` cannot be written; its
+/// messages. `None` when that cannot be arranged (root writes anywhere).
+#[cfg(unix)]
+fn run_locked(cwd: &Path, locked: &Path, args: &[&str]) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let set = |mode| {
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set(0o555);
+    let out = std::fs::write(locked.join("try"), b"").is_err().then(|| {
+        Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+            .args(args)
+            .args(["-e", "libx264", "-b", "0.001"])
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .current_dir(cwd)
+            .output()
+            .unwrap()
+    });
+    set(0o755);
+    out.map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_working_directory_is_named() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    stale_tag_mkv(&dir.path().join("a.mkv"));
+    let args = ["a.mkv", "--output-mode", "replace"];
+    let Some(err) = run_locked(dir.path(), dir.path(), &args) else {
+        return;
+    };
+    let named = format!(
+        "cannot write to {}",
+        dir.path().canonicalize().unwrap().display()
+    );
+    assert!(err.contains(&named), "{err}");
+}
