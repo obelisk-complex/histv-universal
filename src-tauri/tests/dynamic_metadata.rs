@@ -259,6 +259,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
             has_hdr10plus: matches!(meta, Meta::Hdr10Plus),
             hdr10plus_profile: "A".into(),
             video_rotation: 0,
+            orientation: Default::default(),
             video_fps: 25.0,
             subtitle_stream_count: 0,
             subtitle_codecs: Vec::new(),
