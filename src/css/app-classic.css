@@ -195,6 +195,8 @@ html, body {
 
 .form-row { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s2); min-height: var(--ctl-h); }
 .form-row > label { font-size: 12px; color: var(--text); white-space: nowrap; flex-shrink: 0; }
+/* Five buttons do not fit beside their label in a narrow rail. */
+.form-row:has(> #peak-toggle) { flex-wrap: wrap; }
 
 .form-row input[type="text"], .form-row input[type="number"], .form-row select,
 .settings-footer select, #destination-bar input[type="text"] {
@@ -334,12 +336,12 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 .col-check { width: 36px; text-align: center !important; }
 /* Columns with short, known contents get the width that shows them whole; the
    filename takes what is left. Status wraps between words. */
-#queue-table th:nth-child(3) { width: 66px; }
-#queue-table th:nth-child(4) { width: 104px; }
-#queue-table th:nth-child(5) { width: 92px; }
+#queue-table th:nth-child(3) { width: 76px; }
+#queue-table th:nth-child(4) { width: 84px; }
+#queue-table th:nth-child(5) { width: 88px; }
 #queue-table th:nth-child(6) { width: 60px; }
-#queue-table th:nth-child(7) { width: 84px; }
-#queue-table th:nth-child(8) { width: 110px; }
+#queue-table th:nth-child(7) { width: 96px; }
+#queue-table th:nth-child(8) { width: 118px; }
 #queue-table th:nth-child(9) { width: 124px; }
 #queue-table td:nth-child(9) { white-space: normal; }
 #queue-table th:nth-child(3), #queue-table td:nth-child(3),
@@ -353,6 +355,9 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
   padding: var(--s2) var(--s3); font-size: 12px; border-bottom: 1px solid var(--surface-dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: transparent;
 }
+/* A longer size or bitrate wraps between words instead of being cut. */
+#queue-table td:nth-child(3), #queue-table td:nth-child(4),
+#queue-table td:nth-child(7), #queue-table td:nth-child(8) { white-space: normal; }
 #queue-table td:nth-child(2) { font-weight: 500; }
 #queue-table td:nth-child(3), #queue-table td:nth-child(4),
 #queue-table td:nth-child(5), #queue-table td:nth-child(7),
@@ -484,7 +489,7 @@ tr.status-cancelled .status-icon, tr.status-metadatalost .status-icon, tr.status
 .modal-wide { max-width: 680px; }
 @keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
 .modal-title { font-size: 16px; font-weight: 700; margin-bottom: var(--s3); color: var(--text); }
-.modal-body { font-size: 13px; color: var(--text-muted); line-height: 1.55; margin-bottom: var(--s4); }
+.modal-body { overflow-wrap: anywhere; font-size: 13px; color: var(--text-muted); line-height: 1.55; margin-bottom: var(--s4); }
 .modal-buttons { display: flex; gap: var(--s2); justify-content: flex-end; flex-wrap: wrap; }
 .preflight-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: var(--s1); }
 .preflight-table thead tr { border-bottom: 1px solid var(--glass-border); }
