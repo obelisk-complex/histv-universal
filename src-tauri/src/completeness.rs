@@ -537,6 +537,7 @@ pub(crate) async fn run(
             let _ = child.kill().await;
             return Err("the check was cancelled".into());
         }
+        crate::suspend::while_paused(child.id(), control).await;
         tokio::select! {
             line = lines.next_segment() => match line.map_err(could_not_run)? {
                 Some(line) => each(String::from_utf8_lossy(&line).trim_end()),

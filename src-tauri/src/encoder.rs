@@ -4003,12 +4003,7 @@ async fn run_ffmpeg_with_progress(
             break;
         }
 
-        while ctx.batch_control.is_paused() {
-            if ctx.batch_control.should_cancel_current() || ctx.batch_control.should_cancel_all() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
+        crate::suspend::while_paused(child.id(), ctx.batch_control).await;
 
         if file_duration > 0.0 {
             let now = std::time::Instant::now();

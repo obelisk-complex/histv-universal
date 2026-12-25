@@ -7,6 +7,7 @@ use histv_lib::encoder::{run_encode_loop, stop_batch, BatchSettings, EncoderInfo
 use histv_lib::events::{BatchControl, EventSink};
 use histv_lib::queue::{add_paths_to_queue, QueueItem};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 struct Sink;
@@ -27,6 +28,8 @@ impl EventSink for Sink {
     fn post_batch(&self, _: &str, _: u32) {}
 }
 
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
 struct Control;
 
 impl BatchControl for Control {
@@ -37,7 +40,7 @@ impl BatchControl for Control {
         false
     }
     fn is_paused(&self) -> bool {
-        false
+        PAUSED.load(SeqCst)
     }
     fn clear_cancel_current(&self) {}
     fn overwrite_always(&self) -> bool {
@@ -151,6 +154,9 @@ exec sleep 60
     };
     assert!(names(&media).iter().any(|n| n.contains("histv-tmp")));
 
+    // Closing while paused has to work as well.
+    PAUSED.store(true, SeqCst);
+    tokio::time::sleep(Duration::from_millis(600)).await;
     stop_batch(task).await;
 
     for _ in 0..100 {

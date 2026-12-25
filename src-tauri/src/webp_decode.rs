@@ -602,6 +602,14 @@ pub async fn transcode_animated_webp(
     let mut damaged: Option<String> = None;
 
     for (i, frame) in frames.iter().enumerate() {
+        // Unread and unfed, both ffmpeg processes stall on their pipes.
+        while batch_control.is_paused()
+            && !batch_control.should_cancel_current()
+            && !batch_control.should_cancel_all()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
         // Check for cancellation
         if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
             was_cancelled = true;
