@@ -30,9 +30,11 @@ function element(id, doc) {
     removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter(f => f !== fn); },
     dispatch(type, event = {}) { for (const fn of [...(listeners[type] || [])]) fn({ type, preventDefault() {}, target: el, ...event }); },
     // As in a browser, a disabled button gets no click.
-    click() { if (!el.disabled) el.dispatch('click'); },
+    click() { if (!el.disabled) { el.focus(); el.dispatch('click'); } },
     appendChild() {},
-    focus() { doc.activeElement = el; },
+    focus() { if (!el.disabled) doc.activeElement = el; },
+    // The dialog the element sits in, if that dialog is closed.
+    closest: () => null,
     setAttribute() {},
     querySelector: () => null,
     querySelectorAll: () => [],
@@ -40,8 +42,12 @@ function element(id, doc) {
   return el;
 }
 
-// The delete dialog's buttons, in page order.
-const DIALOG_BUTTONS = { 'modal-delete-confirm': ['#dc-yes', '#dc-no'] };
+// Each dialog's buttons, in page order.
+const DIALOG_BUTTONS = {
+  'modal-delete-confirm': ['#dc-yes', '#dc-no'],
+  'modal-preflight': ['#pf-download', '#pf-continue', '#pf-cancel'],
+  'modal-unknown-codec': ['#uc-continue', '#uc-cancel'],
+};
 
 // `replies` overrides what a backend command answers.
 function loadApp({ replies = {}, codec = 'h264' } = {}) {
@@ -54,6 +60,11 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
       const el = element(selector.replace(/^#/, ''), doc);
       el.querySelectorAll = () => (DIALOG_BUTTONS[el.id] || []).map(get);
       elements.set(selector, el);
+      for (const [dialog, buttons] of Object.entries(DIALOG_BUTTONS)) {
+        if (buttons.includes(selector)) {
+          el.closest = () => get('#' + dialog).classList.contains('visible') ? null : get('#' + dialog);
+        }
+      }
     }
     return elements.get(selector);
   };
@@ -62,6 +73,8 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
     ? [...elements.values()].filter(e => e.id.startsWith('modal-') && e.classList.contains('visible'))
     : [];
   doc.title = '';
+  doc.body = element('body', doc);
+  doc.activeElement = doc.body;
   doc.createElement = () => element('', doc);
 
   const queue = [{ fileName: 'holiday.mkv', status: 'Pending', videoCodec: codec }];
@@ -280,6 +293,7 @@ describe('One start at a time', () => {
       const app = loadApp(options);
       await leave(app);
       assert.equal(startDisabled(app), false);
+      assert.equal(app.doc.activeElement, app.$('#btn-start'));
       const before = app.commands().length;
       app.$('#chk-delete-source').checked = false;
       await app.click('#btn-start');
@@ -294,5 +308,22 @@ describe('One start at a time', () => {
     await app.click('#uc-continue');
     assert.equal(startDisabled(app), true);
     assert.equal(app.startCalls().length, 1);
+  });
+
+  it('moves focus from Start to Pause once the batch has started', async () => {
+    const app = loadApp();
+    app.$('#chk-delete-source').checked = true;
+    await app.click('#btn-start');
+    await app.click('#dc-yes');
+    await app.emit('batch-started');
+    assert.equal(app.doc.activeElement, app.$('#btn-pause'));
+  });
+
+  it('leaves focus where the user has since put it', async () => {
+    const app = loadApp();
+    await app.click('#btn-start');
+    app.$('#txt-output-folder').focus();
+    await app.emit('batch-started');
+    assert.equal(app.doc.activeElement, app.$('#txt-output-folder'));
   });
 });
