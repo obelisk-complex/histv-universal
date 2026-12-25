@@ -2310,6 +2310,12 @@
       });
       btnPause.addEventListener('click', togglePause);
 
+      // Unticking must also reach a batch that is already running.
+      chkDeleteSource.addEventListener('change', () => {
+        invoke('set_delete_source', { enabled: chkDeleteSource.checked })
+          .catch(e => console.error('Delete source update error:', e));
+      });
+
       // Browse output folder
       $('#btn-browse-output').addEventListener('click', async () => {
         try {
