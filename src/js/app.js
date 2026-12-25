@@ -3216,7 +3216,7 @@
 
       // The check of an output against its original, one step at a time. It
       // reads the whole file, so it takes minutes on a long film.
-      listen('check-progress', (event) => {
+      on('check-progress', (event) => {
         const [step, percent] = event.payload;
         if (jobStatus.textContent !== step) {
           jobStatus.textContent = step;
