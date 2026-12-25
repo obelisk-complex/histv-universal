@@ -27,6 +27,9 @@ pub enum QueueItemStatus {
     /// The output was written without all of the source's Dolby Vision or
     /// HDR10+ metadata. The source is kept.
     MetadataLost,
+    /// The output could not be shown to carry all of the source, so the
+    /// source is kept and the output saved beside it or elsewhere.
+    OriginalKept,
 }
 
 impl std::fmt::Display for QueueItemStatus {
@@ -41,6 +44,7 @@ impl std::fmt::Display for QueueItemStatus {
             Self::Cancelled => write!(f, "Cancelled"),
             Self::NotConverted => write!(f, "NotConverted"),
             Self::MetadataLost => write!(f, "MetadataLost"),
+            Self::OriginalKept => write!(f, "OriginalKept"),
         }
     }
 }
@@ -305,7 +309,8 @@ pub fn requeue_items(queue: &mut [QueueItem], indices: &[usize]) {
                 | QueueItemStatus::Skipped
                 | QueueItemStatus::Cancelled
                 | QueueItemStatus::NotConverted
-                | QueueItemStatus::MetadataLost => {
+                | QueueItemStatus::MetadataLost
+                | QueueItemStatus::OriginalKept => {
                     queue[idx].status = QueueItemStatus::Pending;
                 }
                 _ => {}
@@ -323,7 +328,8 @@ pub fn requeue_all(queue: &mut [QueueItem]) {
             | QueueItemStatus::Skipped
             | QueueItemStatus::Cancelled
             | QueueItemStatus::NotConverted
-            | QueueItemStatus::MetadataLost => {
+            | QueueItemStatus::MetadataLost
+            | QueueItemStatus::OriginalKept => {
                 item.status = QueueItemStatus::Pending;
             }
             _ => {}

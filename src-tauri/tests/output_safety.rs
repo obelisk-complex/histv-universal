@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
+mod common;
+
 static SETUP: Once = Once::new();
 
 /// Install the stub ffmpeg and a private staging dir, once per process.
@@ -40,6 +42,8 @@ fn setup() {
 case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
+# The completeness check's decode of the source.
+[ "$last" = - ] && exit 0
 case "$in" in *HWFAIL*) case "$*" in *nvenc*) printf partial > "$last"; exit 1 ;; esac ;; esac
 case "$in" in *ENCFAIL*) printf partial > "$last"; exit 1 ;; esac
 {{ printf 'ENCODED:'; cat "$in"; }} > "$last"
@@ -51,6 +55,7 @@ exit 0
         std::fs::write(&stub, script).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_stub_ffprobe(&bin);
         std::env::set_var("HISTV_TMP", root.join("staging"));
         histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
     });
