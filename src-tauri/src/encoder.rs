@@ -1488,15 +1488,14 @@ async fn handle_post_encode(
             // logic (size check, replace rename) works unchanged.
             let dv_staging = temp_output_file.with_extension("histv-dv.mp4");
 
-            match dovi_pipeline::inject_and_package(
+            let step = dovi_pipeline::inject_and_package(
                 temp_output_file,
                 temp_output_file, // audio source: use encoded audio, not original
                 &dv_staging,
                 rpus,
                 sink,
-            )
-            .await
-            {
+            );
+            match crate::suspend::scope(batch_control, step).await {
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
@@ -1530,14 +1529,13 @@ async fn handle_post_encode(
         if temp_output_file.exists() {
             let injected_output = temp_output_file.with_extension(format!("hdr10p.{}", ext));
 
-            match hdr10plus_pipeline::inject_hdr10plus(
+            let step = hdr10plus_pipeline::inject_hdr10plus(
                 temp_output_file,
                 &injected_output,
                 meta,
                 sink,
-            )
-            .await
-            {
+            );
+            match crate::suspend::scope(batch_control, step).await {
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
@@ -2545,14 +2543,13 @@ async fn encode_single_file(
             "  Dolby Vision Profile {} detected - extracting RPU data for preservation",
             profile,
         ));
-        match dovi_pipeline::extract_rpus(
+        let step = dovi_pipeline::extract_rpus(
             std::path::Path::new(&item_full_path),
             profile,
             item_dovi_bl_compat_id,
             sink,
-        )
-        .await
-        {
+        );
+        match crate::suspend::scope(batch_control, step).await {
             Ok(rpus) => {
                 if rpus.incomplete {
                     loss.dovi("Dolby Vision RPU extraction incomplete (DV lines in the log)");
@@ -2577,9 +2574,9 @@ async fn encode_single_file(
     #[cfg(feature = "dovi")]
     let extracted_hdr10plus = if is_hdr10plus_tier2 && !is_copy {
         sink.log("  HDR10+ detected - extracting dynamic metadata for preservation");
-        match hdr10plus_pipeline::extract_hdr10plus(std::path::Path::new(&item_full_path), sink)
-            .await
-        {
+        let step =
+            hdr10plus_pipeline::extract_hdr10plus(std::path::Path::new(&item_full_path), sink);
+        match crate::suspend::scope(batch_control, step).await {
             Ok(meta) => {
                 if meta.encode_failures > 0 || meta.order_unverified {
                     loss.hdr10plus("HDR10+ extraction incomplete (HDR10+ lines in the log)");

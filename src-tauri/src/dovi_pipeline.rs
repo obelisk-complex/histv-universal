@@ -307,7 +307,8 @@ pub async fn inject_and_package(
 
     // Step 3: Extract audio from original source
     let audio_aac = temp_dir.path().join("audio.aac");
-    let audio_output = ffbin::ffmpeg_command()
+    let mut extract = ffbin::ffmpeg_command();
+    extract
         .args([
             "-y",
             "-i",
@@ -319,19 +320,15 @@ pub async fn inject_and_package(
             &audio_aac.to_string_lossy(),
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-    let has_audio = match audio_output {
-        Ok(child) => match child.wait_with_output().await {
-            Ok(o) => {
-                if !o.status.success() {
-                    let stderr = String::from_utf8_lossy(&o.stderr);
-                    sink.log(&format!("  DV audio extract stderr: {stderr}"));
-                }
-                o.status.success()
+        .stderr(std::process::Stdio::piped());
+    let has_audio = match crate::suspend::helper_output(&mut extract).await {
+        Ok(o) => {
+            if !o.status.success() {
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                sink.log(&format!("  DV audio extract stderr: {stderr}"));
             }
-            Err(_) => false,
-        },
+            o.status.success()
+        }
         Err(_) => false,
     };
 
@@ -397,11 +394,12 @@ pub async fn inject_and_package(
     mp4box_args.push("-new".into());
     mp4box_args.push(final_mp4_path.to_string_lossy().to_string());
 
-    let mp4box_output = crate::dovi_tools::mp4box_command()
+    let mut package = crate::dovi_tools::mp4box_command();
+    package
         .args(&mp4box_args)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stderr(std::process::Stdio::piped());
+    let mp4box_output = crate::suspend::helper_output(&mut package)
         .await
         .map_err(|e| format!("Failed to launch MP4Box: {e}"))?;
 
