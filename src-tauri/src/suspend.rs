@@ -88,19 +88,56 @@ pub async fn wait_with_output(
 
 /// Suspended for as long as this lives. Declare it after the child, so that a
 /// dropped task continues the process before killing it.
-struct Suspended(u32);
+struct Suspended {
+    pid: u32,
+    /// Kills the process if the app dies while it is suspended.
+    #[cfg(unix)]
+    guard: Option<std::process::Child>,
+}
 
 impl Suspended {
     fn new(pid: u32) -> Self {
+        #[cfg(unix)]
+        let guard = guard(pid);
         set(pid, true);
-        Self(pid)
+        Self {
+            pid,
+            #[cfg(unix)]
+            guard,
+        }
     }
 }
 
 impl Drop for Suspended {
     fn drop(&mut self) {
-        set(self.0, false);
+        // The guard goes first, so that it cannot act on a running process.
+        #[cfg(unix)]
+        if let Some(mut guard) = self.guard.take() {
+            let _ = guard.kill();
+            let _ = guard.wait();
+        }
+        set(self.pid, false);
     }
+}
+
+/// A shell that waits on a pipe from this process, which closes however the
+/// app ends, and then kills `pid`. Nothing else continues a suspended child.
+#[cfg(unix)]
+fn guard(pid: u32) -> Option<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    if pid == 0 {
+        return None;
+    }
+    std::process::Command::new("sh")
+        .args(["-c", "read _; kill -9 \"$0\"", &pid.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group: a signal to the app's group must not take it too.
+        .process_group(0)
+        .spawn()
+        .ok()
 }
 
 #[cfg(unix)]
@@ -167,6 +204,41 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("{what}");
+    }
+
+    #[tokio::test]
+    async fn a_suspended_process_dies_with_the_app() {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let mut suspended = Suspended::new(pid);
+        wait_for("not suspended", || state(pid) == Some('T')).await;
+        // What the kernel does to the pipe when the app is killed.
+        drop(suspended.guard.as_mut().unwrap().stdin.take());
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the suspended process was left behind")
+            .unwrap();
+        assert!(!status.success());
+    }
+
+    #[tokio::test]
+    async fn a_resumed_process_is_left_running() {
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let suspended = Suspended::new(pid);
+        wait_for("not suspended", || state(pid) == Some('T')).await;
+        drop(suspended);
+        wait_for("not continued", || state(pid) == Some('S')).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(state(pid), Some('S'));
     }
 
     #[tokio::test]
