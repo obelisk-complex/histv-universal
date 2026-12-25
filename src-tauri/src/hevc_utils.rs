@@ -488,7 +488,7 @@ const TIMING_TOLERANCE: f64 = 0.02;
 /// an ADTS file drops, and is below what a viewer notices.
 const SYNC_TOLERANCE: f64 = 0.05;
 
-/// The kind of every audio and subtitle stream, in order of kind.
+/// The kind of every audio, subtitle and attachment stream, in order of kind.
 async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
     let out = crate::ffmpeg::ffprobe_command()
         .args(["-v", "error", "-show_entries", "stream=codec_type"])
@@ -505,7 +505,7 @@ async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
     let mut kinds: Vec<String> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .map(|l| l.trim_end_matches(',').to_string())
-        .filter(|k| k == "audio" || k == "subtitle")
+        .filter(|k| matches!(k.as_str(), "audio" | "subtitle" | "attachment"))
         .collect();
     kinds.sort();
     Ok(kinds)
@@ -538,8 +538,8 @@ pub async fn picture_count(path: &Path) -> Result<usize, String> {
     Ok(packet_times(path, "v:0").await?.len())
 }
 
-/// Check that `rebuilt`, packaged from raw HEVC, keeps every audio and
-/// subtitle track of `encoded` and shows each picture when it does. Raw HEVC
+/// Check that `rebuilt`, packaged from raw HEVC, keeps every audio, subtitle
+/// and attachment track of `encoded` and shows each picture when it does. Raw HEVC
 /// carries no timestamps, so the packager assumes a constant frame rate and a
 /// zero start.
 pub async fn check_remux(encoded: &Path, rebuilt: &Path) -> Result<(), String> {
