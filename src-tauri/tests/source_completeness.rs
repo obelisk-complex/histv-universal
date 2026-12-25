@@ -617,7 +617,9 @@ fn attachments_are_carried_into_mkv_output() {
     // An encode that comes out larger is remuxed from the source instead.
     let dir = tempfile::tempdir().unwrap();
     let made = dir.path().join("small.mkv");
-    make_with_font(&made, &["-c:v", "mpeg4", "-q:v", "31"]);
+    let cover = dir.path().join("cover.jpg");
+    picture(&cover);
+    make_with_cover(&made, &cover, &["-c:v", "mpeg4", "-q:v", "31"]);
     // Named .webm so that its stated bitrate is not corrected from the file:
     // taken for a high one, it is encoded far above its real rate.
     let src = dir.path().join("small.webm");
@@ -629,6 +631,7 @@ fn attachments_are_carried_into_mkv_output() {
     assert!(log.contains("remuxing"), "{log}");
     assert_eq!(item.status, QueueItemStatus::Done, "{log}");
     assert!(tracks(&src).contains("attachment"), "{log}");
+    assert!(layout(&src).contains("attached_pic=1"), "{log}");
 }
 
 #[test]
@@ -642,40 +645,94 @@ fn attachments_that_the_output_cannot_hold_keep_the_original() {
     assert_survives_mp4(&src);
 }
 
-#[test]
-fn an_attached_cover_image_that_is_not_carried_over_keeps_the_original() {
-    if !setup() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let cover = dir.path().join("cover.jpg");
+/// A small picture in the format its name says.
+fn picture(path: &Path) {
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64"])
-        .args(["-frames:v", "1"])
-        .arg(&cover)
+        .args(["-frames:v", "1", "-update", "1"])
+        .arg(path)
         .status()
         .unwrap();
     assert!(status.success());
-    let src = dir.path().join("c.mkv");
+}
+
+/// An MKV with a font and then `cover` attached.
+fn make_with_cover(path: &Path, cover: &Path, video_codec: &[&str]) {
+    let font = path.with_file_name("f.ttf");
+    std::fs::write(&font, b"not really a font").unwrap();
+    let font_arg = font.to_string_lossy().into_owned();
     let cover_arg = cover.to_string_lossy().into_owned();
-    make(
-        &src,
-        VIDEO,
-        &[
-            "-c:v",
-            "libx264",
-            "-c:a",
-            "aac",
-            "-attach",
-            &cover_arg,
-            "-metadata:s:t:0",
-            "mimetype=image/jpeg",
-            "-metadata:s:t:0",
-            "filename=cover.jpg",
-        ],
-    );
-    let before = std::fs::read(&src).unwrap();
-    let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    let mime = if cover.extension().unwrap() == "png" {
+        "mimetype=image/png"
+    } else {
+        "mimetype=image/jpeg"
+    };
+    let name = format!("filename={}", cover.file_name().unwrap().to_string_lossy());
+    let mut args = vec!["-c:a", "aac"];
+    args.extend(video_codec);
+    args.extend([
+        "-attach",
+        &font_arg,
+        "-metadata:s:t:0",
+        "mimetype=application/x-truetype-font",
+        "-attach",
+        &cover_arg,
+        "-metadata:s:t:1",
+        mime,
+        "-metadata:s:t:1",
+        &name,
+    ]);
+    make(path, VIDEO, &args);
+    std::fs::remove_file(font).unwrap();
+}
+
+/// Each stream's type, whether it is cover art, and its attached name.
+fn layout(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries"])
+        .arg("stream=codec_type:stream_disposition=attached_pic:stream_tags=filename")
+        .args(["-of", "compact=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The bytes of the cover image, the second video stream of these files.
+fn cover_bytes(path: &Path) -> Vec<u8> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:1", "-c", "copy", "-f", "image2pipe", "-"])
+        .output()
+        .unwrap();
+    out.stdout
+}
+
+#[test]
+fn an_mkv_cover_image_is_carried_over_as_an_attachment() {
+    if !setup() {
+        return;
+    }
+    for (name, threshold) in [("cover.jpg", ENCODE), ("cover.png", COPY)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join(name);
+        picture(&cover);
+        let src = dir.path().join("c.mkv");
+        make_with_cover(&src, &cover, &["-c:v", "libx264"]);
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert!(std::fs::read(&src).unwrap() != before, "{log}");
+        let got = layout(&src);
+        let line = format!("codec_type=video|disposition:attached_pic=1|tag:filename={name}");
+        assert!(got.contains(&line), "{got}\n{log}");
+        assert_eq!(got.matches("codec_type=video").count(), 2, "{got}");
+        assert_eq!(got.matches("codec_type=attachment").count(), 1, "{got}");
+        assert_eq!(cover_bytes(&src), std::fs::read(&cover).unwrap(), "{got}");
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let left = entry.unwrap().file_name();
+            assert!(!left.to_string_lossy().contains("histv-tmp"), "{left:?}");
+        }
+    }
 }
