@@ -10,7 +10,7 @@
 use histv_lib::encoder::{run_encode_loop, BatchSettings};
 use histv_lib::events::{BatchControl, EventSink};
 use histv_lib::probe::ProbeResult;
-use histv_lib::queue::{AudioStreamInfo, QueueItem, QueueItemStatus};
+use histv_lib::queue::{QueueItem, QueueItemStatus};
 use histv_lib::staging::WaveItem;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -245,10 +245,12 @@ fn pictures(video: &Path) -> Vec<Vec<u8>> {
         text(video),
         "-map",
         "0:v:0",
+        // Number the pictures so none is dropped or repeated; -fps_mode is
+        // newer than ffmpeg 4.4.
         "-vf",
-        "scale=80:60,format=gray",
-        "-fps_mode",
-        "passthrough",
+        "scale=80:60,format=gray,settb=1/30,setpts=N",
+        "-r",
+        "30",
         "-f",
         "rawvideo",
         "-",
@@ -275,7 +277,7 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         "-crf",
         "4",
         "-x265-params",
-        "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1",
+        "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
         "-f",
         "hevc",
         text(&raw),
@@ -322,14 +324,15 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
     assert_eq!(picture, FRAMES);
     std::fs::write(&raw, with_meta).unwrap();
 
-    // Give each packet its time; raw HEVC carries none.
+    // Give each packet its time; raw HEVC carries none. ffmpeg 4.4 splits a
+    // bitstream filter list at every comma, so the expressions use none.
     let pts: Vec<String> = shown
         .iter()
         .enumerate()
-        .map(|(d, &n)| format!("eq(N\\,{d})*{}", seconds(n)))
+        .map(|(d, &n)| format!("not(N-{d})*{}", seconds(n)))
         .collect();
     let dts: Vec<String> = (0..FRAMES)
-        .map(|d| format!("eq(N\\,{d})*{}", seconds(d)))
+        .map(|d| format!("not(N-{d})*{}", seconds(d)))
         .collect();
     // Decode times run a fixed second ahead of presentation.
     let setts = format!(
@@ -337,6 +340,7 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         pts.join("+"),
         dts.join("+")
     );
+    let timed = path.with_extension("timed.mp4");
     ffmpeg(&[
         "-framerate",
         "30000/1001",
@@ -352,8 +356,26 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         audio,
         "-bsf:v",
         &setts,
-        text(path),
+        text(&timed),
     ]);
+    if path.extension().is_some_and(|e| e == "mkv") {
+        // ffmpeg 4.4 scales setts times wrongly when writing Matroska itself,
+        // and copies negative decode times into it unevenly.
+        ffmpeg(&[
+            "-i",
+            text(&timed),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            text(path),
+        ]);
+        std::fs::remove_file(&timed).unwrap();
+    } else {
+        std::fs::rename(&timed, path).unwrap();
+    }
     std::fs::remove_file(&raw).unwrap();
 }
 
@@ -380,32 +402,19 @@ fn replace_with_audio(meta: Meta, ext: &str, audio: &str, seconds: &dyn Fn(usize
     source_clip(&source, meta, audio, seconds);
     let original = dir.path().join(format!("original.{ext}"));
     std::fs::copy(&source, &original).unwrap();
+    // As probed; Dolby Vision clips carry no configuration record to read.
+    let mut probe = probe_of(&source);
+    if matches!(meta, Meta::Dovi) {
+        probe.dovi_profile = Some(8);
+        probe.dovi_bl_compat_id = Some(1);
+    }
     let item = QueueItem {
         full_path: source.to_string_lossy().into_owned(),
         file_name: format!("clip.{ext}"),
         base_name: "clip".into(),
         status: QueueItemStatus::Pending,
         source_bytes: std::fs::metadata(&source).unwrap().len(),
-        probe: ProbeResult {
-            video_codec: "hevc".into(),
-            video_width: 320,
-            video_height: 240,
-            video_bitrate_bps: 40_000_000.0,
-            video_bitrate_mbps: 40.0,
-            is_hdr: true,
-            color_transfer: "smpte2084".into(),
-            audio_streams: vec![AudioStreamInfo {
-                index: 0,
-                codec: audio.into(),
-                bitrate_kbps: 128,
-            }],
-            duration_secs: 2.0,
-            dovi_profile: matches!(meta, Meta::Dovi).then_some(8),
-            dovi_bl_compat_id: matches!(meta, Meta::Dovi).then_some(1),
-            has_hdr10plus: matches!(meta, Meta::Hdr10Plus),
-            video_fps: 29.97,
-            subtitle_stream_count: 0,
-        },
+        probe,
     };
     let settings = BatchSettings {
         compatibility_mode: false,
@@ -454,6 +463,13 @@ fn replace_with_audio(meta: Meta, ext: &str, audio: &str, seconds: &dyn Fn(usize
     }
 }
 
+fn probe_of(video: &Path) -> ProbeResult {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(histv_lib::probe::probe_file(text(video), &Sink::default()))
+        .unwrap()
+}
+
 impl Job {
     fn log(&self) -> String {
         self.sink.0.lock().unwrap().join("\n")
@@ -481,6 +497,7 @@ impl Job {
         assert_eq!(codecs(&output), codecs(&self.original), "{}", self.log());
 
         let (want, got) = (pictures(&self.original), pictures(&output));
+        assert_eq!((want.len(), got.len()), (FRAMES, FRAMES));
         for (n, picture) in got.iter().enumerate() {
             let distance = |other: &Vec<u8>| -> u64 {
                 picture
@@ -552,6 +569,24 @@ fn constant(n: usize) -> f64 {
 /// Half the clip at 30000/1001 fps, half at a third of that.
 fn variable(n: usize) -> f64 {
     constant(n + 2 * n.saturating_sub(FRAMES / 2))
+}
+
+/// HDR10+ is per-frame side data: the probe has to read a picture to find it.
+#[test]
+fn probe_finds_hdr10plus_in_a_real_clip() {
+    if !has_x265() {
+        return;
+    }
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    for ext in ["mp4", "mkv"] {
+        let clip = dir.path().join(format!("plus.{ext}"));
+        source_clip(&clip, Meta::Hdr10Plus, "aac", &constant);
+        assert!(probe_of(&clip).has_hdr10plus, "{ext}");
+    }
+    let clip = dir.path().join("dovi.mp4");
+    source_clip(&clip, Meta::Dovi, "aac", &constant);
+    assert!(!probe_of(&clip).has_hdr10plus, "PQ without HDR10+");
 }
 
 #[test]

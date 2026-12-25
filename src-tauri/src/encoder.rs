@@ -440,6 +440,23 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
     (video_encoders, audio_encoders)
 }
 
+/// Run `cmd` with a null stdin and collect its output, or `None` if it
+/// cannot start or outlives `limit` (the child is then killed).
+pub(crate) async fn output_with_timeout(
+    mut cmd: tokio::process::Command,
+    limit: std::time::Duration,
+) -> Option<std::process::Output> {
+    let child = cmd
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()
+}
+
 /// Test a hardware encoder by encoding a single black frame to a temp file.
 /// Returns true if the encoder produced output successfully.
 async fn test_encode(encoder_name: &str) -> bool {
