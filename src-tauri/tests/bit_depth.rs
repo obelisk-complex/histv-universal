@@ -251,12 +251,36 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
         dir.path().join("clip.mkv")
     };
     let done = queue[0].status == QueueItemStatus::Done;
+    // An HDR source converted to SDR is compared with the same tone mapping.
+    let tone_mapped = source.hdr && !options.preserve_hdr && !options.compat;
+    let reference = if done && tone_mapped {
+        let path = dir.path().join("reference.mkv");
+        run(&[
+            "-v",
+            "error",
+            "-i",
+            copy.to_str().unwrap(),
+            "-vf",
+            "zscale=t=linear,tonemap=hable:desat=0,\
+             zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le",
+            "-c:v",
+            "ffv1",
+            path.to_str().unwrap(),
+        ]);
+        path
+    } else {
+        copy.clone()
+    };
     let log = sink.logs.lock().unwrap().join("\n");
     Outcome {
         status: queue[0].status.clone(),
         source_untouched,
         output: done.then(|| stream(&written)),
-        psnr: if done { psnr(&written, &copy) } else { 0.0 },
+        psnr: if done {
+            psnr(&written, &reference)
+        } else {
+            0.0
+        },
         log,
     }
 }
@@ -264,9 +288,8 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
 async fn converts(source: Source, options: Options, encoders: &[EncoderInfo], want: &str) {
     let got = convert(source, options, encoders).await;
     assert_eq!(got.output.as_deref(), Some(want), "{source:?}\n{}", got.log);
-    // Tone mapping changes the picture by intent.
-    let same_range = !source.hdr || (options.preserve_hdr && !options.compat);
-    if same_range {
+    // Compatibility mode's tone mapping changes the picture by intent.
+    if !(source.hdr && options.compat) {
         assert!(got.psnr > 30.0, "{source:?}: {} dB\n{}", got.psnr, got.log);
     }
 }
@@ -338,6 +361,30 @@ async fn an_eight_bit_output_never_takes_a_ten_bit_original_away() {
         assert!(got.source_untouched, "{}", got.log);
         assert_eq!(got.status, QueueItemStatus::OriginalKept, "{}", got.log);
         assert!(got.log.contains("8-bit"), "{}", got.log);
+    }
+}
+
+#[tokio::test]
+async fn a_ten_bit_output_never_takes_a_deeper_original_away() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    for pix_fmt in ["yuv420p12le", "gbrp16le"] {
+        let source = Source {
+            codec: &["ffv1"],
+            pix_fmt,
+            ..HEVC
+        };
+        for delete_source in [false, true] {
+            let options = Options {
+                delete_source,
+                ..REPLACE
+            };
+            let got = convert(source, options, &software()).await;
+            assert!(got.source_untouched, "{pix_fmt}\n{}", got.log);
+            assert_eq!(got.status, QueueItemStatus::OriginalKept, "{}", got.log);
+            assert!(got.log.contains("10-bit"), "{}", got.log);
+        }
     }
 }
 

@@ -363,9 +363,13 @@ fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
         }
     }
     for (a, b) in source.kind("video").zip(output.kind("video")) {
-        let deep = |s: &Stream| crate::probe::is_high_bit_depth(&s.pix_fmt);
-        if !compat && deep(a) && !deep(b) {
-            return Err("the output is 8-bit and the original has more than 8 bits".into());
+        let depth = |s: &Stream| crate::probe::bit_depth(&s.pix_fmt);
+        if !compat && depth(b) < depth(a) {
+            return Err(format!(
+                "the output is {}-bit and the original is {}-bit",
+                depth(b),
+                depth(a)
+            ));
         }
     }
     // Attached files such as fonts, and cover images in any container.
