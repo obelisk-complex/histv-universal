@@ -219,7 +219,7 @@ async fn subtitle_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<
         }
         let mut codec = String::new();
         let mut flags = Vec::new();
-        for (key, value) in line.split('|').filter_map(|f| f.split_once('=')) {
+        for (key, value) in crate::probe::compact_fields(line) {
             if key == "codec_name" {
                 codec = value.to_string();
             } else if let (Some(flag), "1") = (key.strip_prefix("disposition:"), value) {
