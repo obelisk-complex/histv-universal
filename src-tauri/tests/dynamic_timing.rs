@@ -288,10 +288,12 @@ fn pictures(video: &Path) -> Vec<Vec<u8>> {
         text(video),
         "-map",
         "0:v:0",
+        // Number the pictures so none is dropped or repeated; -fps_mode is
+        // newer than ffmpeg 4.4.
         "-vf",
-        "scale=80:60,format=gray",
-        "-fps_mode",
-        "passthrough",
+        "scale=80:60,format=gray,settb=1/30,setpts=N",
+        "-r",
+        "30",
         "-f",
         "rawvideo",
         "-",
@@ -318,7 +320,7 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         "-crf",
         "4",
         "-x265-params",
-        "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1",
+        "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
         "-f",
         "hevc",
         text(&raw),
@@ -365,14 +367,15 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
     assert_eq!(picture, FRAMES);
     std::fs::write(&raw, with_meta).unwrap();
 
-    // Give each packet its time; raw HEVC carries none.
+    // Give each packet its time; raw HEVC carries none. ffmpeg 4.4 splits a
+    // bitstream filter list at every comma, so the expressions use none.
     let pts: Vec<String> = shown
         .iter()
         .enumerate()
-        .map(|(d, &n)| format!("eq(N\\,{d})*{}", seconds(n)))
+        .map(|(d, &n)| format!("not(N-{d})*{}", seconds(n)))
         .collect();
     let dts: Vec<String> = (0..FRAMES)
-        .map(|d| format!("eq(N\\,{d})*{}", seconds(d)))
+        .map(|d| format!("not(N-{d})*{}", seconds(d)))
         .collect();
     // Decode times run a fixed second ahead of presentation.
     let setts = format!(
@@ -380,6 +383,7 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         pts.join("+"),
         dts.join("+")
     );
+    let timed = path.with_extension("timed.mp4");
     ffmpeg(&[
         "-framerate",
         "30000/1001",
@@ -395,8 +399,26 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         audio,
         "-bsf:v",
         &setts,
-        text(path),
+        text(&timed),
     ]);
+    if path.extension().is_some_and(|e| e == "mkv") {
+        // ffmpeg 4.4 scales setts times wrongly when writing Matroska itself,
+        // and copies negative decode times into it unevenly.
+        ffmpeg(&[
+            "-i",
+            text(&timed),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            text(path),
+        ]);
+        std::fs::remove_file(&timed).unwrap();
+    } else {
+        std::fs::rename(&timed, path).unwrap();
+    }
     std::fs::remove_file(&raw).unwrap();
 }
 
@@ -575,6 +597,7 @@ impl Job {
         assert_eq!(codecs(&output), codecs(&self.original), "{}", self.log());
 
         let (want, got) = (pictures(&self.original), pictures(&output));
+        assert_eq!((want.len(), got.len()), (FRAMES, FRAMES));
         for (n, picture) in got.iter().enumerate() {
             let distance = |other: &Vec<u8>| -> u64 {
                 picture
@@ -650,6 +673,30 @@ fn constant(n: usize) -> f64 {
 /// Half the clip at 30000/1001 fps, half at a third of that.
 fn variable(n: usize) -> f64 {
     constant(n + 2 * n.saturating_sub(FRAMES / 2))
+}
+
+/// HDR10+ is per-frame side data: the probe has to read a picture to find it.
+#[test]
+fn probe_finds_hdr10plus_in_a_real_clip() {
+    if !has_x265() {
+        return;
+    }
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let probe = |clip: &Path| {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(histv_lib::probe::probe_file(text(clip), &Sink::default()))
+            .unwrap()
+    };
+    for ext in ["mp4", "mkv"] {
+        let clip = dir.path().join(format!("plus.{ext}"));
+        source_clip(&clip, Meta::Hdr10Plus, "aac", &constant);
+        assert!(probe(&clip).has_hdr10plus, "{ext}");
+    }
+    let clip = dir.path().join("dovi.mp4");
+    source_clip(&clip, Meta::Dovi, "aac", &constant);
+    assert!(!probe(&clip).has_hdr10plus, "PQ without HDR10+");
 }
 
 #[test]
