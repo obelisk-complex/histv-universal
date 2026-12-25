@@ -425,7 +425,7 @@ fn healthy_sources_are_still_replaced() {
         assert_replaced("start offset", name, VIDEO, &off, false);
     }
     let mut vfr = std.to_vec();
-    vfr.extend(["-vf", "select='not(mod(n,7))+lt(n,50)'", "-fps_mode", "vfr"]);
+    vfr.extend(["-vf", "select='not(mod(n,7))+lt(n,50)'"]);
     assert_replaced("variable rate", "v.mkv", VIDEO, &vfr, false);
     let mut live = std.to_vec();
     live.extend(["-f", "matroska", "-live", "1"]);

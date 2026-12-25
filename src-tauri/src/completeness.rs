@@ -142,6 +142,8 @@ struct Stream {
 struct Scan {
     format: String,
     declared: Option<f64>,
+    /// Where the header says the file starts.
+    start_time: f64,
     streams: Vec<Stream>,
     chapters: usize,
     timecode: Option<String>,
@@ -224,6 +226,7 @@ impl Scan {
                 self.timecode = timecode(line);
                 self.format = field("format_name").unwrap_or_default().to_string();
                 self.declared = field("duration").and_then(seconds);
+                self.start_time = field("start_time").and_then(seconds).unwrap_or(0.0);
             }
             _ => {}
         }
@@ -278,10 +281,20 @@ impl Scan {
 
     /// The longest length the headers give, if they give one.
     fn declared(&self) -> Option<f64> {
-        self.media()
-            .filter_map(|s| s.declared)
-            .chain(self.declared)
-            .reduce(f64::max)
+        let tracks = self.media().filter_map(|s| s.declared).reduce(f64::max);
+        let mut file = self.declared;
+        // ffprobe 4.4 gives where an MP4 that starts late ends, not how long
+        // it is: its duration is then the start plus the longest track.
+        if let (Some(end), Some(longest)) = (file, tracks) {
+            let length = end - self.start_time;
+            if self.format.contains("mp4")
+                && self.start_time > 0.0
+                && (length - longest).abs() < 0.05
+            {
+                file = Some(length);
+            }
+        }
+        tracks.into_iter().chain(file).reduce(f64::max)
     }
 
     fn reaches_declared_length(&self) -> Result<(), String> {
@@ -393,7 +406,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration:stream=index,codec_name,codec_type,codec_tag_string,channels,duration\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,codec_tag_string,channels,duration\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time\
              :format_tags=timecode:chapter=id",
@@ -568,6 +581,20 @@ mod tests {
         assert!(file("matroska,webm").reaches_declared_length().is_ok());
         // Ten seconds late and six long, so ten short of sixteen.
         assert!(file("mpegts").reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn an_mp4_duration_that_counts_the_start_offset_is_not_a_length() {
+        // As ffprobe 4.4 reads six seconds offset by ten.
+        let file = |end: f64| {
+            scan(&[
+                &format!("packet|stream_index=0|pts_time=10.0|duration_time={}", end - 10.0),
+                "stream|index=0|codec_type=video|duration=6.000000",
+                "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|start_time=10.000000|duration=16.000000",
+            ])
+        };
+        assert!(file(16.0).reaches_declared_length().is_ok());
+        assert!(file(13.0).reaches_declared_length().is_err());
     }
 
     #[test]
