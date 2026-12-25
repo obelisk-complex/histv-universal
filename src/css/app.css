@@ -322,6 +322,9 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none;
 }
 .col-check { width: 36px; text-align: center !important; }
+/* Status is shown whole: wide enough for the longest word, wrapping between words. */
+#queue-table th:nth-child(9) { width: 124px; }
+#queue-table td:nth-child(9) { white-space: normal; }
 #queue-table th:nth-child(3), #queue-table td:nth-child(3),
 #queue-table th:nth-child(4), #queue-table td:nth-child(4),
 #queue-table th:nth-child(7), #queue-table td:nth-child(7),
@@ -361,7 +364,7 @@ tr.status-cancelled .status-badge::before, tr.status-metadatalost .status-badge:
 tr.status-skipped .status-badge::before { background: var(--text-muted); }
 tr.status-probing .status-badge::before { background: var(--accent); }
 tr.status-encoding .status-badge::before { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
-.status-icon { display: inline-block; width: 14px; height: 14px; vertical-align: middle; }
+.status-icon { display: inline-block; flex-shrink: 0; width: 14px; height: 14px; vertical-align: middle; }
 .status-icon svg { width: 100%; height: 100%; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 
