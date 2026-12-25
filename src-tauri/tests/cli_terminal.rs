@@ -104,7 +104,12 @@ struct Session {
 
 impl Session {
     /// Start histv-cli with the pseudo-terminal as its controlling terminal.
-    fn start(cols: u16, env: &[(&str, &str)], args: &[&str], sources: &[PathBuf]) -> Session {
+    fn start(
+        cols: u16,
+        env: &[(&str, Option<&str>)],
+        args: &[&str],
+        sources: &[PathBuf],
+    ) -> Session {
         let home = tempfile::tempdir().unwrap();
         let (mut master, mut slave) = (-1, -1);
         let mut size: libc::winsize = unsafe { std::mem::zeroed() };
@@ -137,11 +142,16 @@ impl Session {
             .env_remove("NO_COLOR")
             .env_remove("CLICOLOR")
             .env_remove("CLICOLOR_FORCE")
-            .envs(env.iter().copied())
             .current_dir(home.path())
             .stdin(slave.try_clone().unwrap())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave);
+        for (name, value) in env {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            };
+        }
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();
@@ -243,18 +253,9 @@ fn verbose_mode_shows_one_bar_below_the_log_and_removes_it() {
     }
     let dir = tempfile::tempdir().unwrap();
     let src = sources(dir.path(), 1, 20);
-    let args = [ENCODE, &["--log-level", "verbose"]].concat();
-    let mut s = Session::start(100, &[], &args, &src);
+    let args = [ENCODE, &["--log-level", "verbose", "--delete-source"]].concat();
+    let text = Session::start(100, &[], &args, &src).finish();
     let mut bars = Vec::new();
-    s.wait_for("a bar past the start", |t| {
-        screen(t, 100).iter().any(|l| {
-            is_bar(l) && {
-                let (filled, _, _) = split_bar(l);
-                filled > 4
-            }
-        })
-    });
-    let text = s.text();
     // Replay every prefix that ends in a carriage return: each state was on screen.
     for (i, _) in text.match_indices('\r') {
         let now: Vec<_> = screen(&text[..i], 100)
@@ -264,19 +265,27 @@ fn verbose_mode_shows_one_bar_below_the_log_and_removes_it() {
         assert!(now.len() <= 1, "two bars at once: {now:?}");
         bars.extend(now);
     }
-    assert!(bars.iter().any(|b| b.contains(" / ")), "{bars:?}");
+    for part in [" / ", "Checking the"] {
+        assert!(
+            bars.iter().any(|b| b.contains(part)),
+            "no {part:?}: {bars:?}"
+        );
+    }
     for bar in &bars {
         let (filled, empty, rest) = split_bar(bar);
         assert_eq!(filled + empty, 40, "{bar:?}");
         let (pct, times) = rest.split_once('%').unwrap_or_else(|| panic!("{bar:?}"));
         let pct: usize = pct.trim().parse().unwrap();
         assert!(filled.abs_diff(pct * 40 / 100) <= 1, "{bar:?}");
-        assert!(times.is_empty() || times.contains(" / "), "{bar:?}");
+        let times = times.trim();
+        assert!(
+            times.is_empty() || times.contains(" / ") || times.ends_with(char::is_alphabetic),
+            "{bar:?}"
+        );
     }
     assert!(text.contains("\x1b[36m"), "the filled part is cyan");
 
-    let all = s.finish();
-    let lines = screen(&all, 100);
+    let lines = screen(&text, 100);
     assert!(!lines.iter().any(|l| is_bar(l)), "{lines:#?}");
     assert!(
         lines
@@ -295,11 +304,29 @@ fn no_color_keeps_the_bar_and_drops_its_colour() {
     let dir = tempfile::tempdir().unwrap();
     let src = sources(dir.path(), 1, 5);
     let args = [ENCODE, &["--log-level", "verbose"]].concat();
-    let s = Session::start(100, &[("NO_COLOR", "1")], &args, &src);
+    let s = Session::start(100, &[("NO_COLOR", Some("1"))], &args, &src);
     let all = s.finish();
     let at = all.find(['━', '░']).expect("a bar");
     let line = &all[at..all[at..].find('%').unwrap() + at];
     assert!(!line.contains('\x1b'), "{line:?}");
+}
+
+#[test]
+fn a_terminal_that_cannot_redraw_a_line_gets_no_bar() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // Deleting the source has the output checked, which has a bar too.
+    let args = [ENCODE, &["--log-level", "verbose", "--delete-source"]].concat();
+    for term in [Some("dumb"), None] {
+        let src = sources(dir.path(), 1, 5);
+        let all = Session::start(100, &[("TERM", term)], &args, &src).finish();
+        assert!(!all.contains(['━', '░']), "TERM={term:?}: {all}");
+        assert!(all.contains("Checking the output against"), "{all}");
+        assert!(all.contains("Batch complete. Done: 1"), "{all}");
+    }
 }
 
 /// Width of the rule under the table header: the terminal width less two.
