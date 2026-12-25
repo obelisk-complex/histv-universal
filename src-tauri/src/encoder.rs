@@ -4004,7 +4004,9 @@ async fn run_encode_loop_impl(
 
     // Post-command
     if let Some(ref cmd) = settings.post_command {
-        if !cmd.is_empty() {
+        if was_cancelled || batch_control.should_cancel_all() {
+            sink.log("Post-command not run: the batch was cancelled");
+        } else if !cmd.is_empty() {
             sink.log(&format!("Running post-command: {}", cmd));
             #[cfg(unix)]
             {
