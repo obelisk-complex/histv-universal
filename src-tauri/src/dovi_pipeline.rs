@@ -305,12 +305,13 @@ pub async fn inject_and_package(
     // Step 3: Find the encoded MP4's audio and subtitle tracks. MP4Box imports
     // them straight from it by track ID, so every track and codec survives
     // (an ADTS side file accepted only AAC and kept only the first track).
+    // Not `stream=id`: ffprobe 4.4 prints it as "N/A" for MP4.
     let mut list = ffbin::ffprobe_command();
     list.args([
         "-v",
         "error",
         "-show_entries",
-        "stream=codec_type,id",
+        "stream=index,codec_type",
         "-of",
         "csv=p=0",
         &encoded_path.to_string_lossy(),
@@ -393,21 +394,16 @@ pub async fn inject_and_package(
 }
 
 /// MP4 track IDs of the non-video streams in ffprobe
-/// `-show_entries stream=codec_type,id -of csv=p=0` output (`audio,0x2`).
+/// `-show_entries stream=index,codec_type -of csv=p=0` output (`1,audio`)
+/// for an MP4 that ffmpeg wrote, where track ID is stream index + 1.
 pub fn non_video_track_ids(csv: &str) -> Vec<u32> {
     csv.lines()
         .filter_map(|line| {
-            // Lines can carry trailing empty fields ("audio,0x2,").
+            // Lines can carry trailing empty fields ("1,audio,").
             let mut fields = line.trim().split(',');
+            let index: u32 = fields.next()?.parse().ok()?;
             let kind = fields.next()?;
-            if kind == "video" {
-                return None;
-            }
-            let id = fields.next()?.trim();
-            let id = id
-                .strip_prefix("0x")
-                .map_or_else(|| id.parse().ok(), |hex| u32::from_str_radix(hex, 16).ok())?;
-            Some(id)
+            (kind != "video").then_some(index + 1)
         })
         .collect()
 }
@@ -576,11 +572,11 @@ mod tests {
     }
     #[test]
     fn non_video_track_ids_parses_ffprobe_csv() {
-        // Real ffprobe 6.1 output: the audio line has a trailing empty field.
-        let csv = "video,0x1\naudio,0x2,\naudio,0x3\nsubtitle,0x4\n";
+        // A side data section leaves a trailing field, or a blank line on 4.4.
+        let csv = "0,video\n1,audio,\n\n2,audio\n3,subtitle\n";
         assert_eq!(non_video_track_ids(csv), vec![2, 3, 4]);
-        assert_eq!(non_video_track_ids("video,0x1\n"), Vec::<u32>::new());
-        assert_eq!(non_video_track_ids("audio,7\ngarbage\n"), vec![7]);
+        assert_eq!(non_video_track_ids("0,video\n"), Vec::<u32>::new());
+        assert_eq!(non_video_track_ids("6,audio\ngarbage\n"), vec![7]);
     }
 
     #[test]
