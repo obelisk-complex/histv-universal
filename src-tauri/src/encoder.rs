@@ -809,6 +809,84 @@ pub fn preflight_scan(queue: &[QueueItem]) -> Vec<PreflightWarning> {
     warnings
 }
 
+/// Major release number from `ffmpeg -version` output ("ffmpeg version
+/// n8.1.3 ..."), or from a bare version string. `None` for builds without a
+/// release number ("N-12345-g...", "git-...", "2024-05-01-git-...").
+pub fn parse_ffmpeg_major(version_output: &str) -> Option<u32> {
+    let token = version_output
+        .lines()
+        .find_map(|l| l.strip_prefix("ffmpeg version "))
+        .unwrap_or(version_output)
+        .split_whitespace()
+        .next()?;
+    let token = token.strip_prefix('n').unwrap_or(token);
+    let (major, _) = token.split_once('.')?;
+    if major.is_empty() || !major.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    major.parse().ok()
+}
+
+/// Why VAAPI output cannot take HDR10+ injection with an old ffmpeg.
+pub const VAAPI_OLD_FFMPEG: &str = "this ffmpeg's demuxer mis-orders the stream's parameter sets";
+
+/// The oldest ffmpeg major version whose `hevc_mp4toannexb` puts the
+/// container's parameter sets ahead of the in-band ones. Older releases put
+/// them after, and `hevc_vaapi` (AMD/Mesa) writes a different PPS in-band
+/// than in the container header, so the decoder picks the stale one.
+const VAAPI_MIN_FFMPEG_MAJOR: u32 = 7;
+
+/// Whether injecting HDR10+ into this encoder's output can corrupt the
+/// picture with this ffmpeg.
+pub fn vaapi_remux_unsafe(encoder: &str, ffmpeg_major: Option<u32>) -> bool {
+    encoder == "hevc_vaapi" && ffmpeg_major.is_some_and(|m| m < VAAPI_MIN_FFMPEG_MAJOR)
+}
+
+/// [`vaapi_remux_unsafe`] against the ffmpeg in use.
+pub async fn vaapi_hdr10plus_refused(encoder: &str) -> bool {
+    if encoder != "hevc_vaapi" {
+        return false;
+    }
+    let version = ffbin::ffmpeg_command()
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    let major = version
+        .ok()
+        .and_then(|o| parse_ffmpeg_major(&String::from_utf8_lossy(&o.stdout)));
+    vaapi_remux_unsafe(encoder, major)
+}
+
+/// Add a pre-flight row for each HDR10+ file that `encoder` cannot keep the
+/// metadata of with this ffmpeg.
+pub async fn mark_vaapi_hdr10plus(
+    warnings: &mut Vec<PreflightWarning>,
+    queue: &[QueueItem],
+    out: OutputRange,
+    encoder: &str,
+) {
+    if out.is_sdr() || !vaapi_hdr10plus_refused(encoder).await {
+        return;
+    }
+    for item in queue {
+        // Dolby Vision files have their own route and rows.
+        if item.status != QueueItemStatus::Pending
+            || !item.probe.has_hdr10plus
+            || item.probe.dovi_profile.is_some()
+        {
+            continue;
+        }
+        warnings.push(PreflightWarning {
+            file_name: item.file_name.clone(),
+            source_type: "HDR10+".to_string(),
+            best_possible: "Full dynamic metadata preservation".to_string(),
+            actual_outcome: format!("Static HDR10 only ({VAAPI_OLD_FFMPEG})"),
+            missing_tool: None,
+        });
+    }
+}
+
 /// Whether the output keeps HDR, as the user's settings decide it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputRange {
@@ -1726,6 +1804,12 @@ async fn encode_single_file(
     }
     let file_encoder = &resolved.encoder_name;
     let file_codec_family = &resolved.codec_family;
+    #[cfg(feature = "dovi")]
+    let vaapi_refused = is_hdr10plus_tier2 && vaapi_hdr10plus_refused(file_encoder).await;
+    #[cfg(feature = "dovi")]
+    let is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
+    #[cfg(not(feature = "dovi"))]
+    let vaapi_refused = false;
     // Override container for DV Tier 1. DV requires MP4 container for
     // proper signaling. For copies this is typically a no-op (DV sources
     // are already MP4). For re-encodes, MP4Box will set the DV flags.
@@ -1954,13 +2038,15 @@ async fn encode_single_file(
     let hdr10plus_tried = false;
     if !is_copy && queue[idx].probe.has_hdr10plus && !hdr10plus_tried {
         loss.hdr10plus(if sdr {
-            "HDR10+ not kept in SDR output"
+            "HDR10+ not kept in SDR output".to_string()
         } else if is_dovi_tier1 {
-            "HDR10+ not kept with Dolby Vision"
+            "HDR10+ not kept with Dolby Vision".to_string()
         } else if file_codec_family != "hevc" {
-            "HDR10+ cannot be kept (HDR10+ is kept in HEVC output only)"
+            "HDR10+ cannot be kept (HDR10+ is kept in HEVC output only)".to_string()
+        } else if vaapi_refused {
+            format!("HDR10+ cannot be kept ({VAAPI_OLD_FFMPEG})")
         } else {
-            "HDR10+ cannot be kept (this build has no HDR10+ support)"
+            "HDR10+ cannot be kept (this build has no HDR10+ support)".to_string()
         });
     }
     // A copy into MP4 keeps the RPUs and, with -strict unofficial, the
@@ -4638,6 +4724,18 @@ mod tests {
     //  1. decide_encode_strategy
     // ══════════════════════════════════════════════════════════════
 
+    #[test]
+    fn vaapi_hdr10plus_needs_ffmpeg_7() {
+        let banner = |v: &str| format!("ffmpeg version {v} Copyright (c) 2000-2026");
+        assert_eq!(parse_ffmpeg_major(&banner("6.1.1-3ubuntu5")), Some(6));
+        assert_eq!(parse_ffmpeg_major(&banner("n7.1.1-4-gabcdef")), Some(7));
+        assert_eq!(parse_ffmpeg_major(&banner("N-117341-g1a2b3c4d5e")), None);
+        assert!(vaapi_remux_unsafe("hevc_vaapi", Some(6)));
+        assert!(!vaapi_remux_unsafe("hevc_vaapi", Some(7)));
+        assert!(!vaapi_remux_unsafe("hevc_vaapi", None));
+        assert!(!vaapi_remux_unsafe("hevc_nvenc", Some(6)));
+    }
+
     #[cfg(feature = "dovi")]
     #[test]
     fn preflight_says_which_originals_are_kept() {
@@ -4698,6 +4796,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "dovi")]
     #[test]
     fn failed_dv_swap_keeps_the_hdr10_encode() {
         let dir = tempfile::tempdir().unwrap();

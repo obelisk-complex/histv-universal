@@ -39,6 +39,7 @@ fn setup() {
             .unwrap_or_else(|| PathBuf::from("/bin/false"));
         let ffmpeg = format!(
             r#"#!/bin/sh
+[ "$*" = -version ] && {{ echo 'ffmpeg version 6.1.1-stub'; exit 0; }}
 case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
@@ -387,6 +388,15 @@ fn replace_keeps_the_source_when_hdr10plus_injection_fails() {
     fixture("STUBSRC-hpinj", "encoded", NO_PICTURES);
     let mut j = job("STUBSRC-hpinj", Meta::Hdr10Plus, "replace", "hevc_nvenc");
     j.assert_not_converted(false, "HDR10+ injection failed");
+}
+
+/// ffmpeg before 7 can hand the VAAPI remux stale parameter sets.
+#[test]
+fn replace_keeps_the_source_when_vaapi_hdr10plus_meets_an_old_ffmpeg() {
+    fixture("STUBSRC-vaapi", "source", &hdr10plus_stream());
+    fixture("STUBSRC-vaapi", "encoded", INTRA);
+    let mut j = job("STUBSRC-vaapi", Meta::Hdr10Plus, "replace", "hevc_vaapi");
+    j.assert_not_converted(false, "mis-orders the stream's parameter sets");
 }
 
 #[test]
