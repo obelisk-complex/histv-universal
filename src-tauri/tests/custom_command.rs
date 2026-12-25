@@ -1,0 +1,71 @@
+//! The post-batch Custom Command runs as typed, and reports how it ended.
+
+#![cfg(unix)]
+
+use histv_lib::encoder::{post_batch_wanted, run_custom_command};
+use histv_lib::events::EventSink;
+use histv_lib::queue::QueueItem;
+use std::sync::Mutex;
+
+#[derive(Default)]
+struct Sink(Mutex<Vec<String>>);
+
+impl EventSink for Sink {
+    fn log(&self, m: &str) {
+        self.0.lock().unwrap().push(m.to_string());
+    }
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
+}
+
+async fn log_of(command: &str) -> String {
+    let sink = Sink::default();
+    run_custom_command(command, &sink).await;
+    let log = sink.0.lock().unwrap().join("\n");
+    log
+}
+
+#[tokio::test]
+async fn the_command_runs_in_a_shell_and_its_end_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    let command = format!("touch '{}' && echo oh no >&2; exit 3", made.display());
+    let log = log_of(&command).await;
+    assert!(made.exists(), "{log}");
+    assert!(log.contains(&command), "{log}");
+    assert!(log.contains("exit code 3"), "{log}");
+    assert!(log.contains("oh no"), "{log}");
+}
+
+#[tokio::test]
+async fn only_the_end_of_a_long_stderr_is_logged() {
+    let log = log_of("i=0; while [ $i -lt 2000 ]; do echo line$i >&2; i=$((i+1)); done").await;
+    assert!(log.contains("line1999"), "{log}");
+    assert!(!log.contains("line0\n"), "{log}");
+    assert!(log.len() < 6000, "{}", log.len());
+}
+
+#[tokio::test]
+async fn a_program_left_running_does_not_hold_up_the_report() {
+    let start = std::time::Instant::now();
+    let log = log_of("sleep 5 &").await;
+    assert!(start.elapsed().as_secs() < 4, "{log}");
+    assert!(log.contains("exit code 0"), "{log}");
+}
+
+#[test]
+fn nothing_runs_after_a_cancelled_batch() {
+    assert!(post_batch_wanted("Custom Command", false));
+    assert!(!post_batch_wanted("Custom Command", true));
+    assert!(!post_batch_wanted("None", false));
+}
