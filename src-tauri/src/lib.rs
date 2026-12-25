@@ -1,3 +1,4 @@
+pub mod completeness;
 pub mod disk_monitor;
 #[cfg(feature = "dovi")]
 pub mod dovi_pipeline;

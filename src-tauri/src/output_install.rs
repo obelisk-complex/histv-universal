@@ -59,6 +59,31 @@ pub fn backup_path(source: &Path) -> PathBuf {
     source.with_file_name(format!("{}{suffix}", fit(&name, suffix.len())))
 }
 
+/// A name beside `output` for an encode that could not be shown to carry all
+/// of its source: `<stem>.unverified.<ext>`, numbered so that nothing there is
+/// written over.
+pub fn unverified_path(output: &Path) -> PathBuf {
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = output
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    let mut n = 1u32;
+    loop {
+        let number = if n == 1 {
+            String::new()
+        } else {
+            format!("-{n}")
+        };
+        let suffix = format!(".unverified{number}{ext}");
+        let path = output.with_file_name(format!("{}{suffix}", fit(&stem, suffix.len())));
+        if path.symlink_metadata().is_err() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
 /// Errors when `dest` was absent when the overwrite question was settled and a
 /// file has appeared there since.
 pub fn check_still_absent(dest: &Path, dest_existed: bool) -> std::io::Result<()> {

@@ -1244,6 +1244,9 @@ struct MetadataLoss {
     reasons: Vec<String>,
     /// The only reason is that the file could not be checked for HDR10+.
     unchecked: bool,
+    /// Why the output could not be shown to carry all of the source. Kept
+    /// apart from the metadata reasons; also keeps the source.
+    incomplete: Option<String>,
 }
 
 impl MetadataLoss {
@@ -1311,6 +1314,15 @@ impl MetadataLoss {
             self.what()
         )
     }
+}
+
+/// The row message for a source kept because its output is not known to be
+/// whole.
+fn incomplete_message(file_name: &str, why: &str, output: &std::path::Path) -> String {
+    format!(
+        "  WARNING: {file_name}: Original kept: {why} (output: {})",
+        output.display()
+    )
 }
 
 /// Replace mode with metadata lost: say so and mark the row.
@@ -1397,6 +1409,11 @@ async fn handle_post_encode(
     dest_existed: bool,
     item_duration_secs: f64,
     final_frame_count: Option<u64>,
+    // The source's path before staging.
+    source_path: &str,
+    // Set when the animated WebP pipeline produced the output.
+    webp: Option<Option<String>>,
+    batch_control: &dyn BatchControl,
     #[cfg(feature = "dovi")] extracted_rpus: &Option<dovi_pipeline::ExtractedRpus>,
     #[cfg(not(feature = "dovi"))] _extracted_rpus: &Option<()>,
     #[cfg(feature = "dovi")] extracted_hdr10plus: &Option<hdr10plus_pipeline::ExtractedHdr10Plus>,
@@ -1699,6 +1716,65 @@ async fn handle_post_encode(
                     sink.log(&format!("  WARNING: Could not update MKV tags: {e}"));
                 }
             }
+        }
+
+        // The last step before the source can be removed or written over.
+        let removes_source =
+            is_replace_mode || (settings.delete_source && loss.is_empty() && !input_staged);
+        let incomplete = if removes_source {
+            let msg = format!("  Checking the output against {}", queue[idx].file_name);
+            sink.batch_status(msg.trim_start());
+            sink.log(&msg);
+            let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
+            if input_staged && size(source_path) != size(item_full_path) {
+                Some("the staged copy and the original differ in size".to_string())
+            } else {
+                crate::completeness::verify(
+                    &crate::completeness::Check {
+                        source: std::path::Path::new(item_full_path),
+                        output: temp_output_file,
+                        threads: settings.threads,
+                        low_priority: settings.low_priority,
+                        webp: webp
+                            .as_ref()
+                            .map(|damaged| crate::completeness::WebpDecode {
+                                damaged: damaged.as_deref(),
+                                duration_secs: item_duration_secs,
+                            }),
+                    },
+                    batch_control,
+                    sink,
+                )
+                .await
+                .err()
+            }
+        } else {
+            None
+        };
+        // A staged output is delivered under another name by the wave loop.
+        if deliver_later {
+            loss.incomplete = incomplete;
+        } else if let Some(why) = incomplete {
+            let kept_at = if is_replace_mode || output_file.exists() {
+                crate::output_install::unverified_path(output_file)
+            } else {
+                output_file.to_path_buf()
+            };
+            let kept_at = match crate::output_install::check_still_absent(&kept_at, false)
+                .and_then(|()| crate::output_install::install(temp_output_file, &kept_at))
+            {
+                Ok(()) => kept_at,
+                Err(e) => {
+                    sink.log(&format!("  WARNING: Could not rename the output: {e}"));
+                    temp_output_file.to_path_buf()
+                }
+            };
+            let msg = incomplete_message(&queue[idx].file_name, &why, &kept_at);
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::OriginalKept;
+            sink.queue_item_updated(idx, "OriginalKept");
+            return false;
         }
 
         let fail = |queue: &mut [QueueItem],
@@ -2163,16 +2239,15 @@ async fn encode_single_file(
     }
     let mut temp_guard = RemoveOnDrop(Some(temp_output_file.clone()));
 
-    // Pre-decision MKV tag repair: fix stale statistics tags on input
-    // files so the encoding decision uses the actual bitrate. This is
-    // lightweight (no I/O beyond a stat + in-place tag write) and runs
-    // automatically before every encode.
+    // Pre-decision MKV tag repair: work out the actual bitrate behind stale
+    // statistics tags, so the encoding decision uses it. Nothing is written
+    // to the source.
     let mut item_video_bitrate_mbps = item_video_bitrate_mbps;
     if let Some(bps) = crate::mkv_tags::repair_after_probe(
         &item_full_path,
         item_duration_secs,
         &queue[idx].probe.audio_streams,
-        false,
+        true,
     ) {
         let corrected_mbps = bps as f64 / 1_000_000.0;
         if (corrected_mbps - item_video_bitrate_mbps).abs() > 0.1 {
@@ -2558,6 +2633,7 @@ async fn encode_single_file(
 
     let exit_code: i32;
     let mut final_frame_count: Option<u64>;
+    let mut webp: Option<Option<String>> = None;
 
     // ── Animated WebP: dedicated decode + encode pipeline ──
     if is_animated_webp {
@@ -2597,6 +2673,7 @@ async fn encode_single_file(
             }
             Ok(r) => {
                 final_frame_count = Some(r.frame_count);
+                webp = Some(r.damaged);
             }
 
             Err(e) => {
@@ -3050,6 +3127,9 @@ async fn encode_single_file(
         dest_existed || output_dir_override.is_some(),
         item_duration_secs,
         final_frame_count,
+        &sources[idx],
+        webp,
+        batch_control,
         &extracted_rpus,
         &extracted_hdr10plus,
         settings,
@@ -3577,6 +3657,15 @@ async fn run_encode_loop_impl(
                 let (_, out_dir, dest_existed, loss) = awaiting_delivery.swap_remove(pos);
                 let destination = destination_path(&queue[idx], settings);
                 let local_output = out_dir.join(destination.file_name().unwrap_or_default());
+                // An output not known to be whole goes beside whatever is
+                // there, and removes nothing.
+                let destination = match loss.incomplete {
+                    Some(_) if settings.output_mode == "replace" || destination.exists() => {
+                        crate::output_install::unverified_path(&destination)
+                    }
+                    _ => destination,
+                };
+                let dest_existed = loss.incomplete.is_none() && dest_existed;
                 let source = std::path::Path::new(&queue[idx].full_path);
                 let other_sources: Vec<&String> = sources
                     .iter()
@@ -3589,7 +3678,7 @@ async fn run_encode_loop_impl(
                     source,
                     &destination,
                     dest_existed,
-                    settings.output_mode == "replace",
+                    settings.output_mode == "replace" && loss.incomplete.is_none(),
                     &other_sources,
                     &sole_copies,
                     batch_control,
@@ -3598,6 +3687,14 @@ async fn run_encode_loop_impl(
                 )
                 .await;
                 let status = match delivery {
+                    Delivery::Delivered if loss.incomplete.is_some() => {
+                        fail_count += 1;
+                        let why = loss.incomplete.as_deref().unwrap_or_default();
+                        let msg = incomplete_message(&queue[idx].file_name, why, &destination);
+                        sink.log(&msg);
+                        write_log(&mut log_writer, &msg);
+                        QueueItemStatus::OriginalKept
+                    }
                     Delivery::Delivered => {
                         done_count += 1;
                         let sole_copy_name = destination.to_string_lossy().into_owned();

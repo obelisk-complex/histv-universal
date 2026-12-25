@@ -98,6 +98,8 @@ A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata n
 - `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed.
 - `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
 
+Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output or a missing track, the original is kept, the file is shown as `Original kept`, and it counts as failed.
+
 The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
 
 ## Options

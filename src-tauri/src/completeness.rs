@@ -1,0 +1,446 @@
+//! Whether an output carries all of its source, asked before the source is
+//! removed or overwritten.
+//!
+//! The encode runs with `-err_detect ignore_err` and exits 0 for a source cut
+//! short or with a hole in it, so its exit code says nothing about this. The
+//! source is replaced only when all of these hold:
+//!
+//! - the whole source decodes without an error, copied streams included;
+//! - its packets reach the length its container declares;
+//! - the output has as many video, audio and subtitle tracks;
+//! - each video and audio track of the output is as long as the source's.
+//!
+//! Anything that cannot be read or measured keeps the source.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+
+use crate::events::{BatchControl, EventSink};
+
+/// Seconds a length may fall short before it counts.
+const TOLERANCE_SECS: f64 = 0.5;
+
+/// What an animated WebP transcode reports: ffmpeg cannot read the source, so
+/// the pipeline that decoded it vouches for it instead.
+pub struct WebpDecode<'a> {
+    pub damaged: Option<&'a str>,
+    pub duration_secs: f64,
+}
+
+pub struct Check<'a> {
+    pub source: &'a Path,
+    pub output: &'a Path,
+    pub threads: u32,
+    pub low_priority: bool,
+    pub webp: Option<WebpDecode<'a>>,
+}
+
+/// `Ok` when the output carries all of the source. `Err` says why the source
+/// has to be kept.
+pub async fn verify(
+    check: &Check<'_>,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<(), String> {
+    if !is_whole(check.source).await.map_err(could_not_run)? {
+        return Err("the original is cut short".into());
+    }
+    if let Some(webp) = &check.webp {
+        if let Some(why) = webp.damaged {
+            return Err(format!("read errors in the original: {why}"));
+        }
+        let output = scan(check.output, control).await?;
+        let length = output
+            .kind("video")
+            .next()
+            .map_or(0.0, |s| output.length(s));
+        return reaches("output video", length, webp.duration_secs);
+    }
+
+    let source = scan(check.source, control).await?;
+    if let Some(error) = &source.error {
+        return Err(format!("read errors in the original: {error}"));
+    }
+    source.reaches_declared_length()?;
+    decode(check, source.declared(), control, sink).await?;
+    let output = scan(check.output, control).await?;
+    compare(&source, &output)
+}
+
+fn could_not_run(e: std::io::Error) -> String {
+    format!("the check could not run: {e}")
+}
+
+fn reaches(what: &str, length: f64, wanted: f64) -> Result<(), String> {
+    if length + TOLERANCE_SECS < wanted {
+        return Err(format!("the {what} ends at {length:.1}s of {wanted:.1}s"));
+    }
+    Ok(())
+}
+
+/// False for a GIF, APNG or WebP without its end: ffmpeg reads one cut between
+/// two frames without complaint, and none of them declares a length.
+async fn is_whole(path: &Path) -> std::io::Result<bool> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "gif" | "apng" | "webp") {
+        return Ok(true);
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).await?;
+    if ext == "webp" {
+        let declared = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        return Ok(len >= u64::from(declared) + 8);
+    }
+    file.seek(std::io::SeekFrom::End(-(len.min(12) as i64)))
+        .await?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).await?;
+    Ok(match ext.as_str() {
+        "gif" => tail.last() == Some(&0x3B),
+        _ => tail.windows(4).any(|w| w == b"IEND"),
+    })
+}
+
+#[derive(Debug, Default)]
+struct Stream {
+    index: u64,
+    kind: String,
+    cover_art: bool,
+    declared: Option<f64>,
+    first: Option<f64>,
+    end: f64,
+}
+
+#[derive(Debug, Default)]
+struct Scan {
+    format: String,
+    declared: Option<f64>,
+    streams: Vec<Stream>,
+    error: Option<String>,
+}
+
+/// "8.5" or "00:00:08.500000000".
+fn seconds(value: &str) -> Option<f64> {
+    value
+        .split(':')
+        .try_fold(0.0, |total, part| {
+            Some(total * 60.0 + part.parse::<f64>().ok()?)
+        })
+        .filter(|v| v.is_finite())
+}
+
+impl Scan {
+    /// One line of ffprobe's `-of compact` output.
+    fn read(&mut self, line: &str) {
+        let mut fields = line.split('|');
+        let section = fields.next().unwrap_or_default();
+        let field = |key: &str| {
+            line.split('|')
+                .filter_map(|f| f.split_once('='))
+                .find_map(|(k, v)| (k == key).then_some(v))
+        };
+        let index = |key: &str| field(key).and_then(|v| v.parse::<u64>().ok());
+        match section {
+            "packet" => {
+                let Some(at) = field("pts_time")
+                    .and_then(seconds)
+                    .or_else(|| field("dts_time").and_then(seconds))
+                else {
+                    return;
+                };
+                let Some(i) = index("stream_index") else {
+                    return;
+                };
+                let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
+                let stream = self.stream(i);
+                stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
+                stream.end = stream.end.max(end);
+            }
+            "stream" => {
+                let Some(i) = index("index") else {
+                    return;
+                };
+                let kind = field("codec_type").unwrap_or_default().to_string();
+                let cover_art = field("disposition:attached_pic") == Some("1");
+                let declared = field("duration")
+                    .and_then(seconds)
+                    .or_else(|| field("tag:DURATION").and_then(seconds));
+                let stream = self.stream(i);
+                stream.kind = kind;
+                stream.cover_art = cover_art;
+                stream.declared = declared;
+            }
+            "format" => {
+                self.format = field("format_name").unwrap_or_default().to_string();
+                self.declared = field("duration").and_then(seconds);
+            }
+            _ => {}
+        }
+    }
+
+    fn stream(&mut self, index: u64) -> &mut Stream {
+        let at = match self.streams.iter().position(|s| s.index == index) {
+            Some(at) => at,
+            None => {
+                self.streams.push(Stream {
+                    index,
+                    ..Stream::default()
+                });
+                self.streams.len() - 1
+            }
+        };
+        &mut self.streams[at]
+    }
+
+    /// The tracks of one kind, in order, without cover art.
+    fn kind<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Stream> {
+        self.streams
+            .iter()
+            .filter(move |s| s.kind == kind && !s.cover_art)
+    }
+
+    fn media(&self) -> impl Iterator<Item = &Stream> {
+        ["video", "audio", "subtitle"]
+            .into_iter()
+            .flat_map(|k| self.kind(k))
+    }
+
+    fn start(&self) -> f64 {
+        let first = self.media().filter_map(|s| s.first).reduce(f64::min);
+        first.unwrap_or(0.0)
+    }
+
+    /// From the start of the file to the end of `stream`.
+    fn length(&self, stream: &Stream) -> f64 {
+        match stream.first {
+            Some(_) => stream.end - self.start(),
+            None => 0.0,
+        }
+    }
+
+    /// The longest length the headers give, if they give one.
+    fn declared(&self) -> Option<f64> {
+        self.media()
+            .filter_map(|s| s.declared)
+            .chain(self.declared)
+            .reduce(f64::max)
+    }
+
+    fn reaches_declared_length(&self) -> Result<(), String> {
+        let Some(declared) = self.declared() else {
+            return Ok(());
+        };
+        let end = self.media().map(|s| s.end).fold(0.0, f64::max);
+        // Matroska declares the last timestamp; the others a length.
+        let length = if self.format.contains("matroska") {
+            end
+        } else {
+            end - self.start()
+        };
+        // Declared lengths are rounded and estimated more loosely on long files.
+        let slack = declared * 0.001;
+        reaches("original", length, declared - slack)
+    }
+}
+
+fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
+    for kind in ["video", "audio", "subtitle"] {
+        let (had, has) = (source.kind(kind).count(), output.kind(kind).count());
+        if has < had {
+            return Err(format!("the output has {has} of {had} {kind} tracks"));
+        }
+    }
+    for kind in ["video", "audio"] {
+        for (a, b) in source.kind(kind).zip(output.kind(kind)) {
+            reaches(
+                &format!("output {kind}"),
+                output.length(b),
+                source.length(a),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Every packet and header of `path`, without decoding.
+async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
+        .arg(
+            "format=format_name,duration:stream=index,codec_type,duration\
+             :stream_tags=DURATION:stream_disposition=attached_pic\
+             :packet=stream_index,pts_time,dts_time,duration_time",
+        )
+        .arg(path);
+    let mut scan = Scan::default();
+    scan.error = run(cmd, false, control, |line| scan.read(line)).await?;
+    if scan.kind("video").next().is_none() {
+        return Err(format!(
+            "the check could not run: no video found in {}",
+            path.display()
+        ));
+    }
+    Ok(scan)
+}
+
+/// Decode the whole source and throw the result away.
+async fn decode(
+    check: &Check<'_>,
+    duration: Option<f64>,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<(), String> {
+    let mut cmd = crate::ffmpeg::ffmpeg_command();
+    cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    if check.threads > 0 {
+        cmd.args(["-threads", &check.threads.to_string()]);
+    }
+    cmd.arg("-i").arg(check.source).args([
+        "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy", "-f", "null", "-",
+    ]);
+    #[cfg(windows)]
+    if check.low_priority {
+        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+    }
+    let total = duration.unwrap_or(0.0);
+    let error = run(cmd, check.low_priority, control, |line| {
+        let done = line
+            .strip_prefix("out_time_us=")
+            .and_then(|v| v.parse::<f64>().ok());
+        if let (Some(done), true) = (done, total > 0.0) {
+            let secs = done / 1_000_000.0;
+            sink.file_progress((secs / total * 100.0).min(100.0), secs, total, None);
+        }
+    })
+    .await?;
+    match error {
+        Some(error) => Err(format!("read errors in the original: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// An error line without ffmpeg's "[component @ 0x...]" prefix. `None` for
+/// lines that say nothing about the input.
+fn input_error(line: &str) -> Option<String> {
+    let line = line.trim();
+    // The discarding muxer complains of timestamps it was handed.
+    if line.is_empty() || line.starts_with("[null @") || line.starts_with("Last message") {
+        return None;
+    }
+    let text = match line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+        Some((_, rest)) => rest,
+        None => line,
+    };
+    Some(text.to_string())
+}
+
+/// Run `cmd`, handing each line of stdout to `each`. Returns the first error
+/// it reports, or an `Err` when it could not finish.
+async fn run(
+    mut cmd: tokio::process::Command,
+    low_priority: bool,
+    control: &dyn BatchControl,
+    mut each: impl FnMut(&str),
+) -> Result<Option<String>, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(could_not_run)?;
+    #[cfg(unix)]
+    if let (true, Some(pid)) = (low_priority, child.id()) {
+        let _ = std::process::Command::new("renice")
+            .args(["-n", "10", "-p", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = low_priority;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err("the check could not run: no output pipes".into());
+    };
+    // Drained as it arrives, so a damaged file cannot fill the pipe and stall.
+    let errors = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).split(b'\n');
+        let mut first = None;
+        while let Ok(Some(line)) = lines.next_segment().await {
+            first = first.or_else(|| input_error(&String::from_utf8_lossy(&line)));
+        }
+        first
+    });
+    let mut lines = BufReader::new(stdout).split(b'\n');
+    loop {
+        if control.should_cancel_current() || control.should_cancel_all() {
+            let _ = child.kill().await;
+            return Err("the check was cancelled".into());
+        }
+        tokio::select! {
+            line = lines.next_segment() => match line.map_err(could_not_run)? {
+                Some(line) => each(String::from_utf8_lossy(&line).trim_end()),
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+    let status = child.wait().await.map_err(could_not_run)?;
+    let first = errors.await.ok().flatten();
+    match (status.success(), first) {
+        (true, first) => Ok(first),
+        (false, Some(first)) => Err(format!("read errors in the original: {first}")),
+        (false, None) => Err(format!("the check could not run: {status}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(lines: &[&str]) -> Scan {
+        let mut scan = Scan::default();
+        lines.iter().for_each(|l| scan.read(l));
+        scan
+    }
+
+    #[test]
+    fn a_length_is_declared_from_zero_in_matroska_and_from_the_start_elsewhere() {
+        let file = |format: &str| {
+            scan(&[
+                "packet|stream_index=0|pts_time=10.0|dts_time=10.0|duration_time=6.0",
+                "stream|index=0|codec_type=video|duration=N/A",
+                &format!("format|format_name={format}|duration=16.0"),
+            ])
+        };
+        assert!(file("matroska,webm").reaches_declared_length().is_ok());
+        // Ten seconds late and six long, so ten short of sixteen.
+        assert!(file("mpegts").reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn cover_art_is_not_a_video_track() {
+        let source = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=video|disposition:attached_pic=1",
+        ]);
+        assert!(compare(&source, &scan(&["stream|index=0|codec_type=video"])).is_ok());
+    }
+
+    #[test]
+    fn muxer_timestamp_lines_are_not_input_errors() {
+        assert_eq!(input_error("[null @ 0x1] non monotonically"), None);
+        assert_eq!(
+            input_error("[matroska,webm @ 0x1] File ended prematurely").as_deref(),
+            Some("File ended prematurely")
+        );
+    }
+}

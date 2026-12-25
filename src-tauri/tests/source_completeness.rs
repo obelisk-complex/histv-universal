@@ -1,0 +1,435 @@
+//! A source is removed or overwritten only when the output carries all of it.
+//! Real ffmpeg, real encode loop, damaged and healthy fixtures.
+
+#![cfg(unix)]
+
+use histv_lib::encoder::{run_encode_loop, BatchSettings, EncoderInfo};
+use histv_lib::events::{BatchControl, EventSink};
+use histv_lib::queue::{add_paths_to_queue, QueueItem, QueueItemStatus};
+use histv_lib::staging::WaveItem;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, Once};
+
+mod common;
+
+static SETUP: Once = Once::new();
+
+fn setup() -> bool {
+    if !common::require_ffmpeg() {
+        eprintln!("ffmpeg not found - skipped");
+        return false;
+    }
+    SETUP.call_once(|| {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("source-completeness");
+        std::env::set_var("HISTV_TMP", root.join("staging"));
+        histv_lib::ffmpeg::init(None, None, &Sink::default());
+    });
+    true
+}
+
+#[derive(Default)]
+struct Sink {
+    logs: Mutex<Vec<String>>,
+}
+
+impl EventSink for Sink {
+    fn log(&self, m: &str) {
+        self.logs.lock().unwrap().push(m.to_string());
+    }
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
+}
+
+struct Control;
+
+impl BatchControl for Control {
+    fn should_cancel_current(&self) -> bool {
+        false
+    }
+    fn should_cancel_all(&self) -> bool {
+        false
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn clear_cancel_current(&self) {}
+    fn overwrite_always(&self) -> bool {
+        true
+    }
+    fn set_overwrite_always(&self) {}
+    fn overwrite_prompt(&self, _: &str) -> String {
+        "yes".into()
+    }
+    fn hw_fallback_offered(&self) -> bool {
+        true
+    }
+    fn set_hw_fallback_offered(&self) {}
+    fn fallback_prompt(&self, _: &str) -> String {
+        "no".into()
+    }
+}
+
+const VIDEO: &str = "testsrc2=s=320x240:r=24:d=6";
+const AUDIO: &str = "sine=d=6";
+
+/// Encode a fixture from the two test sources with `args`.
+fn make(path: &Path, video: &str, args: &[&str]) {
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", video])
+        .args(["-f", "lavfi", "-i", AUDIO])
+        .args(args)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture {}", path.display());
+}
+
+fn plain(path: &Path) {
+    let mut args = vec!["-c:v", "libx264", "-c:a", "aac"];
+    if path.extension().unwrap() == "mp4" {
+        args.extend(["-movflags", "+faststart"]);
+    }
+    make(path, VIDEO, &args);
+}
+
+fn truncate(path: &Path) {
+    let data = std::fs::read(path).unwrap();
+    std::fs::write(path, &data[..data.len() * 45 / 100]).unwrap();
+}
+
+/// Zero a stretch in the middle, keeping the length.
+fn hole(path: &Path) {
+    let mut data = std::fs::read(path).unwrap();
+    let len = data.len();
+    data[len * 4 / 10..len * 6 / 10].fill(0);
+    std::fs::write(path, data).unwrap();
+}
+
+/// Zero some audio packets only, leaving video and timestamps as they were.
+fn audio_hole(path: &Path) {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "packet=pos,size", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let packets: Vec<(usize, usize)> = text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(',');
+            let size = f.next()?.parse().ok()?;
+            Some((f.next()?.parse().ok()?, size))
+        })
+        .collect();
+    let mut data = std::fs::read(path).unwrap();
+    for &(pos, size) in &packets[packets.len() / 3..packets.len() / 2] {
+        data[pos..pos + size].fill(0);
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+/// (threshold in Mbps): 0.001 forces a re-encode, 1000 a stream copy.
+const ENCODE: f64 = 0.001;
+const COPY: f64 = 1000.0;
+
+fn settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
+    BatchSettings {
+        compatibility_mode: false,
+        preserve_av1: false,
+        precision_mode: false,
+        output_folder: out.to_string_lossy().into_owned(),
+        output_mode: mode.to_string(),
+        threshold,
+        qp_i: 30,
+        qp_p: 32,
+        crf_val: 30,
+        rate_control_mode: "QP".to_string(),
+        pix_fmt: "yuv420p".to_string(),
+        delete_source: mode == "folder",
+        save_log: false,
+        post_command: None,
+        peak_multiplier: 1.5,
+        threads: 0,
+        low_priority: false,
+        force_local: false,
+        video_encoder: "libx264".to_string(),
+        codec_family: "h264".to_string(),
+        audio_encoder: "auto".to_string(),
+        audio_cap: 640,
+        output_container: "auto".to_string(),
+    }
+}
+
+/// Run one file through the loop. Returns the item and the log.
+fn run(path: &Path, s: &BatchSettings, staged: bool) -> (QueueItem, String) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let sink = Sink::default();
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[path.to_string_lossy().into_owned()]);
+    // The probe cannot time a file that declares no duration; give such a
+    // fixture the figures of the same encode that does.
+    queue[0].probe = rt
+        .block_on(histv_lib::probe::probe_file(&queue[0].full_path, &sink))
+        .unwrap_or_else(|_| {
+            let twin = path.with_file_name("twin.mp4");
+            plain(&twin);
+            let probe = rt
+                .block_on(histv_lib::probe::probe_file(&twin.to_string_lossy(), &sink))
+                .unwrap();
+            std::fs::remove_file(twin).unwrap();
+            probe
+        });
+    let encoders = [EncoderInfo {
+        name: "libx264".into(),
+        codec_family: "h264".into(),
+        is_hardware: false,
+    }];
+    let plan = staged.then(|| {
+        vec![WaveItem::Wave {
+            indices: vec![0],
+            total_stage_bytes: 0,
+        }]
+    });
+    rt.block_on(run_encode_loop(
+        &sink, &Control, &mut queue, s, &encoders, plan, None,
+    ));
+    let log = sink.logs.lock().unwrap().join("\n");
+    (queue.remove(0), log)
+}
+
+/// The source must survive byte for byte, the row must say so, and an output
+/// must have been kept under another name.
+fn assert_kept(name: &str, mode: &str, threshold: f64, damage: &dyn Fn(&Path), staged: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join(name);
+    plain(&src);
+    damage(&src);
+    let before = std::fs::read(&src).unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let (item, log) = run(&src, &settings(mode, &out, threshold), staged);
+    let tag = format!("{name} {mode} threshold {threshold} staged {staged}\n{log}");
+    assert!(src.exists(), "source removed: {tag}");
+    assert!(
+        std::fs::read(&src).unwrap() == before,
+        "source changed: {tag}"
+    );
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{tag}");
+    assert!(log.contains("Original kept: "), "{tag}");
+    let kept_in = if mode == "replace" {
+        dir.path()
+    } else {
+        out.as_path()
+    };
+    let outputs: Vec<String> = std::fs::read_dir(kept_in)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file() && *p != src)
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(outputs.len(), 1, "{outputs:?} {tag}");
+    assert!(!outputs[0].contains("histv-tmp"), "{outputs:?}");
+}
+
+#[test]
+fn truncated_sources_are_kept() {
+    if !setup() {
+        return;
+    }
+    for name in ["t.mp4", "t.mkv"] {
+        for mode in ["replace", "folder"] {
+            for threshold in [ENCODE, COPY] {
+                assert_kept(name, mode, threshold, &truncate, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn sources_with_holes_are_kept() {
+    if !setup() {
+        return;
+    }
+    for name in ["h.mp4", "h.mkv"] {
+        for mode in ["replace", "folder"] {
+            for threshold in [ENCODE, COPY] {
+                assert_kept(name, mode, threshold, &hole, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_audio_that_is_only_copied_is_noticed() {
+    if !setup() {
+        return;
+    }
+    assert_kept("a.mp4", "replace", ENCODE, &audio_hole, false);
+    assert_kept("a.mp4", "replace", COPY, &audio_hole, false);
+}
+
+#[test]
+fn a_damaged_source_staged_from_a_share_is_kept() {
+    if !setup() {
+        return;
+    }
+    assert_kept("s.mkv", "replace", ENCODE, &truncate, true);
+}
+
+#[test]
+fn an_output_missing_a_track_does_not_replace_its_source() {
+    if !setup() {
+        return;
+    }
+    // An MJPEG source is encoded like a picture, without its audio.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("m.avi");
+    make(&src, VIDEO, &["-c:v", "mjpeg", "-c:a", "libmp3lame"]);
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+}
+
+#[test]
+fn an_earlier_unverified_output_is_not_overwritten() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("t.mkv");
+    plain(&src);
+    truncate(&src);
+    let s = settings("replace", dir.path(), ENCODE);
+    run(&src, &s, false);
+    let first = dir.path().join("t.unverified.mkv");
+    std::fs::write(&first, b"mine").unwrap();
+    run(&src, &s, false);
+    assert_eq!(std::fs::read(&first).unwrap(), b"mine");
+    assert!(dir.path().join("t.unverified-2.mkv").exists());
+}
+
+fn assert_replaced(label: &str, name: &str, video: &str, args: &[&str], staged: bool) {
+    for (mode, threshold) in [("replace", ENCODE), ("folder", ENCODE), ("replace", COPY)] {
+        // Delete source never removes a file staged from a share.
+        if staged && mode == "folder" {
+            continue;
+        }
+        // ffmpeg cannot copy AVI B-frames into Matroska: that encode fails.
+        if threshold == COPY && name.ends_with(".avi") {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        make(&src, video, args);
+        let before = std::fs::read(&src).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let (item, log) = run(&src, &settings(mode, &out, threshold), staged);
+        let tag = format!("{label} {mode} threshold {threshold}\n{log}");
+        assert_eq!(item.status, QueueItemStatus::Done, "{tag}");
+        let gone = !src.exists() || std::fs::read(&src).unwrap() != before;
+        assert!(gone, "source not replaced: {tag}");
+    }
+}
+
+#[test]
+fn healthy_sources_are_still_replaced() {
+    if !setup() {
+        return;
+    }
+    let std = ["-c:v", "libx264", "-c:a", "aac"];
+    assert_replaced("mp4", "a.mp4", VIDEO, &std, false);
+    assert_replaced("mkv", "a.mkv", VIDEO, &std, false);
+    assert_replaced("staged", "a.mkv", VIDEO, &std, true);
+    assert_replaced(
+        "audio longer",
+        "a.mp4",
+        "testsrc2=s=320x240:r=24:d=4",
+        &std,
+        false,
+    );
+    assert_replaced("mpeg-ts", "a.ts", VIDEO, &std, false);
+    let avi = ["-c:v", "mpeg4", "-bf", "2", "-c:a", "libmp3lame"];
+    assert_replaced("avi", "a.avi", VIDEO, &avi, false);
+    for name in ["o.mkv", "o.mp4"] {
+        let mut off = std.to_vec();
+        off.extend(["-output_ts_offset", "10"]);
+        assert_replaced("start offset", name, VIDEO, &off, false);
+    }
+    let mut vfr = std.to_vec();
+    vfr.extend(["-vf", "select='not(mod(n,7))+lt(n,50)'", "-fps_mode", "vfr"]);
+    assert_replaced("variable rate", "v.mkv", VIDEO, &vfr, false);
+    let mut live = std.to_vec();
+    live.extend(["-f", "matroska", "-live", "1"]);
+    assert_replaced("no declared duration", "n.mkv", VIDEO, &live, false);
+}
+
+#[test]
+fn healthy_pictures_are_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for name in ["g.gif", "w.webp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=10:d=3",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        // Not every ffmpeg build can write WebP.
+        if !status.success() && name.ends_with(".webp") {
+            continue;
+        }
+        assert!(status.success());
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+
+        // Cut short, the same picture is kept.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=10:d=3",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let whole = std::fs::read(&src).unwrap();
+        for percent in [60, 99] {
+            std::fs::write(&src, &whole[..whole.len() * percent / 100]).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+            assert_ne!(
+                item.status,
+                QueueItemStatus::Done,
+                "{name} {percent}%\n{log}"
+            );
+            assert!(src.exists(), "{name} {percent}%\n{log}");
+        }
+    }
+}

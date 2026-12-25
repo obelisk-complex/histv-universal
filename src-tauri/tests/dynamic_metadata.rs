@@ -18,6 +18,8 @@ use histv_lib::staging::WaveItem;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
 
+mod common;
+
 static SETUP: Once = Once::new();
 
 fn root() -> PathBuf {
@@ -43,6 +45,8 @@ fn setup() {
 case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
+# The completeness check's decode of the source.
+[ "$last" = - ] && exit 0
 name=$(basename "$in"); name=${{name%%.*}}
 echo "$*" >> "{root}/$name.args"
 case "$last" in
@@ -62,6 +66,7 @@ printf 'ENCODED:%s' "$in" > "$last"
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        common::write_stub_ffprobe(&bin);
         std::env::set_var("HISTV_TMP", root.join("staging"));
         histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
         histv_lib::dovi_tools::init(Some(&bin), &Sink::default());
