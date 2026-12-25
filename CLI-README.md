@@ -184,7 +184,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--local-tmp <DIR>` | system temp | Where to put local copies of network files |
 | `--disk-limit <PCT>` | `off` | Pause when disk usage hits this % (50-99). Turns on `--delete-source`. |
 | `--disk-resume <PCT>` | baseline | Resume when disk drops below this % |
-| `--post-command <CMD>` | | Run a command when the batch finishes |
+| `--post-command <CMD>` | | Run a command when the batch finishes, unless it was cancelled |
 | `--save-log` | | Save a log file to the output folder |
 | `--log-level <LEVEL>` | `normal` | `quiet`, `normal`, `verbose` |
 
