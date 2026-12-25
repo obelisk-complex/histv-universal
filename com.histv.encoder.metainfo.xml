@@ -99,6 +99,13 @@
   </content_rating>
 
   <releases>
+    <release version="2.6.2" date="2026-12-25">
+      <description>
+        <p>"Delete source after encode" now asks before it starts. From 2.3.5 to 2.6.1, pressing Start deleted originals after each successful encode without asking. Cancel now starts nothing and keeps your files.</p>
+        <p>If you tick the box while a batch is running, you are asked before any files added during that batch are encoded.</p>
+        <p>The queue now shows sizes and bitrates in full at the default window size.</p>
+      </description>
+    </release>
     <release version="2.6.1" date="2026-12-24">
       <description>
         <p>This release fixes ways you could lose video files. If you used 2.6.0 or earlier, check any that apply to you.</p>
