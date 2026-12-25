@@ -117,6 +117,7 @@ struct Stream {
     kind: String,
     cover_art: bool,
     codec: String,
+    channels: u64,
     declared: Option<f64>,
     first: Option<f64>,
     end: f64,
@@ -185,7 +186,9 @@ impl Scan {
                     .and_then(seconds)
                     .or_else(|| field("tag:DURATION").and_then(seconds));
                 let codec = field("codec_name").unwrap_or_default().to_string();
+                let channels = index("channels").unwrap_or(0);
                 let stream = self.stream(i);
+                stream.channels = channels;
                 stream.codec = codec;
                 stream.kind = kind;
                 stream.cover_art = cover_art;
@@ -298,6 +301,15 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
             )?;
         }
     }
+    // Some encoders stop at 5.1. No setting asks for fewer channels.
+    for (a, b) in source.kind("audio").zip(output.kind("audio")) {
+        if b.channels < a.channels {
+            return Err(format!(
+                "the output has {} of {} audio channels",
+                b.channels, a.channels
+            ));
+        }
+    }
     for n in converted_text_subtitles(source, output) {
         lines_survive(source, output, n)?;
     }
@@ -335,7 +347,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration:stream=index,codec_name,codec_type,duration\
+            "format=format_name,duration:stream=index,codec_name,codec_type,channels,duration\
              :stream_tags=DURATION:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size",
         )

@@ -833,3 +833,38 @@ fn mp4_cover_art_is_carried_into_the_output() {
         assert_eq!(cover_bytes(&out), std::fs::read(&cover).unwrap(), "{got}");
     }
 }
+
+#[test]
+fn an_output_with_fewer_audio_channels_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    // ffmpeg's E-AC-3 encoder stops at 5.1, and MP4 cannot take the FLAC.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s.mkv");
+    make(
+        &src,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "flac", "-ac", "8"],
+    );
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(log.contains("6 of 8 audio channels"), "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+
+    // Nothing is lost where the channels fit.
+    for (channels, container) in [("8", "auto"), ("6", "mp4")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("s.mkv");
+        make(
+            &src,
+            VIDEO,
+            &["-c:v", "libx264", "-c:a", "flac", "-ac", channels],
+        );
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{channels}\n{log}");
+    }
+}
