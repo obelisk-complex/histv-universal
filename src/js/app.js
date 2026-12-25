@@ -2364,9 +2364,25 @@
     // Whether the user has agreed to delete sources for the batch being started.
     let deleteSourceConfirmed = false;
 
+    // Whether Start had focus when the attempt began, so it can be given back.
+    let startHadFocus = false;
+
     function setStartPending(pending) {
+      if (pending) startHadFocus = document.activeElement === btnStart;
       startPending = pending;
       updateBatchButtons();
+      if (!pending) returnFocus(btnStart);
+    }
+
+    // Disabling Start and closing a dialog both strand keyboard focus. Focus
+    // that the user has since moved elsewhere is left alone.
+    function returnFocus(button) {
+      if (!startHadFocus) return;
+      startHadFocus = false;
+      const active = document.activeElement;
+      const stranded = !active || active === document.body || active === btnStart
+        || active.closest('.modal-overlay:not(.visible)');
+      if (stranded) button.focus();
     }
 
     // ── Start batch (§10.1) ──
@@ -2952,6 +2968,7 @@
         announceStatus('Encoding started');
         document.querySelector('#bottom-panel')?.classList.add('is-encoding');
         updateBatchButtons();
+        returnFocus(btnPause);
       });
 
       // Batch progress (file count)
