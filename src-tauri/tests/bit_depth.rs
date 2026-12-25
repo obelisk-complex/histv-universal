@@ -174,6 +174,14 @@ fn psnr(a: &Path, b: &Path) -> f64 {
 }
 
 async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> Outcome {
+    // As the app does before any batch: detection records what this ffmpeg
+    // takes (`-vsync` rather than `-fps_mode` before 5.1).
+    static DETECTED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    DETECTED
+        .get_or_init(|| async {
+            detect_encoders(&Sink::default()).await;
+        })
+        .await;
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join(source.file);
     let mut args = vec!["-v", "error", "-f", "lavfi", "-i"];

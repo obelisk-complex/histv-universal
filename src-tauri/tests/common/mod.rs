@@ -17,6 +17,43 @@ pub fn require_ffmpeg() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether ffmpeg was built with `encoder`: 4.4 has no libsvtav1.
+#[allow(dead_code)]
+pub fn has_encoder(encoder: &str) -> bool {
+    std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == Some(encoder))
+        })
+}
+
+/// Copy the MP4 `stored` to `turned`, to be shown a quarter turn round.
+#[allow(dead_code)]
+pub fn quarter_turn(stored: &std::path::Path, turned: &std::path::Path) {
+    let copy = |input: &[&str], output: &[&str]| {
+        std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(input)
+            .arg("-i")
+            .arg(stored)
+            .args(["-c", "copy"])
+            .args(output)
+            .arg(turned)
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    // `-display_rotation` is new in ffmpeg 6.0; before it the MP4 muxer
+    // reads the `rotate` tag.
+    assert!(
+        copy(&["-display_rotation", "90"], &[]) || copy(&[], &["-metadata:s:v:0", "rotate=90"]),
+        "could not turn {}",
+        stored.display()
+    );
+}
+
 /// Generate a synthetic test video using ffmpeg's built-in test source.
 /// Returns the path to the generated file. The caller is responsible for
 /// cleanup (use a tempdir).
