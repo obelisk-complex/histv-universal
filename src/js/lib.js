@@ -27,12 +27,18 @@ function formatEta(secs) {
   return `${h}h ${String(rm).padStart(2,'0')}m`;
 }
 
+// Compatibility mode copies only what it would write: 8-bit 4:2:0 H.264 in SDR.
+function compatReencodes(item, settings) {
+  if (!settings.compat) return false;
+  const codec = (item.videoCodec || '').toLowerCase();
+  return codec !== 'h264' || item.isHdr || !['yuv420p', 'yuvj420p'].includes(item.pixFmt);
+}
+
 function computeTargetBitrateLabel(item, settings) {
   const mbps = item.videoBitrateMbps;
   const sourceCodec = (item.videoCodec || '').toLowerCase();
   const isNonCopyable = ['gif', 'apng', 'mjpeg', 'webp'].includes(sourceCodec);
-  // Compatibility mode promises H.264: other codecs are never copied.
-  const mustEncode = isNonCopyable || (settings.compat && sourceCodec !== 'h264');
+  const mustEncode = isNonCopyable || compatReencodes(item, settings);
 
   if (!mbps || mbps <= 0) {
     if (settings.rcMode === 'CRF') {
@@ -67,8 +73,7 @@ function computeEstimatedSize(item, settings) {
   const mbps = item.videoBitrateMbps;
   const sourceCodec = (item.videoCodec || '').toLowerCase();
   const isNonCopyable = ['gif', 'apng', 'mjpeg', 'webp'].includes(sourceCodec);
-  // Compatibility mode promises H.264: other codecs are never copied.
-  const mustEncode = isNonCopyable || (settings.compat && sourceCodec !== 'h264');
+  const mustEncode = isNonCopyable || compatReencodes(item, settings);
 
   if (!mbps || mbps <= 0) {
     if (!item.videoCodec) return null;
@@ -147,6 +152,8 @@ function uiStyleOfProperty(prop) {
 function statusLabel(status) {
   if (status === 'NotConverted') return 'Not converted';
   if (status === 'MetadataLost') return 'Metadata lost';
+  if (status === 'OriginalKept') return 'Original kept';
+  if (status === 'UnverifiedExists') return 'Not re-encoded';
   return status || 'Pending';
 }
 

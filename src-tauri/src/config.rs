@@ -20,6 +20,9 @@ pub struct AppConfig {
     pub show_toast: bool,
     pub post_action: String,
     pub post_countdown: u32,
+    /// Not "customCommand": versions up to 2.6.0 saved that key and never ran
+    /// it, so what it holds was never meant to run.
+    #[serde(rename = "postCommand")]
     pub custom_command: String,
     pub video_codec: String, // "HEVC" | "H.264"
     pub target_bitrate: u32,
@@ -122,6 +125,16 @@ fn config_path(app: &AppHandle) -> PathBuf {
     config_dir(app).join("config.json")
 }
 
+/// The first user config, from one found beside the executable. Such a file
+/// may have come with a download, so it does not choose what runs after a batch.
+fn migrated(legacy: &str) -> Option<String> {
+    let mut config: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(legacy).ok()?;
+    config.remove("postAction");
+    config.remove("postCommand");
+    serde_json::to_string_pretty(&config).ok()
+}
+
 pub fn load_config(app: &AppHandle) -> AppConfig {
     let path = config_path(app);
 
@@ -137,7 +150,10 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
                         legacy.display(),
                         path.display()
                     );
-                    let _ = fs::copy(&legacy, &path);
+                    if let Some(json) = fs::read_to_string(&legacy).ok().and_then(|c| migrated(&c))
+                    {
+                        let _ = fs::write(&path, json);
+                    }
                 }
             }
         }
@@ -173,6 +189,22 @@ pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), Box<dyn st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_beside_the_executable_brings_no_post_batch_action() {
+        let legacy = r#"{"theme":"Nord","postAction":"Custom Command","postCommand":"x","crf":18}"#;
+        let config: AppConfig = serde_json::from_str(&migrated(legacy).unwrap()).unwrap();
+        assert_eq!((config.theme.as_str(), config.crf), ("Nord", 18));
+        assert_eq!(config.post_action, "None");
+        assert_eq!(config.custom_command, "");
+    }
+
+    #[test]
+    fn a_command_saved_by_a_version_that_never_ran_it_is_ignored() {
+        let old = r#"{"postAction":"Custom Command","customCommand":"x"}"#;
+        let config: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(config.custom_command, "");
+    }
 
     #[test]
     fn test_default_round_trip() {

@@ -332,6 +332,16 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
   white-space: normal; vertical-align: bottom; overflow: hidden; text-overflow: ellipsis; user-select: none;
 }
 .col-check { width: 36px; text-align: center !important; }
+/* Columns with short, known contents get the width that shows them whole; the
+   filename takes what is left. Status wraps between words. */
+#queue-table th:nth-child(3) { width: 66px; }
+#queue-table th:nth-child(4) { width: 104px; }
+#queue-table th:nth-child(5) { width: 92px; }
+#queue-table th:nth-child(6) { width: 60px; }
+#queue-table th:nth-child(7) { width: 84px; }
+#queue-table th:nth-child(8) { width: 110px; }
+#queue-table th:nth-child(9) { width: 124px; }
+#queue-table td:nth-child(9) { white-space: normal; }
 #queue-table th:nth-child(3), #queue-table td:nth-child(3),
 #queue-table th:nth-child(4), #queue-table td:nth-child(4),
 #queue-table th:nth-child(7), #queue-table td:nth-child(7),
@@ -347,6 +357,7 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 #queue-table td:nth-child(3), #queue-table td:nth-child(4),
 #queue-table td:nth-child(5), #queue-table td:nth-child(7),
 #queue-table td:nth-child(8) { font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); }
+#queue-table th, #queue-table td { padding-left: 6px; padding-right: 6px; }
 
 #queue-body tr { transition: background var(--ease); }
 #queue-body tr:hover { background: var(--glass-hover); }
@@ -356,7 +367,7 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 #queue-body tr.status-done { background: var(--row-done); box-shadow: inset 3px 0 0 var(--icon-done); }
 #queue-body tr.status-failed, #queue-body tr.status-notconverted { background: var(--row-failed); box-shadow: inset 3px 0 0 var(--icon-failed); }
 #queue-body tr.status-skipped { background: var(--row-cancelled); }
-#queue-body tr.status-cancelled, #queue-body tr.status-metadatalost { background: var(--row-cancelled); box-shadow: inset 3px 0 0 var(--icon-cancelled); }
+#queue-body tr.status-cancelled, #queue-body tr.status-metadatalost, #queue-body tr.status-originalkept, #queue-body tr.status-unverifiedexists { background: var(--row-cancelled); box-shadow: inset 3px 0 0 var(--icon-cancelled); }
 #queue-body tr.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
 #queue-body tr.drag-over-above { box-shadow: inset 0 2px 0 0 var(--accent); }
 #queue-body tr.drag-over-below { box-shadow: inset 0 -2px 0 0 var(--accent); }
@@ -367,15 +378,15 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 .status-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
 tr.status-done .status-badge::before { background: var(--icon-done); }
 tr.status-failed .status-badge::before, tr.status-notconverted .status-badge::before { background: var(--icon-failed); }
-tr.status-cancelled .status-badge::before, tr.status-metadatalost .status-badge::before { background: var(--icon-cancelled); }
+tr.status-cancelled .status-badge::before, tr.status-metadatalost .status-badge::before, tr.status-originalkept .status-badge::before, tr.status-unverifiedexists .status-badge::before { background: var(--icon-cancelled); }
 tr.status-skipped .status-badge::before { background: var(--text-muted); }
 tr.status-probing .status-badge::before { background: var(--accent); }
 tr.status-encoding .status-badge::before { background: var(--accent); animation: pulse 1.4s ease-in-out infinite; }
-.status-icon { display: inline-block; width: 14px; height: 14px; vertical-align: middle; }
+.status-icon { display: inline-block; flex-shrink: 0; width: 14px; height: 14px; vertical-align: middle; }
 /* The icons stroke in currentColor; 2.6.0 drew these three in the icon colours. */
 tr.status-done .status-icon { color: var(--icon-done); }
 tr.status-failed .status-icon, tr.status-notconverted .status-icon { color: var(--icon-failed); }
-tr.status-cancelled .status-icon, tr.status-metadatalost .status-icon { color: var(--icon-cancelled); }
+tr.status-cancelled .status-icon, tr.status-metadatalost .status-icon, tr.status-originalkept .status-icon, tr.status-unverifiedexists .status-icon { color: var(--icon-cancelled); }
 .status-icon svg { width: 100%; height: 100%; }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 
