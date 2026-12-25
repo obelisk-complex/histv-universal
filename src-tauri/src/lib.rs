@@ -70,9 +70,19 @@ pub struct AppState {
     /// Stops the running post-batch command.
     #[cfg(feature = "custom-protocol")]
     pub command_cancel: tokio::sync::Notify,
+    /// Held while the post-batch command runs, so that closing can wait for it.
+    #[cfg(feature = "custom-protocol")]
+    pub command_running: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
+    /// Run the post-batch Custom Command; `command_cancel` stops it.
+    #[cfg(feature = "custom-protocol")]
+    pub async fn run_custom_command(&self, command: &str, sink: &dyn events::EventSink) {
+        let _running = self.command_running.lock().await;
+        encoder::run_custom_command(command, sink, &self.command_cancel).await;
+    }
+
     /// Add files and folders to the queue, during a batch too.
     pub async fn add_paths(&self, paths: &[String]) -> AddResult {
         let mut q = self.queue.write().await;
@@ -834,7 +844,7 @@ mod gui_commands {
         command: String,
     ) -> Result<(), String> {
         let sink = tauri_sink::TauriSink::new(app);
-        encoder::run_custom_command(&command, &sink, &state.command_cancel).await;
+        state.run_custom_command(&command, &sink).await;
         Ok(())
     }
 
@@ -971,6 +981,7 @@ pub fn run() {
         themes: RwLock::new(Vec::new()),
         batch_task: std::sync::Mutex::new(None),
         command_cancel: tokio::sync::Notify::new(),
+        command_running: tokio::sync::Mutex::new(()),
     });
     let state_for_exit = app_state.clone();
 
@@ -1089,9 +1100,10 @@ pub fn run() {
         .build(context)
         .expect("error while running tauri application")
         .run(move |_, event| {
-            // Closing the window or quitting must not leave ffmpeg running.
+            // Closing the window or quitting must not leave ffmpeg or the Custom
+            // Command running.
             if let tauri::RunEvent::Exit = event {
-                stop_running_batch(&state_for_exit);
+                stop_running_work(&state_for_exit);
             }
         });
 }
@@ -1102,11 +1114,17 @@ pub fn run() {
 // frontend approach proves insufficient on a particular platform.
 
 #[cfg(feature = "custom-protocol")]
-fn stop_running_batch(state: &AppState) {
-    let Some(task) = state.batch_task.lock().ok().and_then(|mut t| t.take()) else {
-        return;
-    };
+fn stop_running_work(state: &AppState) {
+    state.command_cancel.notify_waiters();
+    let task = state.batch_task.lock().ok().and_then(|mut t| t.take());
     tauri::async_runtime::block_on(async {
+        // Until the command and what it started have been killed.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.command_running.lock(),
+        )
+        .await;
+        let Some(task) = task else { return };
         // Releases a batch waiting on an overwrite or fallback prompt.
         state.batch.lock().await.cancel_all = true;
         // A step that cannot be interrupted must not keep the app open.
@@ -1163,16 +1181,42 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
-    #[tokio::test]
-    async fn files_and_folders_added_during_a_batch_are_protected() {
+    struct NoSink;
+    impl events::EventSink for NoSink {
+        fn log(&self, _: &str) {}
+        fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+        fn batch_progress(&self, _: u32, _: usize) {}
+        fn batch_status(&self, _: &str) {}
+        fn queue_item_updated(&self, _: usize, _: &str) {}
+        fn queue_item_probed(&self, _: usize, _: &queue::QueueItem) {}
+        fn batch_started(&self) {}
+        fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+        fn ffmpeg_stderr(&self, _: &str) {}
+        fn batch_command(&self, _: &str) {}
+        fn ffmpeg_download_progress(&self, _: &str) {}
+        fn toast(&self, _: &str) {}
+        fn post_batch(&self, _: &str, _: u32) {}
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_the_app_stops_the_custom_command() {
         let dir = tempfile::tempdir().unwrap();
-        let out = dir.path().join("out");
-        std::fs::create_dir(&out).unwrap();
-        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        let (first, later) = (dir.path().join("a.mkv"), out.join("b.mkv"));
-        std::fs::write(&first, b"a").unwrap();
-        std::fs::write(&later, b"b").unwrap();
-        let state = AppState {
+        let marker = dir.path().join("ran-on");
+        let command = format!("sleep 1; touch '{}'", marker.display());
+        let state = Arc::new(empty_state());
+        let running = state.clone();
+        tauri::async_runtime::spawn(async move {
+            running.run_custom_command(&command, &NoSink).await;
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        stop_running_work(&state);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert!(!marker.exists(), "the command outlived the app");
+    }
+
+    fn empty_state() -> AppState {
+        AppState {
             queue: RwLock::new(Vec::new()),
             input_folders: RwLock::new(Vec::new()),
             batch: Mutex::new(BatchState::default()),
@@ -1184,7 +1228,20 @@ mod tests {
             themes: RwLock::new(Vec::new()),
             batch_task: std::sync::Mutex::new(None),
             command_cancel: tokio::sync::Notify::new(),
-        };
+            command_running: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    #[tokio::test]
+    async fn files_and_folders_added_during_a_batch_are_protected() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let (first, later) = (dir.path().join("a.mkv"), out.join("b.mkv"));
+        std::fs::write(&first, b"a").unwrap();
+        std::fs::write(&later, b"b").unwrap();
+        let state = empty_state();
         state.add_paths(&[text(&first)]).await;
         let batch = HashSet::from([text(&first)]);
         assert!(!state.holds_original(&first, &batch).await);
