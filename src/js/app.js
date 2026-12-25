@@ -2258,7 +2258,8 @@
     //  BOTTOM BAR BUTTONS (§12)
     // ═══════════════════════════════════════════════════════════════
     function setupBottomButtons() {
-      btnStart.addEventListener('click', startBatch);
+      // Not `startBatch` itself: the click event would arrive as `skipDeleteConfirm`.
+      btnStart.addEventListener('click', () => startBatch());
       btnCancelCur.addEventListener('click', () => invoke('cancel_current'));
       btnCancelAll.addEventListener('click', () => {
         if (customCommandRunning) invoke('cancel_custom_command');
@@ -2357,12 +2358,16 @@
       };
     }
 
+    // Whether the user has agreed to delete sources for the batch being started.
+    let deleteSourceConfirmed = false;
+
     // ── Start batch (§10.1) ──
     async function startBatch(skipDeleteConfirm = false, skipPreflight = false) {
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
         const confirmed = await showDeleteConfirm();
         if (!confirmed) return;
       }
+      deleteSourceConfirmed = chkDeleteSource.checked;
 
       // Pre-flight DV/HDR10+ check
       if (!skipPreflight) {
@@ -2422,7 +2427,10 @@
 
     async function doStartBatch() {
       try {
-        await invoke('start_batch', { settings: batchSettings() });
+        const settings = batchSettings();
+        // The box can be ticked while the pre-flight check is still running.
+        settings.deleteSource = settings.deleteSource && deleteSourceConfirmed;
+        await invoke('start_batch', { settings });
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
@@ -2596,6 +2604,8 @@
         trapFocusInModal(modal);
         const yesBtn = $('#dc-yes');
         const noBtn = $('#dc-no');
+        // A repeated Enter from the Start button must not confirm a deletion.
+        noBtn.focus();
         function cleanup() {
           releaseFocusTrap(modal);
           modal.classList.remove('visible');
@@ -3012,7 +3022,7 @@
         if (!batchRunning && !batchWasCancelled) {
           const hasPending = queueData.some(i => (i.status || '').toLowerCase() === 'pending');
           if (hasPending) {
-            startBatch(true, true);
+            startBatch(deleteSourceConfirmed, true);
           }
         }
         batchWasCancelled = false;
