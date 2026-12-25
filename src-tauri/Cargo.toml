@@ -51,7 +51,7 @@ custom-protocol = [
     "dep:tauri-plugin-clipboard-manager",
 ]
 downloader = ["dep:reqwest"]
-cli = ["dep:clap", "tokio/signal"]
+cli = ["dep:clap"]
 dovi = ["dep:dolby_vision", "dep:hdr10plus", "dep:hevc_parser"]
 
 [dev-dependencies]

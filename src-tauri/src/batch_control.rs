@@ -1,7 +1,7 @@
 //! CLI implementation of `BatchControl` — signal-handler-safe state with
 //! TTY prompts for interactive decisions.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -80,50 +80,99 @@ fn ctrlc_register(state: Arc<CliBatchControl>, last_sigint: Arc<AtomicU64>) {
 
 /// Call `pressed` for each Ctrl+C (and Ctrl+Break on Windows), from a thread
 /// of its own so that a busy encode or a waiting prompt cannot hold it up.
-/// Returns once presses are being caught. If they cannot be, Ctrl+C ends the
-/// program as usual.
+/// Presses are being caught when this returns. If they cannot be, Ctrl+C ends
+/// the program as usual. Only the first call in a process has an effect.
 fn on_ctrl_c(mut pressed: impl FnMut() + Send + 'static) {
-    let (ready, caught) = std::sync::mpsc::channel::<()>();
-    let _ = std::thread::Builder::new()
-        .name("ctrl-c".into())
-        .spawn(move || {
-            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .build()
-            else {
-                return;
-            };
-            rt.block_on(async move {
-                #[cfg(unix)]
-                {
-                    use tokio::signal::unix::{signal, SignalKind};
-                    let Ok(mut presses) = signal(SignalKind::interrupt()) else {
-                        return;
-                    };
-                    let _ = ready.send(());
-                    while presses.recv().await.is_some() {
-                        pressed();
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    use tokio::signal::windows::{ctrl_break, ctrl_c};
-                    let (Ok(mut c), Ok(mut brk)) = (ctrl_c(), ctrl_break()) else {
-                        return;
-                    };
-                    let _ = ready.send(());
-                    loop {
-                        tokio::select! {
-                            Some(()) = c.recv() => pressed(),
-                            Some(()) = brk.recv() => pressed(),
-                            else => return,
-                        }
-                    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let Ok(mut presses) = ctrl_c::catch() else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("ctrl-c".into())
+            .spawn(move || {
+                // One byte for each press, so none is lost while `pressed` runs.
+                while presses.read_exact(&mut [0]).is_ok() {
+                    pressed();
                 }
             });
-        });
-    // An error means the thread gave up; there is nothing to wait for.
-    let _ = caught.recv();
+    });
+}
+
+#[cfg(unix)]
+mod ctrl_c {
+    use std::io::{pipe, Error, PipeReader, Result};
+    use std::os::fd::IntoRawFd;
+    use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+
+    static WRITER: AtomicI32 = AtomicI32::new(-1);
+    static OWNER: AtomicI32 = AtomicI32::new(0);
+
+    /// Only calls that are safe in a signal handler: getpid and write.
+    extern "C" fn handler(_: libc::c_int) {
+        // SAFETY: writes one byte from a static to a pipe that is never closed.
+        unsafe {
+            // Not in a child that has yet to start its program.
+            if libc::getpid() == OWNER.load(SeqCst) {
+                libc::write(WRITER.load(SeqCst), b"!".as_ptr().cast(), 1);
+            }
+        }
+    }
+
+    pub fn catch() -> Result<PipeReader> {
+        let (reader, writer) = pipe()?;
+        WRITER.store(writer.into_raw_fd(), SeqCst);
+        // SAFETY: `action` is plain data, filled in before use, and `handler`
+        // has the signature that goes with these flags.
+        unsafe {
+            OWNER.store(libc::getpid(), SeqCst);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut()) != 0 {
+                return Err(Error::last_os_error());
+            }
+        }
+        Ok(reader)
+    }
+}
+
+#[cfg(windows)]
+mod ctrl_c {
+    use std::io::{pipe, Error, PipeReader, PipeWriter, Result, Write};
+    use std::sync::OnceLock;
+
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+
+    static WRITER: OnceLock<PipeWriter> = OnceLock::new();
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    /// Windows runs this on a thread of its own. 1 means dealt with; 0 leaves
+    /// the event, such as the window closing, to end the program.
+    unsafe extern "system" fn handler(event: u32) -> i32 {
+        let press = matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT);
+        i32::from(press && WRITER.get().is_some_and(|mut w| w.write_all(b"!").is_ok()))
+    }
+
+    pub fn catch() -> Result<PipeReader> {
+        let (reader, writer) = pipe()?;
+        let _ = WRITER.set(writer);
+        // SAFETY: `handler` has the signature Windows expects and lives as
+        // long as the program.
+        if unsafe { SetConsoleCtrlHandler(Some(handler), 1) } == 0 {
+            return Err(Error::last_os_error());
+        }
+        Ok(reader)
+    }
 }
 
 impl BatchControl for CliBatchControl {
@@ -247,6 +296,40 @@ mod tests {
     // Helper: construct a CliBatchControl with given policies.
     fn make_ctrl(ow: OverwritePolicy, fb: FallbackPolicy) -> Arc<CliBatchControl> {
         CliBatchControl::new(ow, fb, Vec::new())
+    }
+
+    /// Presses that arrive while an earlier one is still being handled count
+    /// too. Run in a process of its own, as the signal reaches all of one.
+    #[cfg(unix)]
+    #[test]
+    fn every_ctrl_c_counts() {
+        const CHILD: &str = "HISTV_TEST_CTRL_C";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "batch_control::tests::every_ctrl_c_counts"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            return;
+        }
+        let (seen, presses) = std::sync::mpsc::channel();
+        on_ctrl_c(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            seen.send(()).unwrap();
+        });
+        for _ in 0..3 {
+            // SAFETY: plain libc call; `on_ctrl_c` has set the handler.
+            unsafe { libc::raise(libc::SIGINT) };
+        }
+        let wait = std::time::Duration::from_secs(2);
+        for n in 1..=3 {
+            assert!(presses.recv_timeout(wait).is_ok(), "press {n} was lost");
+        }
+        assert!(
+            presses.recv_timeout(wait / 4).is_err(),
+            "one press too many"
+        );
     }
 
     // ── Initial state ──────────────────────────────────────────
