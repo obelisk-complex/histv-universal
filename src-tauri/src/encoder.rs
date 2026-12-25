@@ -84,6 +84,23 @@ const PROBE_SEEK_POINTS: [f64; 3] = [0.25, 0.50, 0.75];
 /// Duration of each CRF probe sample in seconds.
 const PROBE_SAMPLE_DURATION_SECS: f64 = 10.0;
 
+/// `hevc_metadata` filter that sets the SPS conformance window of a
+/// `hevc_vaapi` encode to the picture size. Hardware-decoded frames are not
+/// rotated, so this is the source's coded size. None when
+/// `bsf_help` lists no size options (ffmpeg 6.1 and older) or the size is odd:
+/// the padding then shows, and no picture is cropped. A fixed `crop_bottom`
+/// cuts real rows from 720 and 2160 line pictures.
+fn vaapi_size_bsf(bsf_help: &str, width: u32, height: u32) -> Option<String> {
+    let has = |option: &str| {
+        bsf_help
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some(option))
+    };
+    let even = |v: u32| v > 0 && v.is_multiple_of(2);
+    (has("-width") && has("-height") && even(width) && even(height))
+        .then(|| format!("hevc_metadata=width={width}:height={height}"))
+}
+
 /// Per-encoder flag mapping for VBR mode.
 /// AV1 hardware encoders use the same flags as their H.264/HEVC counterparts.
 pub fn vbr_flags(encoder: &str, target: &str, peak: &str) -> Vec<String> {
@@ -2505,21 +2522,25 @@ async fn encode_single_file(
             None
         };
 
-        // VAAPI 10-bit HEVC: AMD VCN pads 1080-line content to 1088 lines
-        // without setting a conformance window crop in the SPS, producing a
-        // green bar at the bottom. The hevc_metadata BSF patches the SPS to
-        // declare crop_bottom=8 (8 pixels for 4:2:0 chroma = 4 luma rows,
-        // but ffmpeg's BSF parameter is in luma samples, so 8 is correct).
-        // Also required for DV: without the crop, the 1088-line HEVC
-        // bitstream has mismatched dimensions that corrupt RPU injection.
-        #[cfg(target_os = "linux")]
+        // VAAPI 10-bit HEVC: the driver can write its padded coded size into
+        // the SPS, so declare the real picture size.
         let vaapi_hevc_bsf = if uses_vaapi_hwaccel_decode && target_codec == "hevc" {
-            Some("hevc_metadata=crop_bottom=8")
+            let mut cmd = ffbin::ffmpeg_command();
+            cmd.args(["-hide_banner", "-h", "bsf=hevc_metadata"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            let help = output_with_timeout(cmd, std::time::Duration::from_secs(30))
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            vaapi_size_bsf(
+                &help,
+                queue[idx].probe.video_width,
+                queue[idx].probe.video_height,
+            )
         } else {
             None
         };
-        #[cfg(not(target_os = "linux"))]
-        let vaapi_hevc_bsf: Option<&str> = None;
 
         let ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: &item_full_path,
@@ -2533,7 +2554,7 @@ async fn encode_single_file(
             tonemap_filter,
             codec_family: target_codec,
             colour_metadata,
-            vaapi_hevc_bsf,
+            vaapi_hevc_bsf: vaapi_hevc_bsf.as_deref(),
         });
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
@@ -4010,11 +4031,8 @@ struct FfmpegAssemblyParts<'a> {
     /// for the VAAPI hwaccel decode path; other paths propagate
     /// automatically and explicit flags cause haloing on PQ content.
     colour_metadata: Option<ColourMetadata>,
-    /// HEVC bitstream filter for VAAPI 10-bit encode. AMD VCN pads 1080-line
-    /// content to 1088 lines without setting a conformance window crop in the
-    /// SPS, producing a visible green bar at the bottom. The hevc_metadata BSF
-    /// with crop_bottom=8 patches the SPS to declare the correct crop.
-    /// Only set for hevc_vaapi on Linux; other encoders don't have this issue.
+    /// `hevc_metadata` filter declaring the picture size of a 10-bit
+    /// `hevc_vaapi` encode (`vaapi_size_bsf`). None for other encoders.
     vaapi_hevc_bsf: Option<&'a str>,
 }
 
@@ -6934,8 +6952,31 @@ mod tests {
         );
     }
 
-    /// VAAPI 10-bit HEVC encode must include the conformance window crop BSF
-    /// to fix the 1088-line green bar on AMD VCN.
+    /// The declared size is the picture's own, never a fixed
+    /// crop: 8 rows off 720 or 2160 lines would cut real picture.
+    #[test]
+    fn vaapi_size_bsf_declares_the_picture_size() {
+        let help = "hevc_metadata_bsf AVOptions:\n  -width <int>\n  -height <int>\n";
+        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+            assert_eq!(
+                vaapi_size_bsf(help, w, h),
+                Some(format!("hevc_metadata=width={w}:height={h}"))
+            );
+        }
+    }
+
+    /// Without the options, or for sizes 4:2:0 cannot express, nothing is
+    /// cropped.
+    #[test]
+    fn vaapi_size_bsf_crops_nothing_when_the_size_cannot_be_declared() {
+        let old = "hevc_metadata_bsf AVOptions:\n  -crop_bottom <int>\n";
+        assert_eq!(vaapi_size_bsf(old, 1280, 720), None);
+        let help = "  -width <int>\n  -height <int>\n";
+        assert_eq!(vaapi_size_bsf(help, 1279, 720), None);
+        assert_eq!(vaapi_size_bsf(help, 1280, 0), None);
+    }
+
+    /// The size filter reaches the command line.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_vaapi_hevc_bsf_crop_for_10bit() {
@@ -6952,17 +6993,17 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: Some("hevc_metadata=crop_bottom=8"),
+            vaapi_hevc_bsf: Some("hevc_metadata=width=1920:height=1080"),
         });
 
         assert!(
             args.iter().any(|a| a == "-bsf:v"),
-            "VAAPI 10-bit HEVC must include -bsf:v for conformance window crop"
+            "VAAPI 10-bit HEVC must include -bsf:v for the picture size"
         );
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "-bsf:v" && w[1].contains("crop_bottom=8")),
-            "VAAPI 10-bit HEVC BSF must include crop_bottom=8"
+                .any(|w| w[0] == "-bsf:v" && w[1] == "hevc_metadata=width=1920:height=1080"),
+            "VAAPI 10-bit HEVC BSF must be passed as given"
         );
     }
 
