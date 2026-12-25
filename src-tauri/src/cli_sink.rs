@@ -1,5 +1,5 @@
 //! CLI implementation of `EventSink` - writes to stderr with optional
-//! indicatif progress bars when a TTY is attached.
+//! progress bars when a TTY is attached.
 //!
 //! All output goes to stderr so stdout remains clean for piped usage.
 //! Log level filtering controls verbosity: quiet (errors only),
@@ -18,11 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use indicatif::{ProgressBar, ProgressStyle};
-
 use histv_lib::events::EventSink;
 
 use crate::cli::LogLevel;
+use crate::cli_term::{self, Bar};
 
 // ── Live display constants ───────────────────────────────────────
 
@@ -154,7 +153,7 @@ impl LiveDisplay {
     /// Draw the live display. Returns the buffer to write to stderr.
     fn draw(&mut self, is_tty: bool) -> String {
         let term_width = if is_tty {
-            console::Term::stderr().size().1.max(60) as usize
+            cli_term::width().max(60)
         } else {
             120
         };
@@ -369,7 +368,7 @@ impl LiveDisplay {
 pub struct CliSink {
     log_level: LogLevel,
     is_tty: bool,
-    progress_bar: Mutex<Option<ProgressBar>>,
+    progress_bar: Mutex<Option<Bar>>,
     /// Cached pass label string (#17). Updated only when the pass value
     /// changes, instead of being formatted on every progress tick.
     cached_pass_label: Mutex<(Option<(u8, u8)>, String)>,
@@ -387,6 +386,9 @@ pub struct CliSink {
 impl CliSink {
     pub fn new(log_level: LogLevel) -> Self {
         let is_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+        if is_tty {
+            cli_term::enable_ansi();
+        }
         Self {
             log_level,
             is_tty,
@@ -435,14 +437,11 @@ impl CliSink {
         }
     }
 
-    /// Write a line to stderr, suspending any active progress bar first
-    /// so the output doesn't collide with the bar rendering.
+    /// Write a line to stderr, above the progress bar if there is one.
     fn eprintln(&self, msg: &str) {
         let pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref bar) = *pb {
-            bar.suspend(|| {
-                eprintln!("{}", msg);
-            });
+            bar.println(msg);
         } else {
             eprintln!("{}", msg);
         }
@@ -450,25 +449,18 @@ impl CliSink {
 
     /// Move the per-file progress bar, making one if there is none.
     fn set_bar(&self, percent: f64, message: String) {
-        let mut pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
-        let bar = pb.get_or_insert_with(|| {
-            let bar = ProgressBar::new(1000);
-            bar.set_style(
-                ProgressStyle::with_template("  {bar:40.cyan/dim} {percent:>3}%  {msg}")
-                    .unwrap()
-                    .progress_chars("━░"),
-            );
-            bar
-        });
-        bar.set_position((percent * 10.0).round() as u64); // 0-1000 for smooth movement
-        bar.set_message(message);
+        self.progress_bar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Bar::new)
+            .update(percent, message);
     }
 
     /// Clear and drop the current progress bar, if any.
     fn clear_progress(&self) {
         let mut pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bar) = pb.take() {
-            bar.finish_and_clear();
+            bar.clear();
         }
     }
 
@@ -555,7 +547,7 @@ impl EventSink for CliSink {
         let pass_label = self.pass_label(pass);
 
         if self.is_tty {
-            // Rich mode: update indicatif progress bar
+            // Rich mode: update the progress bar
             let elapsed = format_duration(time_secs);
             let total = format_duration(total_secs);
             self.set_bar(percent, format!("{} / {}{}", elapsed, total, pass_label));
@@ -772,8 +764,8 @@ impl EventSink for CliSink {
         }
         if self.is_tty {
             // Update status in-line
-            let pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref bar) = *pb {
+            let mut pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut bar) = *pb {
                 bar.set_message(format!(
                     "Wave {}/{} [{}/{}]",
                     wave, total_waves, file_in_wave, wave_size

@@ -320,7 +320,8 @@ People with many video files of mixed sizes and formats who want to shrink the l
 │       ├── tauri_sink.rs       # GUI EventSink (Tauri emit)
 │       ├── tauri_batch_control.rs  # GUI BatchControl (Mutex + emit)
 │       ├── cli.rs              # CLI arg parsing (clap) + job files
-│       ├── cli_sink.rs         # CLI EventSink (stderr + indicatif)
+│       ├── cli_sink.rs         # CLI EventSink (stderr, live queue table)
+│       ├── cli_term.rs         # Terminal width, escape codes, progress bar
 │       ├── batch_control.rs    # CLI BatchControl (atomics + TTY prompts)
 │       ├── remote.rs           # Network mount detection + caching
 │       ├── staging.rs          # Wave-based local staging for remote files
