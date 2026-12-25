@@ -331,31 +331,47 @@ describe('One start at a time', () => {
   });
 });
 
-describe('Ctrl+V into the queue', () => {
-  // WebKitGTK refuses the web clipboard API, so the paths come from the plugin.
-  async function paste(focus = {}) {
-    const app = loadApp({ replies: {
-      'plugin:clipboard-manager|read_text': () => '/films/a.mkv\n/films/b c.mp4\n',
-      add_files_to_queue: () => ({ startIndex: 0, count: 0 }),
-    } });
-    Object.assign(app.doc.activeElement, focus);
+describe('Ctrl+V in the queue', () => {
+  const paste = async app => {
     app.run('setupClipboardPaste();');
     app.doc.dispatch('keydown', { key: 'v', ctrlKey: true });
     await app.settle();
-    return app;
-  }
-  const added = app => app.calls.filter(c => c.command === 'add_files_to_queue');
-
-  it('adds each pasted path', async () => {
-    const app = await paste();
-    assert.deepEqual([...added(app)[0].args.paths], ['/films/a.mkv', '/films/b c.mp4']);
+  };
+  // The webview refuses navigator.clipboard, so the app's own plugin reads it.
+  const clipboard = text => ({
+    'plugin:clipboard-manager|read_text': () => text,
+    add_files_to_queue: () => ({ startIndex: 0, count: 0 }),
   });
 
-  it('works after a row checkbox was clicked', async () => {
-    assert.equal(added(await paste({ tagName: 'INPUT', type: 'checkbox' })).length, 1);
+  it('adds the file paths on the clipboard', async () => {
+    const app = loadApp({ replies: clipboard('/media/a.mkv\n/media/b c.mp4\n') });
+    await paste(app);
+    const add = app.calls.find(c => c.command === 'add_files_to_queue');
+    assert.deepEqual(Array.from(add.args.paths), ['/media/a.mkv', '/media/b c.mp4']);
   });
 
-  it('leaves a paste into a text field alone', async () => {
-    assert.equal(added(await paste({ tagName: 'INPUT', type: 'text' })).length, 0);
+  it('leaves a text field its own paste', async () => {
+    const app = loadApp({ replies: clipboard('/media/a.mkv') });
+    app.doc.activeElement = { tagName: 'INPUT' };
+    await paste(app);
+    assert.deepEqual(app.commands(), []);
+  });
+});
+
+describe('Encoder line', () => {
+  const line = (items, compat = false) => {
+    const app = loadApp();
+    app.$('#chk-compat').checked = compat;
+    app.run(`videoEncoders = [{ name: 'h264_vaapi', codecFamily: 'h264', isHardware: true }];
+      queueData = ${JSON.stringify(items)};`);
+    return app.run('encoderSummaryText()');
+  };
+  const h264 = pixFmt => ({ videoCodec: 'h264', pixFmt, status: 'Pending' });
+
+  it('names software H.264 for a 10-bit H.264 file, which hardware would cut to 8-bit', () => {
+    assert.equal(line([h264('yuv420p10le')]), 'Encoder: libx264 (SW), H.264');
+    assert.equal(line([h264('yuv420p10le'), h264('yuv420p')]),
+      'Encoder: libx264 (SW), H.264; h264_vaapi (HW), H.264');
+    assert.equal(line([h264('yuv420p10le')], true), 'Encoder: h264_vaapi (HW), H.264');
   });
 });

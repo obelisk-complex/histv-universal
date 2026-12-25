@@ -153,6 +153,7 @@ struct Stream {
     kind: String,
     cover_art: bool,
     codec: String,
+    pix_fmt: String,
     channels: u64,
     /// Of an attached file.
     mimetype: String,
@@ -235,6 +236,7 @@ impl Scan {
                     .and_then(seconds)
                     .or_else(|| field("tag:DURATION").and_then(seconds));
                 let codec = field("codec_name").unwrap_or_default().to_string();
+                let pix_fmt = field("pix_fmt").unwrap_or_default().to_string();
                 let channels = index("channels").unwrap_or(0);
                 let tag = field("codec_tag_string").unwrap_or_default().to_string();
                 let timecode = timecode(line);
@@ -245,6 +247,7 @@ impl Scan {
                 stream.timecode = timecode;
                 stream.mimetype = mimetype;
                 stream.codec = codec;
+                stream.pix_fmt = pix_fmt;
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
@@ -359,6 +362,12 @@ fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
             return Err(format!("the output has {has} of {had} {kind} tracks"));
         }
     }
+    for (a, b) in source.kind("video").zip(output.kind("video")) {
+        let deep = |s: &Stream| crate::probe::is_high_bit_depth(&s.pix_fmt);
+        if !compat && deep(a) && !deep(b) {
+            return Err("the output is 8-bit and the original has more than 8 bits".into());
+        }
+    }
     // Attached files such as fonts, and cover images in any container.
     let covers = |s: &Scan| s.streams.iter().filter(|s| s.cover_art).count();
     let wanted = source
@@ -436,7 +445,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,codec_tag_string,channels,duration,start_time\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,codec_tag_string,channels,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time\
              :format_tags=timecode:chapter=id",
