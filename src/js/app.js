@@ -24,6 +24,7 @@
     let selectedRows = new Set();      // indices of selected rows
     let customCommandRunning = false;
     let batchRunning = false;
+    let startPending = false;          // from a start attempt until it ends or the batch starts
     let encoderDetectionDone = false;
     let saveDebounce = null;
     let queueRefreshDebounce = null;   // coalesces rapid queue fetch+render cycles
@@ -2522,7 +2523,8 @@
     //  BOTTOM BAR BUTTONS (§12)
     // ═══════════════════════════════════════════════════════════════
     function setupBottomButtons() {
-      btnStart.addEventListener('click', startBatch);
+      // Not `startBatch` itself: the click event would arrive as `skipDeleteConfirm`.
+      btnStart.addEventListener('click', () => startBatch());
       btnCancelCur.addEventListener('click', () => invoke('cancel_current'));
       btnCancelAll.addEventListener('click', () => {
         if (customCommandRunning) invoke('cancel_custom_command');
@@ -2554,7 +2556,7 @@
         if (counts.hasOwnProperty(s)) counts[s]++;
       }
 
-      btnStart.disabled = !encoderDetectionDone || batchRunning || !hasPending;
+      btnStart.disabled = !encoderDetectionDone || batchRunning || startPending || !hasPending;
       btnCancelCur.disabled = !batchRunning;
       btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
@@ -2589,12 +2591,51 @@
       queueSummary.textContent = `(${total} - ${parts.join(', ')})`;
     }
 
+    // Whether the user has agreed to delete sources for the batch being started.
+    let deleteSourceConfirmed = false;
+
+    // Whether Start had focus when the attempt began, so it can be given back.
+    let startHadFocus = false;
+
+    function setStartPending(pending) {
+      if (pending) startHadFocus = document.activeElement === btnStart;
+      startPending = pending;
+      updateBatchButtons();
+      if (!pending) returnFocus(btnStart);
+    }
+
+    // Disabling Start and closing a dialog both strand keyboard focus. Focus
+    // that the user has since moved elsewhere is left alone.
+    function returnFocus(button) {
+      if (!startHadFocus) return;
+      startHadFocus = false;
+      const active = document.activeElement;
+      const stranded = !active || active === document.body || active === btnStart
+        || active.closest('.modal-overlay:not(.visible)');
+      if (stranded) button.focus();
+    }
+
     // ── Start batch (§10.1) ──
+    // Only one start attempt runs at a time.
     async function startBatch(skipDeleteConfirm = false, skipPreflight = false) {
+      if (startPending || batchRunning) return;
+      setStartPending(true);
+      let handedOn = false;
+      try {
+        handedOn = await prepareBatch(skipDeleteConfirm, skipPreflight);
+      } finally {
+        if (!handedOn) setStartPending(false);
+      }
+    }
+
+    // True once the start belongs to `doStartBatch` or the unknown-codec dialog,
+    // which then has to end it.
+    async function prepareBatch(skipDeleteConfirm, skipPreflight) {
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
         const confirmed = await showDeleteConfirm();
-        if (!confirmed) return;
+        if (!confirmed) return false;
       }
+      deleteSourceConfirmed = chkDeleteSource.checked;
 
       // Pre-flight DV/HDR10+ check
       if (!skipPreflight) {
@@ -2602,7 +2643,7 @@
           const warnings = await invoke('preflight_check', { settings: batchSettings() });
           if (warnings && warnings.length > 0) {
             const action = await showPreflightModal(warnings);
-            if (action === 'cancel') return;
+            if (action === 'cancel') return false;
             if (action === 'download') {
               try {
                 appendLog('[preflight] Downloading MP4Box...');
@@ -2615,7 +2656,7 @@
                 }
               } catch (e) {
                 appendLog('[preflight] MP4Box download failed: ' + e);
-                return;
+                return false;
               }
             }
             // action === 'continue': fall through
@@ -2647,10 +2688,11 @@
         const ucModal = $('#modal-unknown-codec');
         ucModal.classList.add('visible');
         trapFocusInModal(ucModal);
-        return;
+        return true;
       }
 
       doStartBatch();
+      return true;
     }
 
     function batchSettings() {
@@ -2682,11 +2724,15 @@
 
     async function doStartBatch() {
       try {
-        await invoke('start_batch', { settings: batchSettings() });
+        const settings = batchSettings();
+        // The box can be ticked while the pre-flight check is still running.
+        settings.deleteSource = settings.deleteSource && deleteSourceConfirmed;
+        await invoke('start_batch', { settings });
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
         jobStatus.textContent = 'Error: ' + errMsg;
+        setStartPending(false);
       }
     }
 
@@ -2774,6 +2820,7 @@
       $('#uc-cancel').addEventListener('click', () => {
         releaseFocusTrap($('#modal-unknown-codec'));
         $('#modal-unknown-codec').classList.remove('visible');
+        setStartPending(false);
       });
 
       // Fallback prompt (§10.6)
@@ -2856,6 +2903,8 @@
         trapFocusInModal(modal);
         const yesBtn = $('#dc-yes');
         const noBtn = $('#dc-no');
+        // A repeated Enter from the Start button must not confirm a deletion.
+        noBtn.focus();
         function cleanup() {
           releaseFocusTrap(modal);
           modal.classList.remove('visible');
@@ -3179,11 +3228,13 @@
       // Batch started
       on('batch-started', () => {
         batchRunning = true;
+        startPending = false;
         btnPause.textContent = 'Pause';
         jobStatus.textContent = 'Encoding';
         announceStatus('Encoding started');
         document.querySelector('#bottom-panel')?.classList.add('is-encoding');
         updateBatchButtons();
+        returnFocus(btnPause);
       });
 
       // Batch progress (file count)
@@ -3282,7 +3333,7 @@
         if (!batchRunning && !batchWasCancelled && !batchStopped) {
           const hasPending = queueData.some(i => (i.status || '').toLowerCase() === 'pending');
           if (hasPending) {
-            startBatch(true, true);
+            startBatch(deleteSourceConfirmed, true);
           }
         }
         batchWasCancelled = false;

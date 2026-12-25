@@ -400,6 +400,30 @@ fn ffprobe_download_urls() -> Vec<(&'static str, &'static str)> {
 
 // ── Download & extraction ───────────────────────────────────────
 
+/// The HTTP client for every download the app makes.
+#[cfg(feature = "downloader")]
+pub(crate) fn download_client() -> Result<reqwest::Client, String> {
+    client_with_timeouts(
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(60),
+    )
+}
+
+/// `stall` limits the wait for each read and restarts whenever data arrives,
+/// so a slow download that keeps moving is never cut off.
+#[cfg(feature = "downloader")]
+fn client_with_timeouts(
+    connect: std::time::Duration,
+    stall: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .connect_timeout(connect)
+        .read_timeout(stall)
+        .build()
+        .map_err(|e| format!("Failed to create HTTP client: {e}"))
+}
+
 /// Download ffmpeg and ffprobe to the given directory.
 /// Uses reqwest for cross-platform HTTP with progress reporting.
 /// Tries each URL in the fallback chain until one succeeds.
@@ -418,10 +442,7 @@ pub async fn download_to_dir(
 
     sink.ffmpeg_download_progress("Downloading ffmpeg 0%");
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = download_client()?;
 
     download_from_candidates(&client, &urls, target_dir, "ffmpeg", sink)
         .await
@@ -1365,6 +1386,7 @@ mod download_tests {
     mod linux {
         use super::*;
         use std::process::Command as StdCommand;
+        use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         /// Incompressible filler so the archive clears the 500 kB size check.
@@ -1509,6 +1531,58 @@ mod download_tests {
 
         fn client() -> reqwest::Client {
             reqwest::Client::builder().build().unwrap()
+        }
+
+        /// Serves one request: writes each part after its pause, then holds the
+        /// connection open without another byte.
+        async fn serve_in_parts(parts: Vec<(u64, &'static str)>) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/file", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = sock.read(&mut request).await;
+                for (pause_ms, part) in parts {
+                    tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+                    let _ = sock.write_all(part.as_bytes()).await;
+                }
+                std::future::pending::<()>().await;
+            });
+            url
+        }
+
+        async fn fetch(url: String, stall_ms: u64) -> Result<Vec<u8>, reqwest::Error> {
+            let client =
+                client_with_timeouts(Duration::from_secs(5), Duration::from_millis(stall_ms))
+                    .unwrap();
+            let request = async { client.get(url).send().await?.bytes().await };
+            tokio::time::timeout(Duration::from_secs(10), request)
+                .await
+                .expect("the download was never given up")
+                .map(|b| b.to_vec())
+        }
+
+        const HEADERS: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n";
+
+        #[tokio::test]
+        async fn download_gives_up_when_the_server_never_answers() {
+            let url = serve_in_parts(vec![]).await;
+            assert!(fetch(url, 200).await.unwrap_err().is_timeout());
+        }
+
+        #[tokio::test]
+        async fn download_gives_up_when_the_data_stops_arriving() {
+            let url = serve_in_parts(vec![(0, HEADERS), (0, "abc")]).await;
+            assert!(fetch(url, 200).await.unwrap_err().is_timeout());
+        }
+
+        #[tokio::test]
+        async fn slow_download_that_keeps_moving_is_not_cut_off() {
+            // 1.8 seconds in all, against a limit of 1 second between reads.
+            let mut parts = vec![(0, HEADERS)];
+            parts.extend(["a", "b", "c", "d", "e", "f"].map(|p| (300, p)));
+            let url = serve_in_parts(parts).await;
+            assert_eq!(fetch(url, 1000).await.unwrap(), b"abcdef");
         }
 
         fn cand(base: &str, path: &str, sha: Option<&'static str>) -> Candidate {
