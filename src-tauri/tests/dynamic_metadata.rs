@@ -44,6 +44,8 @@ fn setup() {
 case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
+# The completeness check's decode of the source.
+[ "$last" = - ] && exit 0
 name=$(basename "$in"); name=${{name%%.*}}
 case "$last" in
   *source.h265|*encoded.h265)
@@ -64,6 +66,10 @@ case "$name" in *BIG*) head -c 20000 /dev/zero >> "$last" ;; esac
         let ffprobe = format!(
             r#"#!/bin/sh
 case "$*" in
+  *format=format_name,duration*STUBSRC*)
+    echo 'stream|index=0|codec_type=video'
+    echo 'packet|stream_index=0|pts_time=0|duration_time=1'
+    echo 'format|format_name=mp4|duration=1' ;;
   *packet=pts_time*BIG*) echo 0.000000 ;;
   *"stream=codec_type -of"*BIG*) ;;
   *) exec "{}" "$@" ;;
@@ -240,6 +246,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
         source_bytes: 1000,
         probe: ProbeResult {
             video_codec: "hevc".into(),
+            pix_fmt: "yuv420p".into(),
             video_width: 320,
             video_height: 240,
             video_bitrate_bps: 40_000_000.0,

@@ -1,0 +1,1343 @@
+//! A source is removed or overwritten only when the output carries all of it.
+//! Real ffmpeg, real encode loop, damaged and healthy fixtures.
+
+#![cfg(unix)]
+
+use histv_lib::encoder::{run_encode_loop, BatchSettings, EncoderInfo};
+use histv_lib::events::{BatchControl, EventSink};
+use histv_lib::queue::{add_paths_to_queue, QueueItem, QueueItemStatus};
+use histv_lib::staging::WaveItem;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, Once};
+
+mod common;
+
+static SETUP: Once = Once::new();
+
+fn setup() -> bool {
+    if !common::require_ffmpeg() {
+        eprintln!("ffmpeg not found - skipped");
+        return false;
+    }
+    SETUP.call_once(|| {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("source-completeness");
+        std::env::set_var("HISTV_TMP", root.join("staging"));
+        histv_lib::ffmpeg::init(None, None, &Sink::default());
+        // As the app does at start-up: it learns which options this ffmpeg has.
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(histv_lib::encoder::detect_encoders(&Sink::default()));
+    });
+    true
+}
+
+#[derive(Default)]
+struct Sink {
+    logs: Mutex<Vec<String>>,
+    /// Cancel the current file as soon as its output is being checked.
+    cancel_at_check: bool,
+}
+
+impl EventSink for Sink {
+    fn log(&self, m: &str) {
+        self.logs.lock().unwrap().push(m.to_string());
+    }
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
+}
+
+struct Control<'a>(&'a Sink);
+
+impl BatchControl for Control<'_> {
+    fn should_cancel_current(&self) -> bool {
+        let logs = self.0.logs.lock().unwrap();
+        self.0.cancel_at_check && logs.iter().any(|l| l.contains("Checking the output"))
+    }
+    fn should_cancel_all(&self) -> bool {
+        false
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn clear_cancel_current(&self) {}
+    fn overwrite_always(&self) -> bool {
+        true
+    }
+    fn set_overwrite_always(&self) {}
+    fn overwrite_prompt(&self, _: &str) -> String {
+        "yes".into()
+    }
+    fn hw_fallback_offered(&self) -> bool {
+        true
+    }
+    fn set_hw_fallback_offered(&self) {}
+    fn fallback_prompt(&self, _: &str) -> String {
+        "no".into()
+    }
+}
+
+const VIDEO: &str = "testsrc2=s=320x240:r=24:d=6";
+const AUDIO: &str = "sine=d=6";
+
+/// Encode a fixture from the two test sources with `args`.
+fn make(path: &Path, video: &str, args: &[&str]) {
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", video])
+        .args(["-f", "lavfi", "-i", AUDIO])
+        .args(args)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success(), "fixture {}", path.display());
+}
+
+fn plain(path: &Path) {
+    let mut args = vec!["-c:v", "libx264", "-c:a", "aac"];
+    if path.extension().unwrap() == "mp4" {
+        args.extend(["-movflags", "+faststart"]);
+    }
+    make(path, VIDEO, &args);
+}
+
+fn truncate(path: &Path) {
+    let data = std::fs::read(path).unwrap();
+    std::fs::write(path, &data[..data.len() * 45 / 100]).unwrap();
+}
+
+/// Zero a stretch in the middle, keeping the length.
+fn hole(path: &Path) {
+    let mut data = std::fs::read(path).unwrap();
+    let len = data.len();
+    data[len * 4 / 10..len * 6 / 10].fill(0);
+    std::fs::write(path, data).unwrap();
+}
+
+/// Zero some audio packets only, leaving video and timestamps as they were.
+fn audio_hole(path: &Path) {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "packet=pos,size", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let packets: Vec<(usize, usize)> = text
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split(',');
+            let size = f.next()?.parse().ok()?;
+            Some((f.next()?.parse().ok()?, size))
+        })
+        .collect();
+    let mut data = std::fs::read(path).unwrap();
+    for &(pos, size) in &packets[packets.len() / 3..packets.len() / 2] {
+        data[pos..pos + size].fill(0);
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+/// (threshold in Mbps): 0.001 forces a re-encode, 1000 a stream copy.
+const ENCODE: f64 = 0.001;
+const COPY: f64 = 1000.0;
+
+fn settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
+    BatchSettings {
+        compatibility_mode: false,
+        preserve_av1: false,
+        precision_mode: false,
+        output_folder: out.to_string_lossy().into_owned(),
+        output_mode: mode.to_string(),
+        threshold,
+        qp_i: 30,
+        qp_p: 32,
+        crf_val: 30,
+        rate_control_mode: "QP".to_string(),
+        pix_fmt: "yuv420p".to_string(),
+        delete_source: mode == "folder",
+        save_log: false,
+        post_command: None,
+        peak_multiplier: 1.5,
+        threads: 0,
+        low_priority: false,
+        force_local: false,
+        local_tmp: None,
+        video_encoder: "libx264".to_string(),
+        codec_family: "h264".to_string(),
+        audio_encoder: "auto".to_string(),
+        audio_cap: 640,
+        output_container: "auto".to_string(),
+    }
+}
+
+/// Run one file through the loop. Returns the item and the log.
+fn run(path: &Path, s: &BatchSettings, staged: bool) -> (QueueItem, String) {
+    run_as(path, s, staged, None)
+}
+
+/// `run`, with the probe saying the source has `mbps` of video.
+fn run_as(path: &Path, s: &BatchSettings, staged: bool, mbps: Option<f64>) -> (QueueItem, String) {
+    run_into(&Sink::default(), path, s, staged, mbps)
+}
+
+/// `run_as`, reporting to `sink`.
+fn run_into(
+    sink: &Sink,
+    path: &Path,
+    s: &BatchSettings,
+    staged: bool,
+    mbps: Option<f64>,
+) -> (QueueItem, String) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[path.to_string_lossy().into_owned()]);
+    // The probe cannot time a file that declares no duration; give such a
+    // fixture the figures of the same encode that does.
+    queue[0].probe = rt
+        .block_on(histv_lib::probe::probe_file(&queue[0].full_path, sink))
+        .unwrap_or_else(|_| {
+            let twin = path.with_file_name("twin.mp4");
+            plain(&twin);
+            let probe = rt
+                .block_on(histv_lib::probe::probe_file(&twin.to_string_lossy(), sink))
+                .unwrap();
+            std::fs::remove_file(twin).unwrap();
+            probe
+        });
+    if let Some(mbps) = mbps {
+        queue[0].probe.video_bitrate_mbps = mbps;
+        queue[0].probe.video_bitrate_bps = mbps * 1_000_000.0;
+    }
+    let encoders = [EncoderInfo {
+        name: "libx264".into(),
+        codec_family: "h264".into(),
+        is_hardware: false,
+    }];
+    let plan = staged.then(|| {
+        vec![WaveItem::Wave {
+            indices: vec![0],
+            total_stage_bytes: 0,
+        }]
+    });
+    rt.block_on(run_encode_loop(
+        sink,
+        &Control(sink),
+        &mut queue,
+        s,
+        &encoders,
+        plan,
+        None,
+    ));
+    let log = sink.logs.lock().unwrap().join("\n");
+    (queue.remove(0), log)
+}
+
+/// The source must survive byte for byte, the row must say so, and an output
+/// must have been kept under another name.
+fn assert_kept(name: &str, mode: &str, threshold: f64, damage: &dyn Fn(&Path), staged: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join(name);
+    plain(&src);
+    damage(&src);
+    let before = std::fs::read(&src).unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let (item, log) = run(&src, &settings(mode, &out, threshold), staged);
+    let tag = format!("{name} {mode} threshold {threshold} staged {staged}\n{log}");
+    assert!(src.exists(), "source removed: {tag}");
+    assert!(
+        std::fs::read(&src).unwrap() == before,
+        "source changed: {tag}"
+    );
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{tag}");
+    assert!(log.contains("Original kept: "), "{tag}");
+    let kept_in = if mode == "replace" {
+        dir.path()
+    } else {
+        out.as_path()
+    };
+    let outputs: Vec<String> = std::fs::read_dir(kept_in)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file() && *p != src)
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(outputs.len(), 1, "{outputs:?} {tag}");
+    assert!(!outputs[0].contains("histv-tmp"), "{outputs:?}");
+}
+
+#[test]
+fn truncated_sources_are_kept() {
+    if !setup() {
+        return;
+    }
+    for name in ["t.mp4", "t.mkv"] {
+        for mode in ["replace", "folder"] {
+            for threshold in [ENCODE, COPY] {
+                assert_kept(name, mode, threshold, &truncate, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn sources_with_holes_are_kept() {
+    if !setup() {
+        return;
+    }
+    for name in ["h.mp4", "h.mkv"] {
+        for mode in ["replace", "folder"] {
+            for threshold in [ENCODE, COPY] {
+                assert_kept(name, mode, threshold, &hole, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn damaged_audio_that_is_only_copied_is_noticed() {
+    if !setup() {
+        return;
+    }
+    assert_kept("a.mp4", "replace", ENCODE, &audio_hole, false);
+    assert_kept("a.mp4", "replace", COPY, &audio_hole, false);
+}
+
+#[test]
+fn a_damaged_source_staged_from_a_share_is_kept() {
+    if !setup() {
+        return;
+    }
+    assert_kept("s.mkv", "replace", ENCODE, &truncate, true);
+}
+
+#[test]
+fn an_output_missing_a_track_does_not_replace_its_source() {
+    if !setup() {
+        return;
+    }
+    // An MJPEG source is encoded like a picture, without its audio.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("m.avi");
+    make(&src, VIDEO, &["-c:v", "mjpeg", "-c:a", "libmp3lame"]);
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+}
+
+#[test]
+fn an_original_with_an_unverified_output_beside_it_is_not_encoded_again() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("t.mkv");
+    plain(&src);
+    truncate(&src);
+    let s = settings("replace", dir.path(), ENCODE);
+    run(&src, &s, false);
+    let first = dir.path().join("t.unverified.mkv");
+    std::fs::write(&first, b"mine").unwrap();
+    // Also when the next run would write another container.
+    for s in [s.clone(), mp4_settings("replace", dir.path(), ENCODE)] {
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status.to_string(), "UnverifiedExists", "{log}");
+        assert!(log.contains("Not re-encoded"), "{log}");
+        assert!(log.contains("t.unverified.mkv"), "{log}");
+        assert!(!log.contains("CMD:"), "{log}");
+    }
+    assert_eq!(std::fs::read(&first).unwrap(), b"mine");
+    assert_eq!(video_files(dir.path()), ["t.mkv", "t.unverified.mkv"]);
+
+    // Adding the folder does not queue the unverified output.
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[dir.path().to_string_lossy().into_owned()]);
+    let names: Vec<_> = queue.iter().map(|i| i.file_name.as_str()).collect();
+    assert_eq!(names, ["t.mkv"]);
+    let numbered = dir.path().join("t.unverified-2.mkv");
+    std::fs::write(&numbered, b"mine").unwrap();
+    add_paths_to_queue(&mut queue, &[numbered.to_string_lossy().into_owned()]);
+    assert_eq!(queue.len(), 1);
+}
+
+fn video_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".mkv") || n.ends_with(".mp4"))
+        .collect();
+    names.sort();
+    names
+}
+
+fn assert_replaced(label: &str, name: &str, video: &str, args: &[&str], staged: bool) {
+    for (mode, threshold) in [("replace", ENCODE), ("folder", ENCODE), ("replace", COPY)] {
+        // Delete source never removes a file staged from a share.
+        if staged && mode == "folder" {
+            continue;
+        }
+        // ffmpeg cannot copy AVI B-frames into Matroska: that encode fails.
+        if threshold == COPY && name.ends_with(".avi") {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        make(&src, video, args);
+        let before = std::fs::read(&src).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let (item, log) = run(&src, &settings(mode, &out, threshold), staged);
+        let tag = format!("{label} {mode} threshold {threshold}\n{log}");
+        assert_eq!(item.status, QueueItemStatus::Done, "{tag}");
+        let gone = !src.exists() || std::fs::read(&src).unwrap() != before;
+        assert!(gone, "source not replaced: {tag}");
+    }
+}
+
+#[test]
+fn healthy_sources_are_still_replaced() {
+    if !setup() {
+        return;
+    }
+    let std = ["-c:v", "libx264", "-c:a", "aac"];
+    assert_replaced("mp4", "a.mp4", VIDEO, &std, false);
+    assert_replaced("mkv", "a.mkv", VIDEO, &std, false);
+    assert_replaced("staged", "a.mkv", VIDEO, &std, true);
+    assert_replaced(
+        "audio longer",
+        "a.mp4",
+        "testsrc2=s=320x240:r=24:d=4",
+        &std,
+        false,
+    );
+    assert_replaced("mpeg-ts", "a.ts", VIDEO, &std, false);
+    let avi = ["-c:v", "mpeg4", "-bf", "2", "-c:a", "libmp3lame"];
+    assert_replaced("avi", "a.avi", VIDEO, &avi, false);
+    for name in ["o.mkv", "o.mp4"] {
+        let mut off = std.to_vec();
+        off.extend(["-output_ts_offset", "10"]);
+        assert_replaced("start offset", name, VIDEO, &off, false);
+    }
+    let mut vfr = std.to_vec();
+    vfr.extend(["-vf", "select='not(mod(n,7))+lt(n,50)'"]);
+    assert_replaced("variable rate", "v.mkv", VIDEO, &vfr, false);
+    let mut live = std.to_vec();
+    live.extend(["-f", "matroska", "-live", "1"]);
+    assert_replaced("no declared duration", "n.mkv", VIDEO, &live, false);
+}
+
+#[test]
+fn healthy_pictures_are_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for name in ["g.gif", "w.webp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=10:d=3",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        // Not every ffmpeg build can write WebP.
+        if !status.success() && name.ends_with(".webp") {
+            continue;
+        }
+        assert!(status.success());
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+
+        // Cut short, the same picture is kept.
+        let status = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=160x120:r=10:d=3",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let whole = std::fs::read(&src).unwrap();
+        for percent in [60, 99] {
+            std::fs::write(&src, &whole[..whole.len() * percent / 100]).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+            assert_ne!(
+                item.status,
+                QueueItemStatus::Done,
+                "{name} {percent}%\n{log}"
+            );
+            assert!(src.exists(), "{name} {percent}%\n{log}");
+        }
+    }
+}
+
+/// An MKV carrying `subs`, a subtitle file's bytes, as its only subtitle track.
+fn make_subbed(path: &Path, sub_name: &str, subs: &[u8]) {
+    let sub = path.with_file_name(sub_name);
+    std::fs::write(&sub, subs).unwrap();
+    let sub_arg = sub.to_string_lossy().into_owned();
+    make(
+        path,
+        VIDEO,
+        &[
+            "-i", &sub_arg, "-c:v", "libx264", "-c:a", "aac", "-c:s", "copy",
+        ],
+    );
+    std::fs::remove_file(sub).unwrap();
+}
+
+fn mp4_settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
+    let mut s = settings(mode, out, threshold);
+    s.output_container = "mp4".to_string();
+    s
+}
+
+/// Half-second cues, one after another; `line` gives each one's text.
+fn srt(line: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in 0..10 {
+        let (from, to) = (n * 500, n * 500 + 400);
+        out.extend(
+            format!(
+                "{}\n00:00:{:02},{:03} --> 00:00:{:02},{:03}\n",
+                n + 1,
+                from / 1000,
+                from % 1000,
+                to / 1000,
+                to % 1000
+            )
+            .bytes(),
+        );
+        out.extend(line(n));
+        out.extend(b"\n\n");
+    }
+    out
+}
+
+/// Replace `src` with an MP4: it has to survive untouched.
+fn assert_survives_mp4(src: &Path) {
+    let before = std::fs::read(src).unwrap();
+    for threshold in [ENCODE, COPY] {
+        let dir = src.parent().unwrap();
+        let (item, log) = run(src, &mp4_settings("replace", dir, threshold), false);
+        assert!(src.exists(), "source removed: {log}");
+        assert!(std::fs::read(src).unwrap() == before, "{log}");
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        // Left there, it would stop the next run before it encoded.
+        std::fs::remove_file(src.with_extension("unverified.mp4")).unwrap();
+    }
+}
+
+fn assert_becomes_mp4(src: &Path) {
+    let dir = src.parent().unwrap();
+    let (item, log) = run(src, &mp4_settings("replace", dir, ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!src.exists(), "{log}");
+}
+
+#[test]
+fn subtitle_lines_that_do_not_convert_to_mp4_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("l.mkv");
+    let subs = srt(|n| {
+        if n == 3 || n == 7 {
+            b"caf\xe9 \xe0 c\xf4t\xe9".to_vec()
+        } else {
+            format!("line {n}").into_bytes()
+        }
+    });
+    make_subbed(&src, "l.srt", &subs);
+    assert_survives_mp4(&src);
+}
+
+#[test]
+fn healthy_text_subtitles_still_replace_the_original_with_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("u.mkv");
+    make_subbed(&src, "u.srt", &srt(|n| format!("café {n}").into_bytes()));
+    assert_becomes_mp4(&src);
+
+    // A file whose timestamps do not start at zero.
+    let plain = dir.path().join("z.mkv");
+    make_subbed(&plain, "z.srt", &srt(|n| format!("line {n}").into_bytes()));
+    let src = dir.path().join("offset.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&plain)
+        .args(["-map", "0", "-c", "copy", "-output_ts_offset", "10"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_becomes_mp4(&src);
+}
+
+#[test]
+fn a_subtitle_line_cut_short_by_the_next_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("o.mkv");
+    let subs = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+                2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
+    make_subbed(&src, "o.srt", subs.as_bytes());
+    assert_survives_mp4(&src);
+}
+
+fn tracks(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// An MKV with a font attached.
+fn make_with_font(path: &Path, extra: &[&str]) {
+    let font = path.with_file_name("f.ttf");
+    std::fs::write(&font, b"not really a font").unwrap();
+    let font_arg = font.to_string_lossy().into_owned();
+    // `extra` comes first: it may name another input.
+    let mut args = extra.to_vec();
+    args.extend(["-c:v", "libx264", "-c:a", "aac"]);
+    args.extend([
+        "-attach",
+        &font_arg,
+        "-metadata:s:t:0",
+        "mimetype=application/x-truetype-font",
+    ]);
+    make(path, VIDEO, &args);
+    std::fs::remove_file(font).unwrap();
+}
+
+#[test]
+fn attachments_are_carried_into_mkv_output() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("f.mkv");
+        make_with_font(&src, &[]);
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert!(std::fs::read(&src).unwrap() != before, "{log}");
+        assert!(tracks(&src).contains("attachment"), "{log}");
+    }
+
+    // An encode that comes out larger is remuxed from the source instead.
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("small.mkv");
+    let cover = dir.path().join("cover.jpg");
+    picture(&cover);
+    make_with_cover(&made, &cover, &["-c:v", "mpeg4", "-q:v", "31"]);
+    // Named .webm so that its stated bitrate is not corrected from the file:
+    // taken for a high one, it is encoded far above its real rate.
+    let src = dir.path().join("small.webm");
+    std::fs::rename(made, &src).unwrap();
+    let mut s = settings("replace", dir.path(), 50.0);
+    s.output_container = "mkv".to_string();
+    let (item, log) = run_as(&src, &s, false, Some(1000.0));
+    let src = dir.path().join("small.mkv");
+    assert!(log.contains("remuxing"), "{log}");
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(tracks(&src).contains("attachment"), "{log}");
+    assert!(layout(&src).contains("attached_pic=1"), "{log}");
+}
+
+#[test]
+fn attachments_that_the_output_cannot_hold_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.mkv");
+    make_with_font(&src, &[]);
+    assert_survives_mp4(&src);
+}
+
+/// A small picture in the format its name says.
+fn picture(path: &Path) {
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64"])
+        .args(["-frames:v", "1", "-update", "1"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+/// An MKV with a font and then `cover` attached.
+fn make_with_cover(path: &Path, cover: &Path, video_codec: &[&str]) {
+    let font = path.with_file_name("f.ttf");
+    std::fs::write(&font, b"not really a font").unwrap();
+    let font_arg = font.to_string_lossy().into_owned();
+    let cover_arg = cover.to_string_lossy().into_owned();
+    let mime = if cover.extension().unwrap() == "png" {
+        "mimetype=image/png"
+    } else {
+        "mimetype=image/jpeg"
+    };
+    let name = format!("filename={}", cover.file_name().unwrap().to_string_lossy());
+    let mut args = vec!["-c:a", "aac"];
+    args.extend(video_codec);
+    args.extend([
+        "-attach",
+        &font_arg,
+        "-metadata:s:t:0",
+        "mimetype=application/x-truetype-font",
+        "-attach",
+        &cover_arg,
+        "-metadata:s:t:1",
+        mime,
+        "-metadata:s:t:1",
+        &name,
+    ]);
+    make(path, VIDEO, &args);
+    std::fs::remove_file(font).unwrap();
+}
+
+/// Each stream's type, whether it is cover art, and its attached name.
+fn layout(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries"])
+        .arg("stream=codec_type:stream_disposition=attached_pic:stream_tags=filename")
+        .args(["-of", "compact=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The bytes of the cover image, the second video stream of these files.
+fn cover_bytes(path: &Path) -> Vec<u8> {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:1", "-c", "copy", "-f", "image2pipe", "-"])
+        .output()
+        .unwrap();
+    out.stdout
+}
+
+#[test]
+fn an_mkv_cover_image_is_carried_over_as_an_attachment() {
+    if !setup() {
+        return;
+    }
+    for (name, threshold) in [("cover.jpg", ENCODE), ("cover.png", COPY)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join(name);
+        picture(&cover);
+        let src = dir.path().join("c.mkv");
+        make_with_cover(&src, &cover, &["-c:v", "libx264"]);
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert!(std::fs::read(&src).unwrap() != before, "{log}");
+        let got = layout(&src);
+        let line = format!("codec_type=video|disposition:attached_pic=1|tag:filename={name}");
+        assert!(got.contains(&line), "{got}\n{log}");
+        assert_eq!(got.matches("codec_type=video").count(), 2, "{got}");
+        assert_eq!(got.matches("codec_type=attachment").count(), 1, "{got}");
+        assert_eq!(cover_bytes(&src), std::fs::read(&cover).unwrap(), "{got}");
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let left = entry.unwrap().file_name();
+            assert!(!left.to_string_lossy().contains("histv-tmp"), "{left:?}");
+        }
+    }
+}
+
+/// An MP4 with cover art, chapters and a timecode, as cameras and taggers
+/// write them.
+fn make_tagged_mp4(path: &Path, cover: &Path) {
+    let movie = path.with_file_name("movie.mp4");
+    make(
+        &movie,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "aac", "-timecode", "01:02:03:04"],
+    );
+    let chapters = path.with_file_name("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=3\ntitle=one\n\
+         [CHAPTER]\nTIMEBASE=1/1\nSTART=3\nEND=6\ntitle=two\n",
+    )
+    .unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&movie)
+        .arg("-i")
+        .arg(&chapters)
+        .arg("-i")
+        .arg(cover)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-map",
+            "2:v",
+            "-map_chapters",
+            "1",
+        ])
+        .args(["-c", "copy", "-disposition:v:1", "attached_pic"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(movie).unwrap();
+    std::fs::remove_file(chapters).unwrap();
+}
+
+#[test]
+fn mp4_cover_art_is_carried_into_the_output() {
+    if !setup() {
+        return;
+    }
+    for (container, threshold) in [("auto", ENCODE), ("auto", COPY), ("mkv", ENCODE)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.jpg");
+        picture(&cover);
+        let src = dir.path().join("c.mp4");
+        make_tagged_mp4(&src, &cover);
+        let mut s = settings("replace", dir.path(), threshold);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{container}\n{log}");
+        let out = if container == "mkv" {
+            dir.path().join("c.mkv")
+        } else {
+            src
+        };
+        let got = layout(&out);
+        assert_eq!(got.matches("attached_pic=1").count(), 1, "{got}\n{log}");
+        assert_eq!(cover_bytes(&out), std::fs::read(&cover).unwrap(), "{got}");
+    }
+}
+
+#[test]
+fn an_output_with_fewer_audio_channels_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    // ffmpeg's E-AC-3 encoder stops at 5.1, and MP4 cannot take the FLAC.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s.mkv");
+    make(
+        &src,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "flac", "-ac", "8"],
+    );
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(log.contains("of 8 audio channels"), "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+
+    // Nothing is lost where the channels fit.
+    for (channels, container) in [("8", "auto"), ("6", "mp4")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("s.mkv");
+        make(
+            &src,
+            VIDEO,
+            &["-c:v", "libx264", "-c:a", "flac", "-ac", channels],
+        );
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{channels}\n{log}");
+    }
+}
+
+/// A camera MOV with a timecode track, or with telemetry an MPEG-TS carrying a
+/// data track.
+fn make_camera_mov(path: &Path, telemetry: bool) {
+    let movie = path.with_file_name("movie.mov");
+    make(
+        &movie,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "aac", "-timecode", "01:02:03:04"],
+    );
+    if !telemetry {
+        std::fs::rename(movie, path).unwrap();
+        return;
+    }
+    let data = path.with_file_name("telemetry.bin");
+    std::fs::write(&data, vec![7u8; 4000]).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&movie)
+        .args(["-f", "data", "-i"])
+        .arg(&data)
+        .args(["-map", "0:v", "-map", "0:a", "-map", "1:d", "-c", "copy"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(movie).unwrap();
+    std::fs::remove_file(data).unwrap();
+}
+
+#[test]
+fn a_lost_data_track_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for container in ["mp4", "mkv"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("g.ts");
+        make_camera_mov(&src, true);
+        let before = std::fs::read(&src).unwrap();
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(log.contains("loses a data track"), "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    }
+}
+
+#[test]
+fn a_timecode_that_survives_does_not_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    for container in ["mp4", "mkv"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("t.mov");
+        make_camera_mov(&src, false);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{container}\n{log}");
+    }
+}
+
+fn video_codec(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn compatibility_mode_output_is_h264_however_small_the_source() {
+    if !setup() {
+        return;
+    }
+    // At the second quantiser the H.264 encode comes out larger than the
+    // source, which must not bring the source's video back.
+    for quantiser in [30, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("low.mp4");
+        make(
+            &src,
+            VIDEO,
+            &["-c:v", "libx265", "-crf", "45", "-c:a", "aac"],
+        );
+        let mut s = settings("replace", dir.path(), COPY);
+        s.compatibility_mode = true;
+        (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert_eq!(video_codec(&src), "h264", "{log}");
+        assert!(!log.contains("Already H.264"), "{log}");
+    }
+}
+
+/// Two lines, the second shown while the first is still up, styled and placed.
+const ASS: &str = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+    Format: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\n\
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+    Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\an8}stays up\n\
+    Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\i1}meanwhile{\\i0}\n";
+
+/// The subtitle track of `path` as SRT, without markup.
+fn shown(path: &Path) -> String {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:s:0", "-f", "srt", "-"])
+        .output()
+        .unwrap();
+    let srt = String::from_utf8(out.stdout)
+        .unwrap()
+        .replace("{\\an8}", "")
+        .replace('\r', "");
+    // Drop the <i> and <font> tags.
+    srt.split('<')
+        .enumerate()
+        .map(|(i, part)| match part.split_once('>') {
+            Some((_, rest)) if i > 0 => rest,
+            _ => part,
+        })
+        .collect()
+}
+
+#[test]
+fn styled_subtitles_keep_the_original_outside_compatibility_mode() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("a.mkv");
+    let one_line = ASS.rsplit_once("Dialogue").unwrap().0;
+    make_subbed(&src, "a.ass", one_line.as_bytes());
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(log.contains("styling and positioning"), "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+}
+
+#[test]
+fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
+    if !setup() {
+        return;
+    }
+    let srt = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+               2\n00:00:02,000 --> 00:00:03,000\n<i>meanwhile</i>\n";
+    for (name, subs, threshold) in [
+        ("o.srt", srt, ENCODE),
+        ("o.ass", ASS, ENCODE),
+        ("o.srt", srt, COPY),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("o.mkv");
+        make_subbed(&src, name, subs.as_bytes());
+        let mut s = settings("replace", dir.path(), threshold);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+        // The MP4 starts at its audio's priming samples, 23ms before the picture.
+        let got = shown(&dir.path().join("o.mp4")).replace(",023", ",000");
+        for cue in [
+            "00:00:01,000 --> 00:00:02,000\nstays up\n\n",
+            "00:00:02,000 --> 00:00:03,000\nstays up\nmeanwhile\n\n",
+            "00:00:03,000 --> 00:00:05,000\nstays up\n",
+        ] {
+            assert!(got.contains(cue), "{name}: {got}\n{log}");
+        }
+    }
+}
+
+#[test]
+fn compatibility_mode_replaces_an_original_with_styled_subtitles_and_fonts() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ass = dir.path().join("s.ass");
+    std::fs::write(&ass, ASS).unwrap();
+    let ass_arg = ass.to_string_lossy().into_owned();
+    let src = dir.path().join("f.mkv");
+    make_with_font(&src, &["-i", &ass_arg, "-c:s", "copy"]);
+    std::fs::remove_file(ass).unwrap();
+    let mut s = settings("replace", dir.path(), ENCODE);
+    s.compatibility_mode = true;
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(
+        shown(&dir.path().join("f.mp4")).contains("meanwhile"),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_small_mpeg4_video_is_copied_into_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("m.mp4");
+    make(&src, VIDEO, &["-c:v", "mpeg4", "-c:a", "aac"]);
+    // As the app runs it: the target codec follows from the source's.
+    let mut s = settings("replace", dir.path(), COPY);
+    (s.codec_family, s.video_encoder) = ("auto".into(), "auto".into());
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(video_codec(&src), "mpeg4", "{log}");
+}
+
+fn pixel_format(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=pix_fmt", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn compatibility_mode_output_is_8_bit_420_however_small_the_source() {
+    if !setup() {
+        return;
+    }
+    // At the second quantiser the encode comes out larger than the source.
+    for (format, quantiser) in [("yuv420p10le", 30), ("yuv422p", 30), ("yuv420p10le", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("h.mp4");
+        make(
+            &src,
+            VIDEO,
+            &[
+                "-c:v", "libx264", "-crf", "45", "-pix_fmt", format, "-c:a", "aac",
+            ],
+        );
+        assert_eq!(pixel_format(&src), format);
+        let mut s = settings("replace", dir.path(), COPY);
+        s.compatibility_mode = true;
+        (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{format}\n{log}");
+        assert_eq!(pixel_format(&src), "yuv420p", "{format}\n{log}");
+    }
+}
+
+#[test]
+fn a_cancelled_check_leaves_only_the_original() {
+    if !setup() {
+        return;
+    }
+    for (mode, staged) in [("replace", false), ("replace", true), ("folder", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("h.mp4");
+        plain(&src);
+        let before = std::fs::read(&src).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let sink = Sink {
+            cancel_at_check: true,
+            ..Sink::default()
+        };
+        let (item, log) = run_into(&sink, &src, &settings(mode, &out, ENCODE), staged, None);
+        let tag = format!("{mode} staged {staged}\n{log}");
+        assert_eq!(item.status, QueueItemStatus::Cancelled, "{tag}");
+        assert!(std::fs::read(&src).unwrap() == before, "{tag}");
+        let files = |d: &Path| {
+            let entries = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path());
+            entries.filter(|p| p.is_file()).count()
+        };
+        assert_eq!((files(dir.path()), files(&out)), (1, 0), "{tag}");
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_is_named_and_nothing_is_encoded() {
+    use std::os::unix::fs::PermissionsExt;
+    if !setup() {
+        return;
+    }
+    let lock = |dir: &Path, mode: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (mode, staged) in [
+        ("replace", false),
+        ("replace", true),
+        ("beside", false),
+        ("folder", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let src = from.join("h.mp4");
+        plain(&src);
+        let locked = if mode == "folder" { &out } else { &from };
+        lock(locked, 0o555);
+        // Root writes there anyway.
+        if std::fs::write(locked.join("try"), b"").is_ok() {
+            return;
+        }
+        let (item, log) = run(&src, &settings(mode, &out, ENCODE), staged);
+        lock(locked, 0o755);
+        let tag = format!("{mode} staged {staged}\n{log}");
+        assert_eq!(item.status, QueueItemStatus::Failed, "{tag}");
+        assert!(log.contains("cannot write to "), "{tag}");
+        assert!(!log.contains("CMD"), "{tag}");
+        assert!(src.exists(), "{tag}");
+    }
+}
+
+#[test]
+fn compatible_video_is_recognised_in_a_transport_stream() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("h.ts");
+    make(&src, VIDEO, &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+    assert!(histv_lib::probe::is_compat_video(&src));
+}
+
+#[test]
+fn a_transport_stream_cut_inside_a_packet_is_kept() {
+    if !setup() {
+        return;
+    }
+    let std = ["-c:v", "libx264", "-c:a", "aac"];
+    let mut m2ts = std.to_vec();
+    m2ts.extend(["-f", "mpegts", "-mpegts_m2ts_mode", "1"]);
+    let mut pictures = std.to_vec();
+    pictures.extend(["-f", "mpegts"]);
+    // The name says nothing about the packet size.
+    for (name, args, packet) in [
+        ("a.ts", &std[..], 188),
+        ("a.m2ts", &m2ts, 192),
+        ("b.ts", &m2ts, 192),
+        ("c.mpg", &pictures, 188),
+    ] {
+        // Whole; starting inside a packet; with junk first; cut short.
+        for (label, skip, junk, cut) in [
+            ("healthy", 0, 0, 0),
+            ("starts mid-packet", 100, 0, 0),
+            ("leading junk", 0, 333, 0),
+            ("cut short", 0, 0, packet * 40 + 50),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join(name);
+            make(&src, VIDEO, args);
+            let mut bytes = std::fs::read(&src).unwrap();
+            assert_eq!(bytes.len() % packet, 0, "{name}");
+            bytes.truncate(bytes.len() - cut);
+            let mut damaged = vec![0xAA; junk];
+            damaged.extend(&bytes[skip..]);
+            std::fs::write(&src, &damaged).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+            let tag = format!("{name} {label}\n{log}");
+            if cut == 0 {
+                assert_eq!(item.status, QueueItemStatus::Done, "{tag}");
+            } else {
+                assert_eq!(item.status, QueueItemStatus::OriginalKept, "{tag}");
+                assert!(log.contains("partway through a packet"), "{tag}");
+                assert!(std::fs::read(&src).unwrap() == damaged, "{tag}");
+            }
+        }
+    }
+}
+
+/// A PGS track showing an 8x8 square from one to three seconds: a picture
+/// subtitle, which MP4 cannot hold.
+fn pgs() -> Vec<u8> {
+    fn segment(out: &mut Vec<u8>, at: u32, kind: u8, data: &[u8]) {
+        out.extend(b"PG");
+        out.extend((at * 90_000).to_be_bytes());
+        out.extend([0; 4]);
+        out.push(kind);
+        out.extend((data.len() as u16).to_be_bytes());
+        out.extend(data);
+    }
+    // 320x240, then the composition's number and state.
+    let show = [
+        1, 64, 0, 240, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 8, 0, 8,
+    ];
+    let clear = [1, 64, 0, 240, 0x10, 0, 1, 0, 0, 0, 0];
+    let window = [1, 0, 0, 8, 0, 8, 0, 8, 0, 8];
+    let palette = [0, 0, 1, 235, 128, 128, 255];
+    let mut object = vec![0, 0, 0, 0xC0, 0, 0, 84, 0, 8, 0, 8];
+    for _ in 0..8 {
+        object.extend([1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+    }
+    let mut out = Vec::new();
+    segment(&mut out, 1, 0x16, &show);
+    segment(&mut out, 1, 0x17, &window);
+    segment(&mut out, 1, 0x14, &palette);
+    segment(&mut out, 1, 0x15, &object);
+    segment(&mut out, 1, 0x80, &[]);
+    segment(&mut out, 3, 0x16, &clear);
+    segment(&mut out, 3, 0x17, &window);
+    segment(&mut out, 3, 0x80, &[]);
+    out
+}
+
+/// MP4 output leaves picture subtitles out, so their original stays. In
+/// Compatibility mode the text track beside them is still merged.
+#[test]
+fn picture_subtitles_left_out_of_mp4_keep_the_original_and_the_text_lines() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (sup, text) = (dir.path().join("p.sup"), dir.path().join("t.srt"));
+    std::fs::write(&sup, pgs()).unwrap();
+    std::fs::write(
+        &text,
+        "1\n00:00:01,000 --> 00:00:04,000\nfirst\n\n2\n00:00:02,000 --> 00:00:05,000\nsecond\n\n",
+    )
+    .unwrap();
+    let plain_src = dir.path().join("video.mkv");
+    plain(&plain_src);
+    let src = dir.path().join("s.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&plain_src)
+        .arg("-i")
+        .arg(&sup)
+        .arg("-i")
+        .arg(&text)
+        .args(["-map", "0", "-map", "1", "-map", "2", "-c", "copy"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(&plain_src).unwrap();
+    let before = std::fs::read(&src).unwrap();
+    for compat in [false, true] {
+        let out = dir.path().join(format!("out-{compat}"));
+        std::fs::create_dir(&out).unwrap();
+        let mut s = mp4_settings("folder", &out, ENCODE);
+        s.compatibility_mode = compat;
+        s.delete_source = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(
+            log.contains("0 of 1 subtitle") || log.contains("1 of 2 subtitle"),
+            "{log}"
+        );
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        if compat {
+            let lines = shown(&out.join("s.mp4"));
+            assert!(lines.contains("first\nsecond"), "{lines}\n{log}");
+        }
+    }
+}

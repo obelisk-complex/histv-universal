@@ -631,12 +631,6 @@ pub fn decide_encode_strategy(
     }
 }
 
-/// Compatibility mode promises H.264 video, so a source in any other codec
-/// is re-encoded even when its bitrate would allow a stream copy.
-pub fn compat_needs_reencode(compat: bool, source_codec: &str) -> bool {
-    compat && source_codec != "h264"
-}
-
 /// Turn a stream copy into a quality-based encode, for a stream that must be
 /// re-encoded anyway (tone-mapping, Compatibility mode). CRF or CQP, not
 /// VBR: the source is already at or below the bitrate threshold, and VBR
@@ -685,14 +679,11 @@ mod compat_h264_tests {
     #[test]
     fn compat_reencodes_a_small_non_h264_source() {
         for codec in ["hevc", "av1", "vp9"] {
-            assert!(compat_needs_reencode(true, codec), "{codec}");
             let d = decide_encode_strategy(2.0, 4.0, codec, "h264", &RC, 1.5);
             assert!(matches!(d, EncodeDecision::Copy), "precondition");
             let d = reencode_instead_of_copy(d, &RC);
             assert!(matches!(d, EncodeDecision::Cqp { qi: 20, qp: 22 }), "{d:?}");
         }
-        assert!(!compat_needs_reencode(true, "h264"));
-        assert!(!compat_needs_reencode(false, "hevc"));
     }
 
     #[test]
@@ -2438,6 +2429,9 @@ struct MetadataLoss {
     reasons: Vec<String>,
     /// The only reason is that the file could not be checked for HDR10+.
     unchecked: bool,
+    /// Why the output could not be shown to carry all of the source. Kept
+    /// apart from the metadata reasons; also keeps the source.
+    incomplete: Option<String>,
 }
 
 impl MetadataLoss {
@@ -2505,6 +2499,15 @@ impl MetadataLoss {
             self.what()
         )
     }
+}
+
+/// The row message for a source kept because its output is not known to be
+/// whole.
+fn incomplete_message(file_name: &str, why: &str, output: &std::path::Path) -> String {
+    format!(
+        "  WARNING: {file_name}: Original kept: {why} (output: {})",
+        output.display()
+    )
 }
 
 /// Replace mode with metadata lost: say so and mark the row.
@@ -2627,12 +2630,25 @@ struct WaveWork {
     total_waves: u32,
 }
 
+fn cannot_write_message(name: &str, dir: &std::path::Path, e: &std::io::Error) -> String {
+    // A bare file name has an empty folder: the working directory.
+    let dir = match std::path::absolute(dir.join(".")) {
+        Ok(full) => full.components().collect(),
+        Err(_) => dir.to_path_buf(),
+    };
+    format!(
+        "  ERROR: {name}: Not converted: cannot write to {} ({e}). \
+         Check that you can save files in that folder.",
+        dir.display()
+    )
+}
+
 /// Post-encode processing: DV/HDR10+ metadata injection, size check, MKV tag
 /// patching, and source replacement/deletion.
 ///
-/// Returns `true` once the output is in place at `output_file`, `false` on
-/// failure. On failure the queue item is marked as `Failed`; on success the
-/// caller marks it `Done`.
+/// Returns `true` once the output is in place at `output_file`, and the
+/// caller then marks the item `Done`. Returns `false` otherwise, with the item
+/// marked as `Failed`, `NotConverted`, `OriginalKept` or `Cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_post_encode(
     idx: usize,
@@ -2648,6 +2664,12 @@ async fn handle_post_encode(
     is_replace_mode: bool,
     // The real source to delete now, if delete source applies here.
     source_to_delete: Option<&std::path::Path>,
+    // The source's path before staging.
+    source_path: &std::path::Path,
+    // The output is staged locally and delivered by the wave loop.
+    deliver_later: bool,
+    // The animated WebP pipeline produced the output.
+    is_animated_webp: bool,
     // Whether a file was at `output_file` when the overwrite question was
     // settled.
     dest_existed: bool,
@@ -2816,9 +2838,9 @@ async fn handle_post_encode(
         let deadband = ((video_overhead + audio_overhead + 10_240.0) * 1.2) as u64;
 
         let larger = dst_size > src_size + deadband && src_size > 0 && !is_image_source && !is_copy;
-        // Remuxing the source would put its non-H.264 video back.
-        let keep_for_compat =
-            compat_needs_reencode(settings.compatibility_mode, &queue[idx].probe.video_codec);
+        // Compatibility mode never puts back video it would not itself write.
+        let keep_for_compat = settings.compatibility_mode
+            && !crate::probe::is_compat_video(std::path::Path::new(item_full_path));
         if larger && keep_for_compat {
             let msg = format!(
                 "  Output larger than source ({:.1}MB vs {:.1}MB): kept, Compatibility mode needs H.264 video",
@@ -2852,7 +2874,8 @@ async fn handle_post_encode(
                 "-i".into(),
                 item_full_path.into(),
                 "-map".into(),
-                "0:v".into(),
+                // Not cover images, which are added afterwards.
+                "0:V".into(),
             ];
             remux_args.extend(audio_map);
 
@@ -2870,12 +2893,12 @@ async fn handle_post_encode(
                 .args(&remux_refs)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map(|child| child.wait_with_output())
-                .ok();
+                .spawn();
             let remux_status = match remux_output {
-                Some(fut) => fut.await.ok(),
-                None => None,
+                Ok(child) => crate::suspend::wait_with_output(child, batch_control)
+                    .await
+                    .ok(),
+                Err(_) => None,
             };
 
             match remux_status {
@@ -2936,6 +2959,42 @@ async fn handle_post_encode(
             );
         }
 
+        // MP4 cuts a subtitle line short when the next starts over it.
+        // Compatibility mode rewrites such lines; the check below confirms it.
+        if settings.compatibility_mode && !is_image_source {
+            if let Err(e) = crate::subtitles::merge_overlaps(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not merge overlapping subtitle lines: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
+
+        // Cover images are added to the finished encode. Not to Dolby Vision
+        // output, whose packaging a second pass could undo. Where they are not
+        // added, the check below keeps the original.
+        if !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+            if let Err(e) = crate::covers::carry(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not add the cover image: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
+        let dst_size = std::fs::metadata(temp_output_file)
+            .map(|m| m.len())
+            .unwrap_or(0);
+
         let source_probe = &queue[idx].probe;
         if !source_probe.orientation.is_upright() {
             let shown = crate::probe::read_layout(temp_output_file)
@@ -2991,6 +3050,69 @@ async fn handle_post_encode(
                     sink.log(&format!("  WARNING: Could not update MKV tags: {e}"));
                 }
             }
+        }
+
+        // The last step before the source can be removed or written over.
+        let removes_source = is_replace_mode || (settings.delete_source && loss.is_empty());
+        let incomplete = if removes_source {
+            let msg = format!("  Checking the output against {}", queue[idx].file_name);
+            sink.batch_status(msg.trim_start());
+            sink.log(&msg);
+            let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).ok();
+            let encoded = std::path::Path::new(item_full_path);
+            if encoded != source_path && size(source_path) != size(encoded) {
+                Some("the staged copy and the original differ in size".to_string())
+            } else {
+                crate::completeness::verify(
+                    &crate::completeness::Check {
+                        source: encoded,
+                        output: temp_output_file,
+                        threads: settings.threads,
+                        low_priority: settings.low_priority,
+                        compat: settings.compatibility_mode,
+                        webp_secs: is_animated_webp.then_some(item_duration_secs),
+                    },
+                    batch_control,
+                    sink,
+                )
+                .await
+                .err()
+            }
+        } else {
+            None
+        };
+        // A check the user stopped says nothing about the output.
+        let cancelled = batch_control.should_cancel_current() || batch_control.should_cancel_all();
+        if incomplete.is_some() && cancelled {
+            let _ = std::fs::remove_file(temp_output_file);
+            queue[idx].status = QueueItemStatus::Cancelled;
+            sink.queue_item_updated(idx, "Cancelled");
+            return false;
+        }
+        // A staged output is delivered under another name by the wave loop.
+        if deliver_later {
+            loss.incomplete = incomplete;
+        } else if let Some(why) = incomplete {
+            let kept_at = if is_replace_mode || output_file.exists() {
+                crate::output_install::unverified_path(output_file)
+            } else {
+                output_file.to_path_buf()
+            };
+            let kept_at = match crate::output_install::check_still_absent(&kept_at, false)
+                .and_then(|()| crate::output_install::install(temp_output_file, &kept_at))
+            {
+                Ok(()) => kept_at,
+                Err(e) => {
+                    sink.log(&format!("  WARNING: Could not rename the output: {e}"));
+                    temp_output_file.to_path_buf()
+                }
+            };
+            let msg = incomplete_message(&queue[idx].file_name, &why, &kept_at);
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::OriginalKept;
+            sink.queue_item_updated(idx, "OriginalKept");
+            return false;
         }
 
         // A file that turned up during the encode was never asked about.
@@ -3175,6 +3297,8 @@ async fn encode_single_file(
     // Set to whether a file was at the destination when the overwrite
     // question was settled, for the delivery of a staged file.
     dest_existed: &mut bool,
+    // The answer to the offer of a software encoder.
+    fallback_accepted: &mut bool,
     // Filled with the DV and HDR10+ metadata the output does not keep.
     loss: &mut MetadataLoss,
 ) -> EncodeFileResult {
@@ -3382,7 +3506,7 @@ async fn encode_single_file(
                 None => input_dir.join("output"),
             };
             if let Err(e) = std::fs::create_dir_all(&out_dir) {
-                let err_msg = format!("  ERROR: Could not create output folder: {e}");
+                let err_msg = cannot_write_message(&item_file_name, &out_dir, &e);
                 sink.log(&err_msg);
                 write_log(log_writer, &err_msg);
                 queue[idx].status = QueueItemStatus::Failed;
@@ -3468,6 +3592,21 @@ async fn encode_single_file(
         sink.queue_item_updated(idx, "Failed");
         return EncodeFileResult::Failed;
     }
+    // An earlier encode of this file is still waiting to be looked at. Encoding
+    // again would only add another beside it.
+    if let Some(earlier) = crate::output_install::existing_unverified(&destination) {
+        let msg = format!(
+            "  WARNING: {item_file_name}: Not re-encoded: an unverified output already exists: {}. \
+             Check it, then delete or rename it to encode this file again.",
+            earlier.display()
+        );
+        sink.log(&msg);
+        write_log(log_writer, &msg);
+        queue[idx].status = QueueItemStatus::UnverifiedExists;
+        sink.queue_item_updated(idx, "UnverifiedExists");
+        return EncodeFileResult::Skipped;
+    }
+
     if existing == crate::output_install::ExistingOutput::Ask {
         if !is_replace_mode && batch_control.keeps(&destination) {
             let msg = kept_file_message(&destination);
@@ -3502,6 +3641,22 @@ async fn encode_single_file(
         }
     }
 
+    // A staged output's folder is tried before the encode too. One that does
+    // not exist yet is created by the delivery.
+    if output_dir_override.is_some() {
+        if let Some(dir) = destination.parent().filter(|d| d.is_dir()) {
+            let trial = crate::output_install::staged_output_path(&destination);
+            if let Err(e) = crate::output_install::StagedFileGuard::reserve(trial) {
+                let msg = cannot_write_message(&item_file_name, dir, &e);
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::Failed;
+            }
+        }
+    }
+
     // ffmpeg writes to `temp_output_file`, a unique staged file in the
     // staging folder beside `output_file`; `handle_post_encode` moves it into
     // place only once the encode has finished, so a failed or cancelled
@@ -3511,7 +3666,8 @@ async fn encode_single_file(
         match crate::output_install::StagedFileGuard::reserve(temp_output_file.clone()) {
             Ok(g) => g,
             Err(e) => {
-                let msg = format!("  ERROR: Could not create the staging folder: {e}");
+                let dir = output_file.parent().unwrap_or(std::path::Path::new("."));
+                let msg = cannot_write_message(&item_file_name, dir, &e);
                 sink.log(&msg);
                 write_log(log_writer, &msg);
                 queue[idx].status = QueueItemStatus::Failed;
@@ -3562,13 +3718,13 @@ async fn encode_single_file(
         settings.peak_multiplier,
     );
 
-    // Tonemapping requires re-encoding — a stream copy can't apply a
-    // `-vf` filter (ffmpeg rejects `-c:v copy -vf zscale=...` with EINVAL,
-    // exit 234). Compatibility mode promises H.264, so a small HEVC, AV1 or
-    // VP9 source cannot be copied either.
-    let decision = if tonemap_filter.is_some()
-        || compat_needs_reencode(settings.compatibility_mode, &item_video_codec)
-    {
+    // Tonemapping requires re-encoding: a stream copy can't apply a `-vf`
+    // filter (ffmpeg rejects `-c:v copy -vf zscale=...` with EINVAL, exit 234).
+    // Compatibility mode output is 8-bit 4:2:0 H.264, however small the source
+    // already is.
+    let not_compat = settings.compatibility_mode
+        && !crate::probe::is_compat_video(std::path::Path::new(&item_full_path));
+    let decision = if tonemap_filter.is_some() || not_compat {
         reencode_instead_of_copy(
             decision,
             &RateControlParams {
@@ -4003,6 +4159,13 @@ async fn encode_single_file(
         )
     };
 
+    // What the output's video will be, which a copy takes from the source.
+    let output_codec = if is_copy_decision {
+        item_video_codec.as_str()
+    } else {
+        target_codec
+    };
+
     let exit_code: i32;
     let mut final_frame_count: Option<u64>;
 
@@ -4143,7 +4306,7 @@ async fn encode_single_file(
             is_image_source,
             threads: settings.threads,
             tonemap_filter,
-            codec_family: target_codec,
+            codec_family: output_codec,
             colour_metadata,
             vaapi_hevc_size: Some((out_w, out_h)),
             software_decode,
@@ -4347,13 +4510,24 @@ async fn encode_single_file(
             && proc_duration.as_secs() < 30
             && !matches!(decision, EncodeDecision::Copy)
             && *file_encoder != sw_fallback
-            && !batch_control.hw_fallback_offered()
+            && (!batch_control.hw_fallback_offered() || *fallback_accepted)
         {
-            batch_control.set_hw_fallback_offered();
             sink.log(&format!("  HW encoder failed for {}", item_file_name));
-            let response = batch_control.fallback_prompt(&item_file_name);
+            // Asked once, and the answer holds for the rest of the batch.
+            if !batch_control.hw_fallback_offered() {
+                batch_control.set_hw_fallback_offered();
+                *fallback_accepted = batch_control.fallback_prompt(&item_file_name) == "yes";
+            }
+            if batch_control.should_cancel_all() {
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
+                }
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                return EncodeFileResult::CancelledAll;
+            }
 
-            if response == "yes" {
+            if *fallback_accepted {
                 sink.log(&format!(
                     "  Falling back to software encoder ({})...",
                     sw_fallback
@@ -4547,9 +4721,8 @@ async fn encode_single_file(
     }
 
     // ── Post-encode processing ──
-    // From here handle_post_encode owns the staged file (it may keep it and
-    // log its path when the install fails).
-    staged_guard.keep();
+    // It installs the staged file, or keeps it and logs its path. Until it
+    // returns, the guard still removes the file if the app closes.
     // With its own output folder the encode still has to be delivered, and
     // the wave loop deletes the source after that.
     let source_path = protected.source_path(idx).to_path_buf();
@@ -4569,6 +4742,9 @@ async fn encode_single_file(
         is_image_source,
         is_replace_mode,
         source_to_delete,
+        &source_path,
+        output_dir_override.is_some(),
+        is_animated_webp,
         // A per-file local folder starts empty; delivery checks the real
         // destination.
         *dest_existed || output_dir_override.is_some(),
@@ -4586,6 +4762,7 @@ async fn encode_single_file(
         sink,
     )
     .await;
+    staged_guard.keep();
 
     if success {
         // A staged remote file is Done only once the wave loop has copied
@@ -4605,6 +4782,12 @@ async fn encode_single_file(
             }
         }
         EncodeFileResult::Done
+    } else if queue[idx].status == QueueItemStatus::Cancelled {
+        if batch_control.should_cancel_all() {
+            EncodeFileResult::CancelledAll
+        } else {
+            EncodeFileResult::CancelledCurrent
+        }
     } else {
         EncodeFileResult::Failed
     }
@@ -4731,6 +4914,14 @@ async fn deliver_staged_output(
     }
     let dest_dir = delivery_dir(settings, remote);
     let dest = dest_dir.join(&file_name);
+    // An output not known to be whole goes beside whatever is there, and
+    // removes nothing.
+    let unverified = loss.incomplete.is_some();
+    let dest = if unverified && (settings.output_mode == "replace" || dest.exists()) {
+        crate::output_install::unverified_path(&dest)
+    } else {
+        dest
+    };
     let kept = || {
         sink.log(&format!(
             "  Encoded file kept at: {}",
@@ -4738,7 +4929,7 @@ async fn deliver_staged_output(
         ))
     };
 
-    let is_replace = settings.output_mode == "replace";
+    let is_replace = settings.output_mode == "replace" && !unverified;
     let dest_existed = dest.exists();
     let action = crate::output_install::delivery_action(
         dest_existed,
@@ -4773,7 +4964,7 @@ async fn deliver_staged_output(
             return Delivery::Failed;
         }
         // Answered before the encode.
-        crate::output_install::ExistingOutput::Ask if existed_before => {}
+        crate::output_install::ExistingOutput::Ask if existed_before && !unverified => {}
         crate::output_install::ExistingOutput::Ask if !is_replace && batch_control.keeps(&dest) => {
             let msg = kept_file_message(&dest);
             sink.log(&msg);
@@ -4831,7 +5022,11 @@ async fn deliver_staged_output(
                 write_log(log_writer, &msg);
             }
             let _ = std::fs::remove_file(&local_output);
-            if !loss.is_empty() {
+            if let Some(why) = &loss.incomplete {
+                let msg = incomplete_message(&item.file_name, why, &dest);
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            } else if !loss.is_empty() {
                 let msg = loss.kept_message(
                     &item.file_name,
                     &dest.to_string_lossy(),
@@ -5118,6 +5313,9 @@ async fn run_encode_loop_impl(
     // Declared outside the loop so cleanup runs even if `break 'outer` exits early.
     let mut wave_staging_contexts: Vec<(usize, StagingContext, String)> = Vec::new();
 
+    // The answer to the offer of a software encoder.
+    let mut fallback_accepted = false;
+
     'outer: for work in &work_units {
         // ── Wave staging: stage all files before encoding ──────
         wave_staging_contexts.clear();
@@ -5246,6 +5444,7 @@ async fn run_encode_loop_impl(
                 batch_stderr_log.clone(),
                 &protected,
                 &mut dest_existed,
+                &mut fallback_accepted,
                 &mut loss,
             )
             .await;
@@ -5284,6 +5483,10 @@ async fn run_encode_loop_impl(
                 )
                 .await;
                 let (status, label) = match delivery {
+                    Delivery::Delivered if loss.incomplete.is_some() => {
+                        counts.failed += 1;
+                        (QueueItemStatus::OriginalKept, "OriginalKept")
+                    }
                     Delivery::Delivered => {
                         counts.done += 1;
                         if loss.is_empty() {
@@ -5544,12 +5747,7 @@ async fn run_ffmpeg_with_progress(
             break;
         }
 
-        while ctx.batch_control.is_paused() {
-            if ctx.batch_control.should_cancel_current() || ctx.batch_control.should_cancel_all() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
+        crate::suspend::while_paused(child.id(), ctx.batch_control).await;
 
         if file_duration > 0.0 {
             let now = std::time::Instant::now();
@@ -5909,7 +6107,7 @@ fn subtitle_args(subtitle_codecs: &[String], mp4: bool) -> (Vec<String>, Vec<Str
 }
 
 /// Text subtitle codecs ffmpeg can convert to MP4's mov_text.
-fn converts_to_mov_text(codec: &str) -> bool {
+pub(crate) fn converts_to_mov_text(codec: &str) -> bool {
     matches!(
         codec,
         "mov_text"
@@ -6693,6 +6891,111 @@ fn build_audio_args_from_probe(
     (map_args, codec_args)
 }
 
+/// Whether a finished batch is followed by its post-batch action. None follows
+/// a cancelled batch.
+pub fn post_batch_wanted(action: &str, cancelled: bool) -> bool {
+    action != "None" && !cancelled
+}
+
+/// Run the command the user typed, through the system's shell, and log how it
+/// ended. `command` must be their text and nothing else: no file names or
+/// media metadata.
+pub async fn run_custom_command(command: &str, sink: &dyn EventSink, cancel: &tokio::sync::Notify) {
+    use tokio::io::AsyncReadExt;
+    const TAIL: usize = 4096;
+    if command.trim().is_empty() {
+        return;
+    }
+    sink.log(&format!("[post-batch] Running: {command}"));
+    #[cfg(unix)]
+    let mut proc = {
+        let mut proc = Command::new("sh");
+        proc.args(["-c", command]);
+        proc
+    };
+    // cmd does not read the quoting Rust would add to an argument.
+    #[cfg(windows)]
+    let mut proc = {
+        let mut proc = Command::new("cmd");
+        proc.raw_arg(format!("/S /C \"{command}\""));
+        ffbin::hide_window(&mut proc);
+        proc
+    };
+    proc.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    // Its own group, so that a cancel reaches what the shell started.
+    #[cfg(unix)]
+    proc.process_group(0);
+    let mut child = match proc.spawn() {
+        Ok(child) => child,
+        Err(e) => return sink.log(&format!("[post-batch] Could not run the command: {e}")),
+    };
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = child.stderr.take().map(|mut stderr| {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; TAIL];
+            while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+                if let Ok(mut tail) = tail.lock() {
+                    tail.extend_from_slice(&buf[..n]);
+                    let excess = tail.len().saturating_sub(TAIL);
+                    tail.drain(..excess);
+                }
+            }
+        })
+    });
+    let status = tokio::select! {
+        status = child.wait() => status,
+        () = cancel.notified() => {
+            kill_tree(child.id()).await;
+            let _ = child.kill().await;
+            sink.log("[post-batch] Command cancelled");
+            return;
+        }
+    };
+    // A program the command left running keeps the pipe open: do not wait.
+    if let Some(reader) = reader {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader).await;
+    }
+    match status {
+        Ok(status) => match status.code() {
+            Some(code) => sink.log(&format!("[post-batch] Command ended with exit code {code}")),
+            None => sink.log(&format!("[post-batch] Command ended: {status}")),
+        },
+        Err(e) => sink.log(&format!("[post-batch] Could not wait for the command: {e}")),
+    }
+    let text = tail
+        .lock()
+        .map(|t| String::from_utf8_lossy(&t).trim_end().to_string())
+        .unwrap_or_default();
+    if !text.is_empty() {
+        sink.log(&format!("[post-batch] Error output:\n{text}"));
+    }
+}
+
+/// Kill the process `pid` and everything it started.
+async fn kill_tree(pid: Option<u32>) {
+    let Some(pid) = pid else { return };
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        // A negative number is the whole group; 9 is SIGKILL.
+        if let Ok(group @ 2..) = i32::try_from(pid) {
+            unsafe { kill(-group, 9) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut proc = Command::new("taskkill");
+        proc.args(["/T", "/F", "/PID", &pid.to_string()]);
+        ffbin::hide_window(&mut proc);
+        let _ = proc.status().await;
+    }
+}
+
 /// Execute a post-batch action (§7.6).
 pub async fn execute_post_action(action: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
@@ -7110,6 +7413,14 @@ pub fn validate_output_folder(path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("Output folder '{}' is not writable: {e}", path.display()))?;
     let _ = std::fs::remove_file(&test_path);
     Ok(())
+}
+
+/// Stop a running batch for good, as when the app closes: ffmpeg is killed
+/// and unfinished output removed. Ask the batch to cancel first, so that a
+/// pending prompt returns.
+pub async fn stop_batch(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
 }
 
 #[cfg(test)]

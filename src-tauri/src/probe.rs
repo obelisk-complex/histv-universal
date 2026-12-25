@@ -97,10 +97,38 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
+/// 4:2:0. `false` when that cannot be read.
+pub fn is_compat_video(path: &std::path::Path) -> bool {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    let output = cmd
+        .as_std_mut()
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args([
+            "-show_entries",
+            "stream=codec_name,pix_fmt",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output();
+    output.is_ok_and(|o| shows_compat_video(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// ffprobe's "codec,pix_fmt". A transport stream lists the track once more
+/// under its programme, and a rotated one can leave a comma at the end.
+fn shows_compat_video(shown: &str) -> bool {
+    let line = shown.lines().find(|l| !l.is_empty()).unwrap_or_default();
+    let mut fields = line.trim().split(',');
+    fields.next() == Some("h264") && matches!(fields.next(), Some("yuv420p" | "yuvj420p"))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
     pub video_codec: String,
+    #[serde(default)]
+    pub pix_fmt: String,
     pub video_width: u32,
     pub video_height: u32,
     pub video_bitrate_bps: f64,
@@ -248,6 +276,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
             };
             return Ok(ProbeResult {
                 video_codec: "webp".to_string(),
+                pix_fmt: String::new(),
                 video_width: info.width,
                 video_height: info.height,
                 video_bitrate_bps: bitrate_bps,
@@ -297,6 +326,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     // ── Single-pass stream extraction (#9) ──
     // Extract both video and audio stream info in one iteration.
     let mut video_codec = String::new();
+    let mut pix_fmt = String::new();
     let mut video_width: u32 = 0;
     let mut video_height: u32 = 0;
     let mut stream_bitrate: Option<f64> = None;
@@ -349,6 +379,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                 video_rotation = stream_rotation(s);
                 orientation = Orientation::from_stream(s);
                 video_codec = s["codec_name"].as_str().unwrap_or("").to_string();
+                pix_fmt = s["pix_fmt"].as_str().unwrap_or("").to_string();
                 video_width = s["width"].as_u64().unwrap_or(0) as u32;
                 video_height = s["height"].as_u64().unwrap_or(0) as u32;
 
@@ -590,6 +621,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 
     Ok(ProbeResult {
         video_codec,
+        pix_fmt,
         video_width,
         video_height,
         video_bitrate_bps,
@@ -1127,5 +1159,24 @@ mod tests {
         assert_eq!(stream(mirrored), Orientation([-1, 0, 0, 1]));
         assert!(stream(mirrored).is_mirrored());
         assert!(Orientation::from_stream(&serde_json::json!({})).is_upright());
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::shows_compat_video;
+
+    #[test]
+    fn compatible_video_however_ffprobe_lists_it() {
+        for shown in [
+            "h264,yuv420p\n",
+            "h264,yuv420p,\n",
+            "h264,yuvj420p\n\nh264,yuvj420p\n",
+        ] {
+            assert!(shows_compat_video(shown), "{shown:?}");
+        }
+        for shown in ["", "hevc,yuv420p\n", "h264,yuv420p10le,\n"] {
+            assert!(!shows_compat_video(shown), "{shown:?}");
+        }
     }
 }

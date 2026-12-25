@@ -135,6 +135,116 @@ pub fn backup_path(source: &Path) -> PathBuf {
     source.with_file_name(format!("{}{suffix}", fit(&name, suffix.len())))
 }
 
+/// A name beside `output` for an encode that could not be shown to carry all
+/// of its source: `<stem>.unverified.<ext>`, numbered so that nothing there is
+/// written over.
+pub fn unverified_path(output: &Path) -> PathBuf {
+    let ext = output
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut n = 1u32;
+    loop {
+        let path = numbered_unverified(output, &ext, n);
+        if path.symlink_metadata().is_err() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+fn numbered_unverified(output: &Path, ext: &str, n: u32) -> PathBuf {
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let number = if n == 1 {
+        String::new()
+    } else {
+        format!("-{n}")
+    };
+    let suffix = if ext.is_empty() {
+        format!(".unverified{number}")
+    } else {
+        format!(".unverified{number}.{ext}")
+    };
+    output.with_file_name(format!("{}{suffix}", fit(&stem, suffix.len())))
+}
+
+/// An unverified output an earlier run left for this one, in either container.
+pub fn existing_unverified(output: &Path) -> Option<PathBuf> {
+    // The user may have deleted some of the numbered ones.
+    (1..=20)
+        .flat_map(|n| ["mkv", "mp4"].map(|ext| numbered_unverified(output, ext, n)))
+        .find(|path| path.symlink_metadata().is_ok())
+}
+
+/// Whether `name` is an output kept because it could not be verified.
+pub fn is_unverified_name(name: &str) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((_, mark)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    mark.strip_prefix("unverified").is_some_and(|n| {
+        n.is_empty()
+            || n.strip_prefix('-')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+    })
+}
+
+/// Copy `from` to `to`, a piece at a time, so that dropping the future stops
+/// the copy. `tokio::fs::copy` carries on by itself after it is dropped.
+pub async fn copy_cancellable(from: &Path, to: &Path) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut source = tokio::fs::File::open(from).await?;
+    let permissions = source.metadata().await?.permissions();
+    // Created here, not on another thread: once this is dropped, the file
+    // cannot appear after its guard has removed it.
+    let mut copy = tokio::fs::File::from_std(std::fs::File::create(to)?);
+    let mut piece = vec![0; 4 << 20];
+    loop {
+        let read = source.read(&mut piece).await?;
+        if read == 0 {
+            break;
+        }
+        copy.write_all(&piece[..read]).await?;
+    }
+    copy.flush().await?;
+    copy.set_permissions(permissions).await
+}
+
+/// Delete an unfinished output, waiting briefly on Windows for a process that
+/// was just killed to let go of it.
+pub fn remove_unfinished(path: &Path) {
+    let _ = retry_transient(
+        &RENAME_DELAYS,
+        |e| cfg!(windows) && held_open_error(e.raw_os_error()),
+        || std::fs::remove_file(path),
+    );
+}
+
+/// Whether `name` is an unfinished output of this or an earlier version.
+pub fn is_staged_name(name: &str) -> bool {
+    name.contains(".histv-tmp-") || name.contains(".histv-tmp.")
+}
+
+/// Removes an unfinished file unless disarmed.
+pub(crate) struct RemoveOnDrop(pub(crate) Option<PathBuf>);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            remove_unfinished(p);
+        }
+    }
+}
+
+/// A working file beside the staged output `staged`, for a second pass over
+/// it. In the same folder, so it can be renamed onto it.
+pub(crate) fn scratch_path(staged: &Path, ext: &str) -> PathBuf {
+    let n = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    staged.with_extension(format!("{n}.{ext}"))
+}
+
 /// `staged_output_path` with the process id and sequence number given.
 pub fn staged_output_path_with(final_path: &Path, pid: u32, n: u64) -> PathBuf {
     let stem = final_path.file_stem().unwrap_or_default().to_string_lossy();
@@ -574,7 +684,12 @@ impl StagedFileGuard {
 impl Drop for StagedFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_file(&self.path);
+            remove_unfinished(&self.path);
+            // The DV and HDR10+ steps write beside it under these names.
+            let ext = self.path.extension().unwrap_or_default().to_string_lossy();
+            for step in ["histv-dv.mp4".to_string(), format!("hdr10p.{ext}")] {
+                let _ = std::fs::remove_file(self.path.with_extension(step));
+            }
         }
         let _ = std::fs::remove_file(&self.hold);
         // Fails, as it should, while anything is left in the folder.
@@ -629,7 +744,7 @@ pub fn restore_source(backup: &Path, original: &Path) -> std::io::Result<()> {
 /// been installed, just the staging folder. A failed copy leaves nothing.
 pub async fn copy_beside(local: &Path, dest: &Path) -> std::io::Result<StagedFileGuard> {
     let staged = StagedFileGuard::reserve(staged_output_path(dest))?;
-    tokio::fs::copy(local, staged.path()).await?;
+    copy_cancellable(local, staged.path()).await?;
     Ok(staged)
 }
 

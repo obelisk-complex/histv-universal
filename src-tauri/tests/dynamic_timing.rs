@@ -490,6 +490,7 @@ fn replace_clip(
         source_bytes: std::fs::metadata(&source).unwrap().len(),
         probe: ProbeResult {
             video_codec: "hevc".into(),
+            pix_fmt: "yuv420p".into(),
             video_width: 320,
             video_height: 240,
             video_bitrate_bps: 40_000_000.0,

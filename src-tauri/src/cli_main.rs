@@ -434,7 +434,9 @@ fn compute_decisions(
                 &rc,
                 args.peak_multiplier,
             );
-            if encoder::compat_needs_reencode(args.compat, &item.probe.video_codec) {
+            if args.compat
+                && !histv_lib::probe::is_compat_video(std::path::Path::new(&item.full_path))
+            {
                 encoder::reencode_instead_of_copy(decision, &rc)
             } else {
                 decision
@@ -1508,6 +1510,7 @@ mod tests {
     ) -> histv_lib::probe::ProbeResult {
         histv_lib::probe::ProbeResult {
             video_codec: codec.to_string(),
+            pix_fmt: "yuv420p".into(),
             video_bitrate_bps: bitrate_mbps * 1_000_000.0,
             video_bitrate_mbps: bitrate_mbps,
             duration_secs: duration,
