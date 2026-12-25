@@ -4813,8 +4813,12 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
         // hardware decoders refuse or fallback from: Apple (macOS/iOS/Safari),
         // Android/MediaCodec, NVIDIA Shield, and Chrome on Windows via DXVA.
         // hvc1 is de facto standard for universal hardware compatibility.
-        // Only apply when the codec is actually HEVC to avoid tag mismatches.
-        if parts.codec_family == "hevc" {
+        // Only for HEVC: ffmpeg 6.1 never exits when AV1 is given this tag, so
+        // the encoder that runs decides too, whatever family was asked for.
+        let writes_hevc = parts.video_args.windows(2).any(|a| {
+            a[0] == "-c:v" && (matches!(a[1], "copy" | "libx265") || a[1].starts_with("hevc_"))
+        });
+        if parts.codec_family == "hevc" && writes_hevc {
             args.extend(vec!["-tag:v".into(), "hvc1".into()]);
         }
     }
@@ -6567,6 +6571,36 @@ mod tests {
         assert!(!args.contains(&"hvc1".to_string()));
         assert!(!args.contains(&"-movflags".to_string()));
         assert!(!args.contains(&"+faststart".to_string()));
+    }
+
+    #[test]
+    fn test_only_hevc_is_tagged_hvc1() {
+        for (encoder, tagged) in [
+            ("copy", true),
+            ("libx265", true),
+            ("hevc_nvenc", true),
+            ("libsvtav1", false),
+            ("libx264", false),
+            ("av1_vaapi", false),
+        ] {
+            let video = ["-c:v", encoder];
+            let args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                input_path: "input.mkv",
+                output_path: "output.mp4",
+                video_args: &video,
+                pix_fmt: "yuv420p",
+                audio_map_args: &[],
+                audio_codec_args: &[],
+                is_image_source: false,
+                threads: 0,
+                tonemap_filter: None,
+                codec_family: "hevc",
+                colour_metadata: None,
+                vaapi_size_fix: None,
+                software_decode: true,
+            });
+            assert_eq!(args.contains(&"hvc1".to_string()), tagged, "{encoder}");
+        }
     }
 
     #[test]
