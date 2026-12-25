@@ -562,16 +562,6 @@ fn healthy_text_subtitles_still_replace_the_original_with_mp4() {
     make_subbed(&src, "u.srt", &srt(|n| format!("café {n}").into_bytes()));
     assert_becomes_mp4(&src);
 
-    let src = dir.path().join("a.mkv");
-    let ass =
-        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n\
-               Style: Default,Arial,20\n\n[Events]\n\
-               Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
-               Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,one\n\
-               Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,{\\i1}two{\\i0}\n";
-    make_subbed(&src, "a.ass", ass.as_bytes());
-    assert_becomes_mp4(&src);
-
     // A file whose timestamps do not start at zero.
     let plain = dir.path().join("z.mkv");
     make_subbed(&plain, "z.srt", &srt(|n| format!("line {n}").into_bytes()));
@@ -615,8 +605,9 @@ fn make_with_font(path: &Path, extra: &[&str]) {
     let font = path.with_file_name("f.ttf");
     std::fs::write(&font, b"not really a font").unwrap();
     let font_arg = font.to_string_lossy().into_owned();
-    let mut args = vec!["-c:v", "libx264", "-c:a", "aac"];
-    args.extend(extra);
+    // `extra` comes first: it may name another input.
+    let mut args = extra.to_vec();
+    args.extend(["-c:v", "libx264", "-c:a", "aac"]);
     args.extend([
         "-attach",
         &font_arg,
@@ -966,4 +957,102 @@ fn compatibility_mode_output_is_h264_however_small_the_source() {
         assert_eq!(video_codec(&src), "h264", "{log}");
         assert!(!log.contains("Already H.264"), "{log}");
     }
+}
+
+/// Two lines, the second shown while the first is still up, styled and placed.
+const ASS: &str = "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\n\
+    Format: Name, Fontname, Fontsize\nStyle: Default,Arial,20\n\n[Events]\n\
+    Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+    Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\an8}stays up\n\
+    Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,{\\i1}meanwhile{\\i0}\n";
+
+/// The subtitle track of `path` as SRT, without markup.
+fn shown(path: &Path) -> String {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:s:0", "-f", "srt", "-"])
+        .output()
+        .unwrap();
+    let srt = String::from_utf8(out.stdout)
+        .unwrap()
+        .replace("{\\an8}", "")
+        .replace('\r', "");
+    // Drop the <i> and <font> tags.
+    srt.split('<')
+        .enumerate()
+        .map(|(i, part)| match part.split_once('>') {
+            Some((_, rest)) if i > 0 => rest,
+            _ => part,
+        })
+        .collect()
+}
+
+#[test]
+fn styled_subtitles_keep_the_original_outside_compatibility_mode() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("a.mkv");
+    let one_line = ASS.rsplit_once("Dialogue").unwrap().0;
+    make_subbed(&src, "a.ass", one_line.as_bytes());
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(log.contains("styling and positioning"), "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+}
+
+#[test]
+fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
+    if !setup() {
+        return;
+    }
+    let srt = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+               2\n00:00:02,000 --> 00:00:03,000\n<i>meanwhile</i>\n";
+    for (name, subs, threshold) in [
+        ("o.srt", srt, ENCODE),
+        ("o.ass", ASS, ENCODE),
+        ("o.srt", srt, COPY),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("o.mkv");
+        make_subbed(&src, name, subs.as_bytes());
+        let mut s = settings("replace", dir.path(), threshold);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+        // The MP4 starts at its audio's priming samples, 23ms before the picture.
+        let got = shown(&dir.path().join("o.mp4")).replace(",023", ",000");
+        for cue in [
+            "00:00:01,000 --> 00:00:02,000\nstays up\n\n",
+            "00:00:02,000 --> 00:00:03,000\nstays up\nmeanwhile\n\n",
+            "00:00:03,000 --> 00:00:05,000\nstays up\n",
+        ] {
+            assert!(got.contains(cue), "{name}: {got}\n{log}");
+        }
+    }
+}
+
+#[test]
+fn compatibility_mode_replaces_an_original_with_styled_subtitles_and_fonts() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ass = dir.path().join("s.ass");
+    std::fs::write(&ass, ASS).unwrap();
+    let ass_arg = ass.to_string_lossy().into_owned();
+    let src = dir.path().join("f.mkv");
+    make_with_font(&src, &["-i", &ass_arg, "-c:s", "copy"]);
+    std::fs::remove_file(ass).unwrap();
+    let mut s = settings("replace", dir.path(), ENCODE);
+    s.compatibility_mode = true;
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(
+        shown(&dir.path().join("f.mp4")).contains("meanwhile"),
+        "{log}"
+    );
 }
