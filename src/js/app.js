@@ -22,6 +22,7 @@
 	let batchWasCancelled = false;     // check if batch was user-cancelled
     let themes = [];                   // Theme[]
     let selectedRows = new Set();      // indices of selected rows
+    let customCommandRunning = false;
     let batchRunning = false;
     let encoderDetectionDone = false;
     let saveDebounce = null;
@@ -2259,7 +2260,10 @@
     function setupBottomButtons() {
       btnStart.addEventListener('click', startBatch);
       btnCancelCur.addEventListener('click', () => invoke('cancel_current'));
-      btnCancelAll.addEventListener('click', () => { batchWasCancelled = true; invoke('cancel_all'); });
+      btnCancelAll.addEventListener('click', () => {
+        if (customCommandRunning) invoke('cancel_custom_command');
+        if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
+      });
       btnPause.addEventListener('click', togglePause);
 
       // Browse output folder
@@ -2288,7 +2292,7 @@
 
       btnStart.disabled = !encoderDetectionDone || batchRunning || !hasPending;
       btnCancelCur.disabled = !batchRunning;
-      btnCancelAll.disabled = !batchRunning;
+      btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
 
       // Start button tooltip - explain why it's disabled
@@ -2687,7 +2691,14 @@
     async function executePostAction(action) {
       try {
         if (action === 'Custom Command') {
-          await invoke('run_custom_command', { command: txtCustomCmd.value });
+          customCommandRunning = true;
+          updateBatchButtons();
+          try {
+            await invoke('run_custom_command', { command: txtCustomCmd.value });
+          } finally {
+            customCommandRunning = false;
+            updateBatchButtons();
+          }
         } else {
           await invoke('execute_post_batch_action', { action });
         }

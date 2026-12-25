@@ -380,13 +380,30 @@ describe('encoderSummaryText', () => {
 describe('post-batch custom command', () => {
   const app = require('node:fs').readFileSync(require('node:path').join(__dirname, 'app.js'), 'utf8');
 
+  it('leaves Cancel usable while the command runs', async () => {
+    const from = app.indexOf('    async function executePostAction(');
+    const source = app.slice(from, app.indexOf('\n    }\n', from) + 6);
+    const seen = [];
+    const run = new Function('invoke', 'txtCustomCmd', 'appendLog', 'updateBatchButtons', `
+      let customCommandRunning = false;
+      const state = () => customCommandRunning;
+      ${source}; return [executePostAction, state];`);
+    let state;
+    const [execute, running] = run(async () => seen.push(state()), { value: 'x' }, () => {}, () => {});
+    state = running;
+    await execute('Custom Command');
+    assert.deepEqual([...seen, running()], [true, false]);
+  });
+
   it('sends the typed command, and nothing else, to the backend', async () => {
     const from = app.indexOf('    async function executePostAction(');
     const source = app.slice(from, app.indexOf('\n    }\n', from) + 6);
     const calls = [];
-    const run = new Function('invoke', 'txtCustomCmd', 'appendLog', `${source}; return executePostAction;`)(
+    const names = ['invoke', 'txtCustomCmd', 'appendLog', 'updateBatchButtons'];
+    const run = new Function(...names, `${source}; return executePostAction;`)(
       async (...args) => calls.push(args),
       { value: 'notify-send "$(date)"' },
+      () => {},
       () => {},
     );
     await run('Custom Command');
