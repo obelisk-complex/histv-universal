@@ -1603,6 +1603,11 @@ async fn handle_post_encode(
                     "copy".into(),
                     "-c:s".into(),
                     "copy".into(),
+                    // Attached files, such as the fonts subtitles use.
+                    "-map".into(),
+                    "0:t?".into(),
+                    "-c:t".into(),
+                    "copy".into(),
                 ]);
             }
             remux_args.extend(audio_codec);
@@ -4509,6 +4514,11 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                 "copy".into(),
                 "-disposition:s:0".into(),
                 "default".into(),
+                // Attached files, such as the fonts subtitles use.
+                "-map".into(),
+                "0:t?".into(),
+                "-c:t".into(),
+                "copy".into(),
             ]);
         }
     }
