@@ -1251,3 +1251,242 @@ fn a_transport_stream_cut_inside_a_packet_is_kept() {
         }
     }
 }
+
+/// A `.sup` file: one PGS picture shown from 1 s to 3 s. ffmpeg has no PGS
+/// encoder, so the segments are written by hand.
+fn pgs() -> Vec<u8> {
+    fn segment(out: &mut Vec<u8>, seconds: u32, kind: u8, body: &[u8]) {
+        out.extend(b"PG");
+        out.extend((seconds * 90_000).to_be_bytes());
+        out.extend([0; 4]);
+        out.push(kind);
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+    }
+    let mut out = Vec::new();
+    // 320x240, composition 0, epoch start, one object at (10, 10).
+    let shown = [
+        1, 64, 0, 240, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 10,
+    ];
+    let window = [1, 0, 0, 10, 0, 10, 0, 4, 0, 2];
+    segment(&mut out, 1, 0x16, &shown);
+    segment(&mut out, 1, 0x17, &window);
+    segment(&mut out, 1, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+    // Object 0: 4x2 pixels of colour 1, run-length coded.
+    let mut object = vec![0, 0, 0, 0xC0, 0, 0, 16, 0, 4, 0, 2];
+    object.extend([1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0]);
+    segment(&mut out, 1, 0x15, &object);
+    segment(&mut out, 1, 0x80, &[]);
+    segment(&mut out, 3, 0x16, &[1, 64, 0, 240, 0x10, 0, 1, 0, 0, 0, 0]);
+    segment(&mut out, 3, 0x17, &window);
+    segment(&mut out, 3, 0x80, &[]);
+    out
+}
+
+/// An MKV with a PGS track ahead of a text track whose lines overlap.
+fn make_with_pictures(path: &Path) {
+    let sup = path.with_file_name("p.sup");
+    let srt = path.with_file_name("t.srt");
+    std::fs::write(&sup, pgs()).unwrap();
+    let lines = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+                 2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
+    std::fs::write(&srt, lines).unwrap();
+    let (sup_arg, srt_arg) = (sup.to_string_lossy(), srt.to_string_lossy());
+    make(
+        path,
+        VIDEO,
+        &[
+            "-i", &sup_arg, "-i", &srt_arg, "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map",
+            "3:s", "-c:v", "libx264", "-c:a", "aac", "-c:s", "copy",
+        ],
+    );
+    std::fs::remove_file(sup).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn picture_subtitles_are_left_out_of_mp4_and_the_original_is_kept() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("p.mkv");
+        make_with_pictures(&src);
+        assert_eq!(tracks(&src).matches("subtitle").count(), 2);
+        let before = std::fs::read(&src).unwrap();
+        let mut s = settings("replace", dir.path(), threshold);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("0 of 1") || log.contains("1 of 2"), "{log}");
+        let output = dir.path().join("p.unverified.mp4");
+        assert_eq!(tracks(&output).matches("subtitle").count(), 1, "{log}");
+        // The overlapping lines are still merged beside the missing track.
+        let got = shown(&output).replace(",023", ",000");
+        assert!(got.contains("stays up\nmeanwhile"), "{got}\n{log}");
+    }
+}
+
+/// With `-e libsvtav1` alone the MP4 was tagged `hvc1`, on which ffmpeg 6.1
+/// never exits.
+#[test]
+fn a_forced_av1_encoder_writes_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.mp4");
+    plain(&src);
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = settings("folder", &out, ENCODE);
+    s.video_encoder = "libsvtav1".to_string();
+    s.codec_family = "auto".to_string();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(video_codec(&out.join("f.mp4")).trim(), "av1", "{log}");
+}
+
+/// An MPEG-TS whose picture changes size halfway, as broadcasts do. ffmpeg
+/// scales or crops the second half to the first size and exits 0.
+#[test]
+fn a_picture_that_changes_size_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for sizes in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let parts: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|size| {
+                let part = dir.path().join(format!("{size}.ts"));
+                let video = format!("testsrc2=s={size}:r=24:d=6");
+                make(&part, &video, &["-c:v", "libx264", "-c:a", "aac"]);
+                let bytes = std::fs::read(&part).unwrap();
+                std::fs::remove_file(part).unwrap();
+                bytes
+            })
+            .collect();
+        let src = dir.path().join("r.ts");
+        std::fs::write(&src, parts.concat()).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("changes picture size"), "{log}");
+    }
+}
+
+/// Which of `path`'s subtitle tracks are marked default.
+fn subtitle_defaults(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "stream_disposition=default"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().replace('\n', " ")
+}
+
+#[test]
+fn mp4_marks_only_the_sources_default_subtitle_tracks() {
+    if !setup() {
+        return;
+    }
+    for (first, second, wanted) in [
+        ("0", "0", "0 0 "),
+        ("0", "default", "0 1 "),
+        ("default", "0", "1 0 "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir.path().join("t.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nline\n").unwrap();
+        let srt = srt.to_string_lossy().into_owned();
+        let src = dir.path().join("d.mkv");
+        let args = [
+            "-i",
+            &srt,
+            "-i",
+            &srt,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "copy",
+            "-disposition:s:0",
+            first,
+            "-disposition:s:1",
+            second,
+        ];
+        make(&src, VIDEO, &args);
+        assert_eq!(subtitle_defaults(&src), wanted);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert_eq!(
+            subtitle_defaults(&dir.path().join("d.mp4")),
+            wanted,
+            "{log}"
+        );
+    }
+}
+
+/// An MP4 that starts ten seconds in, with a text track. The track holds an
+/// empty sample from zero up to its first line.
+fn make_late_with_text(path: &Path) {
+    let plain_part = path.with_file_name("plain.mp4");
+    plain(&plain_part);
+    let srt = path.with_file_name("late.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,000\nline\n").unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&plain_part)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"])
+        .args(["-output_ts_offset", "10", "-movflags", "+faststart"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(plain_part).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn a_late_mp4_with_a_text_track_is_replaced_and_a_damaged_one_is_not() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("late.mp4");
+        make_late_with_text(&src);
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+
+        for damage in [truncate, hole] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("late.mp4");
+            make_late_with_text(&src);
+            damage(&src);
+            let before = std::fs::read(&src).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+            assert_ne!(item.status, QueueItemStatus::Done, "{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        }
+    }
+}

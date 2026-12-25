@@ -399,3 +399,42 @@ fn a_read_only_output_folder_does_not_stop_skipping() {
         b"earlier encode"
     );
 }
+
+/// The CLI always forces an encoder, HEVC by default. An H.264 file just over
+/// the target is still copied, as the plan says, not re-encoded.
+#[test]
+fn an_h264_file_just_over_the_target_is_copied() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("a.mkv");
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=d=4:r=25:s=320x240,noise=alls=60:allf=t"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-b:v", "2M", "-minrate", "2M", "-maxrate", "2M"])
+        .args(["-bufsize", "500k", "-x264-params", "nal-hrd=cbr"])
+        .arg(&src)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "could not make the fixture");
+
+    let err = cli(home.path(), &["--bitrate", "1.75"], &src);
+
+    let out = home.path().join("output/a.mkv");
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout).trim(),
+        "h264",
+        "{err}"
+    );
+}

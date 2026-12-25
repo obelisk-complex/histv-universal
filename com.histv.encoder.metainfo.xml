@@ -101,17 +101,28 @@
   <releases>
     <release version="2.6.2" date="2026-12-25">
       <description>
-        <p>10-bit and 12-bit videos are no longer turned into 8-bit ones. Up to 2.6.1, a 10-bit source without HDR was written as 8-bit, and Replace mode or "Delete source after encode" then removed the original. HDR converted to SDR was also written as 8-bit. These files are now written as 10-bit. 12-bit and 16-bit sources are written as 10-bit too, and because that holds less than they did, their originals are kept. Compatibility mode still writes 8-bit H.264.</p>
+        <p>10-bit and 12-bit videos are no longer turned into 8-bit ones. Up to 2.6.1, a 10-bit source without HDR was written as 8-bit, and Replace mode or "Delete source after encode" then removed the original. HDR converted to SDR was also written as 8-bit. These files are now written as 10-bit. 12-bit and 16-bit sources are written as 10-bit too, and because that holds less than they did, their originals are kept, and the check before encoding says so. Compatibility mode still writes 8-bit H.264.</p>
         <p>10-bit H.264 files are encoded with the software encoder, which is slower, because graphics cards write H.264 as 8-bit. Outside Compatibility mode, an original is kept and shows "Original kept" whenever the output has fewer bits per colour than it does.</p>
         <p>"Delete source after encode" now asks before it starts. From 2.3.5 to 2.6.1, pressing Start deleted originals after each successful encode without asking. Cancel now starts nothing and keeps your files.</p>
-        <p>If you tick the box while a batch is running, you are asked before any files added during that batch are encoded.</p>
-        <p>Start is now greyed out while a batch is starting, so pressing it again no longer starts a second batch over the same files.</p>
-        <p>A download of ffmpeg or MP4Box that stops responding now ends with an error after about a minute, instead of waiting for ever. A slow download that is still moving is not cut off.</p>
-        <p>The queue now shows sizes and bitrates in full at the default window size. The last VBR peak button is no longer cut off in a narrow window, and long file paths in the overwrite question wrap so that you can read the file name.</p>
+        <p>If you tick the box while a batch is running, you are asked before any files added during that batch are encoded. If you untick it, no more originals are deleted by it.</p>
+        <p>A video whose picture changes size partway through could be converted with the later part scaled or cropped, and the original then removed. Such an original is now kept.</p>
         <p>On AMD graphics cards, AV1 hardware encoding padded the picture of many sizes, 1920x1080 among them, and Replace mode or "Delete source after encode" could then remove the original. Those sizes are now encoded in software, and an original is kept unless the output decodes at its picture size. Check files converted to AV1 with such a card before deleting any backup.</p>
-        <p>Pasting file paths into the queue with Ctrl+V now works on Linux.</p>
+        <p>A second batch can no longer be started while one is starting or running, so two batches no longer work on the same files. Start is greyed out while a batch is starting.</p>
+        <p>Files with picture subtitles, such as PGS from Blu-ray discs, now convert to MP4, including in Compatibility mode. MP4 cannot hold these subtitles, so they are left out with a warning and the original is kept.</p>
+        <p>Subtitles in MP4 output are no longer switched on by default unless they were in the original.</p>
+        <p>MP4 files with text subtitles whose picture and sound start late are no longer wrongly reported as incomplete.</p>
+        <p>An encode that shows no progress for ten minutes is now stopped and the original kept. Time spent paused does not count.</p>
+        <p>If a hardware encode fails, you are now offered the software encoder however far into the file it failed. Before, a failure after 30 seconds gave no offer.</p>
+        <p>Pause now also suspends the Dolby Vision and HDR10+ steps. On Linux and macOS, a suspended ffmpeg no longer stays behind if the app is closed or stops unexpectedly.</p>
+        <p>Cancel now takes effect at once while a file that came out too large is being repackaged.</p>
         <p>Closing the window now stops a Custom Command that is still running.</p>
-        <p>Command line: a long file name or warning with accented or other non-English characters no longer crashes the program.</p>
+        <p>The app now downloads only HISTV's own ffmpeg and checks it before use. If that download fails, it no longer fetches an unchecked build from another site. A download of ffmpeg or MP4Box that stops responding now ends with an error after about a minute, instead of waiting for ever. A slow download that is still moving is not cut off.</p>
+        <p>The queue now shows sizes and bitrates in full at the default window size. The last VBR peak button is no longer cut off in a narrow window, and long file paths in the overwrite question wrap so that you can read the file name.</p>
+        <p>Pasting file paths into the queue with Ctrl+V now works on Linux.</p>
+        <p>Command line: without -e, a working graphics card encoder is now used, as in the app. Before, the software encoder was used. --precision still uses the software encoder.</p>
+        <p>Command line: naming an AV1 or H.264 encoder with -e, with MP4 output, could leave ffmpeg running for ever or make it fail. This is fixed.</p>
+        <p>Command line: --post-command no longer runs after a cancelled batch. Files whose output already exists can be skipped when the output folder is read-only. A long file name or warning with accented or other non-English characters no longer crashes the program, nor does a cut-off line of mount information on macOS.</p>
+        <p>The Flatpak now shows its version number.</p>
       </description>
     </release>
     <release version="2.6.1" date="2026-12-24">
