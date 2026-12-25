@@ -1648,8 +1648,8 @@ async fn handle_post_encode(
             remux_args.extend(audio_map);
 
             if ext == "mp4" {
-                // MP4: convert text subs to mov_text; ffmpeg silently
-                // skips bitmap subs (PGS, DVB) that can't be converted.
+                // MP4: convert text subs to mov_text. Picture subtitles are
+                // left out below.
                 remux_args.extend([
                     "-map".into(),
                     "0:s?".into(),
@@ -1679,6 +1679,16 @@ async fn handle_post_encode(
                 remux_args.extend(["-strict".into(), "unofficial".into()]);
             }
             remux_args.push(output_str.into());
+            if ext == "mp4" {
+                if let Ok(pictures) = crate::subtitles::picture_tracks(
+                    std::path::Path::new(item_full_path),
+                    batch_control,
+                )
+                .await
+                {
+                    crate::subtitles::leave_out(&mut remux_args, &pictures);
+                }
+            }
 
             let remux_refs: Vec<&str> = remux_args.iter().map(|s| s.as_str()).collect();
             let remux_output = ffbin::ffmpeg_command()
@@ -2941,6 +2951,24 @@ async fn encode_single_file(
             None
         };
 
+        // MP4 holds no picture subtitles, and ffmpeg fails on them. The
+        // completeness check keeps an original whose output lacks them.
+        let picture_subtitles = if ext == "mp4" && !is_image_source {
+            crate::subtitles::picture_tracks(std::path::Path::new(&item_full_path), batch_control)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !picture_subtitles.is_empty() {
+            let msg = format!(
+                "  WARNING: MP4 cannot hold picture subtitles: {} left out of the output",
+                picture_subtitles.len()
+            );
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+        }
+
         let mut ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: &item_full_path,
             output_path: &output_str,
@@ -2967,6 +2995,7 @@ async fn encode_single_file(
                 *hvc1 = tag.to_string();
             }
         }
+        crate::subtitles::leave_out(&mut ffmpeg_args, &picture_subtitles);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
         sink.batch_command(&cmd_line);
@@ -3209,7 +3238,7 @@ async fn encode_single_file(
 
                 // Reuse audio args from the primary encode - inputs haven't changed
                 let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
-                let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                let mut sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
                     input_path: &item_full_path,
                     output_path: &output_str,
                     video_args: &sw_ref,
@@ -3224,6 +3253,7 @@ async fn encode_single_file(
                     vaapi_size_fix: None,
                     software_decode: false,
                 });
+                crate::subtitles::leave_out(&mut sw_args, &picture_subtitles);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
                 sink.batch_command(&sw_cmd);
@@ -4695,8 +4725,8 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
         args.extend_from_slice(parts.audio_codec_args);
         // Subtitle handling: MP4 only supports mov_text (timed text).
         // Using `-c:s mov_text` converts text-based subs (SRT, ASS) and
-        // causes ffmpeg to silently skip bitmap subs (PGS, DVB) that
-        // cannot be converted. MKV supports all subtitle codecs as-is.
+        // fails on picture subs (PGS, DVB), which the encode loop leaves
+        // out. MKV supports all subtitle codecs as-is.
         if parts.output_path.ends_with(".mp4") {
             args.extend(vec![
                 "-map".into(),

@@ -236,6 +236,28 @@ async fn subtitle_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<
     Ok(tracks)
 }
 
+/// The subtitle tracks of `path` made of pictures, numbered among its
+/// subtitle tracks. MP4 cannot take them as text, and ffmpeg fails on them.
+pub(crate) async fn picture_tracks(
+    path: &Path,
+    control: &dyn BatchControl,
+) -> Result<Vec<usize>, String> {
+    let tracks = subtitle_tracks(path, control).await?;
+    Ok((0..tracks.len())
+        .filter(|&n| BITMAP_SUBTITLES.contains(&tracks[n].codec.as_str()))
+        .collect())
+}
+
+/// Keep the subtitle tracks numbered `tracks` out of ffmpeg's `args`, which
+/// end with the output path.
+pub(crate) fn leave_out(args: &mut Vec<String>, tracks: &[usize]) {
+    let at = args.len().saturating_sub(1);
+    let maps = tracks
+        .iter()
+        .flat_map(|n| ["-map".to_string(), format!("-0:s:{n}")]);
+    args.splice(at..at, maps);
+}
+
 /// Rewrite the finished MP4 at `output` so that none of the lines of `source`
 /// that overlap is cut short.
 pub async fn merge_overlaps(
@@ -245,13 +267,11 @@ pub async fn merge_overlaps(
 ) -> Result<(), String> {
     let had = subtitle_tracks(source, control).await?;
     let has = subtitle_tracks(output, control).await?;
-    if had.len() != has.len() {
-        return Ok(());
-    }
+    // The source's text tracks, which are the output's tracks in order.
     let text: Vec<usize> = (0..had.len())
         .filter(|&n| !BITMAP_SUBTITLES.contains(&had[n].codec.as_str()))
         .collect();
-    if text.is_empty() {
+    if text.is_empty() || text.len() != has.len() {
         return Ok(());
     }
     let cues = extract(source, &text, control).await?;
@@ -261,15 +281,11 @@ pub async fn merge_overlaps(
     let mut settings: Vec<OsString> = Vec::new();
     let mut files = Vec::new();
     for (n, track) in has.iter().enumerate() {
-        let overlapping = text
-            .iter()
-            .position(|&t| t == n)
-            .map(|at| &cues[at])
-            .filter(|cues| overlap(cues));
-        let Some(cues) = overlapping else {
+        let cues = &cues[n];
+        if !overlap(cues) {
             maps.extend(["-map".into(), format!("0:s:{n}").into()]);
             continue;
-        };
+        }
         let path = crate::output_install::staged_output_path(&output.with_extension("srt"));
         files.push(RemoveOnDrop(Some(path.clone())));
         let srt: String = merge(cues)

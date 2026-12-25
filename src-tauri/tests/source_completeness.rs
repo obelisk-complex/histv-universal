@@ -1251,3 +1251,80 @@ fn a_transport_stream_cut_inside_a_packet_is_kept() {
         }
     }
 }
+
+/// A `.sup` file: one PGS picture shown from 1 s to 3 s. ffmpeg has no PGS
+/// encoder, so the segments are written by hand.
+fn pgs() -> Vec<u8> {
+    fn segment(out: &mut Vec<u8>, seconds: u32, kind: u8, body: &[u8]) {
+        out.extend(b"PG");
+        out.extend((seconds * 90_000).to_be_bytes());
+        out.extend([0; 4]);
+        out.push(kind);
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+    }
+    let mut out = Vec::new();
+    // 320x240, composition 0, epoch start, one object at (10, 10).
+    let shown = [
+        1, 64, 0, 240, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 10,
+    ];
+    let window = [1, 0, 0, 10, 0, 10, 0, 4, 0, 2];
+    segment(&mut out, 1, 0x16, &shown);
+    segment(&mut out, 1, 0x17, &window);
+    segment(&mut out, 1, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+    // Object 0: 4x2 pixels of colour 1, run-length coded.
+    let mut object = vec![0, 0, 0, 0xC0, 0, 0, 16, 0, 4, 0, 2];
+    object.extend([1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0]);
+    segment(&mut out, 1, 0x15, &object);
+    segment(&mut out, 1, 0x80, &[]);
+    segment(&mut out, 3, 0x16, &[1, 64, 0, 240, 0x10, 0, 1, 0, 0, 0, 0]);
+    segment(&mut out, 3, 0x17, &window);
+    segment(&mut out, 3, 0x80, &[]);
+    out
+}
+
+/// An MKV with a PGS track ahead of a text track whose lines overlap.
+fn make_with_pictures(path: &Path) {
+    let sup = path.with_file_name("p.sup");
+    let srt = path.with_file_name("t.srt");
+    std::fs::write(&sup, pgs()).unwrap();
+    let lines = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+                 2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
+    std::fs::write(&srt, lines).unwrap();
+    let (sup_arg, srt_arg) = (sup.to_string_lossy(), srt.to_string_lossy());
+    make(
+        path,
+        VIDEO,
+        &[
+            "-i", &sup_arg, "-i", &srt_arg, "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map",
+            "3:s", "-c:v", "libx264", "-c:a", "aac", "-c:s", "copy",
+        ],
+    );
+    std::fs::remove_file(sup).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn picture_subtitles_are_left_out_of_mp4_and_the_original_is_kept() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("p.mkv");
+        make_with_pictures(&src);
+        assert_eq!(tracks(&src).matches("subtitle").count(), 2);
+        let before = std::fs::read(&src).unwrap();
+        let mut s = settings("replace", dir.path(), threshold);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("0 of 1") || log.contains("1 of 2"), "{log}");
+        let output = dir.path().join("p.unverified.mp4");
+        assert_eq!(tracks(&output).matches("subtitle").count(), 1, "{log}");
+        // The overlapping lines are still merged beside the missing track.
+        let got = shown(&output).replace(",023", ",000");
+        assert!(got.contains("stays up\nmeanwhile"), "{got}\n{log}");
+    }
+}
