@@ -533,4 +533,31 @@ fn healthy_text_subtitles_still_replace_the_original_with_mp4() {
                Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,{\\i1}two{\\i0}\n";
     make_subbed(&src, "a.ass", ass.as_bytes());
     assert_becomes_mp4(&src);
+
+    // A file whose timestamps do not start at zero.
+    let plain = dir.path().join("z.mkv");
+    make_subbed(&plain, "z.srt", &srt(|n| format!("line {n}").into_bytes()));
+    let src = dir.path().join("offset.mkv");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&plain)
+        .args(["-map", "0", "-c", "copy", "-output_ts_offset", "10"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_becomes_mp4(&src);
+}
+
+#[test]
+fn a_subtitle_line_cut_short_by_the_next_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("o.mkv");
+    let subs = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+                2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
+    make_subbed(&src, "o.srt", subs.as_bytes());
+    assert_survives_mp4(&src);
 }

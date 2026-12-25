@@ -22,6 +22,8 @@ use crate::events::{BatchControl, EventSink};
 
 /// Seconds a length may fall short before it counts.
 const TOLERANCE_SECS: f64 = 0.5;
+/// How far a subtitle line may move and still be the same line.
+const CUE_TOLERANCE_SECS: f64 = 0.2;
 
 /// What an animated WebP transcode reports: ffmpeg cannot read the source, so
 /// the pipeline that decoded it vouches for it instead.
@@ -118,6 +120,8 @@ struct Stream {
     declared: Option<f64>,
     first: Option<f64>,
     end: f64,
+    /// From and to of each packet that shows something: a subtitle track's lines.
+    cues: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Default)]
@@ -161,7 +165,13 @@ impl Scan {
                     return;
                 };
                 let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
+                // A mov_text packet of two bytes holds no text: it fills the
+                // time between lines.
+                let text = !matches!(index("size"), Some(0..=2));
                 let stream = self.stream(i);
+                if text {
+                    stream.cues.push((at, end));
+                }
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
                 stream.end = stream.end.max(end);
             }
@@ -214,6 +224,17 @@ impl Scan {
         ["video", "audio", "subtitle"]
             .into_iter()
             .flat_map(|k| self.kind(k))
+    }
+
+    /// The subtitle tracks in the order ffmpeg numbers them.
+    fn subtitles(&self) -> Vec<&Stream> {
+        let mut tracks: Vec<&Stream> = self.kind("subtitle").collect();
+        tracks.sort_by_key(|s| s.index);
+        tracks
+    }
+
+    fn since_start(&self, (from, to): (f64, f64)) -> (f64, f64) {
+        (from - self.start(), to - self.start())
     }
 
     fn start(&self) -> f64 {
@@ -270,6 +291,35 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
             )?;
         }
     }
+    for n in converted_text_subtitles(source, output) {
+        lines_survive(source, output, n)?;
+    }
+    Ok(())
+}
+
+/// Every line of the source's subtitle track `n` is in the output's, shown from
+/// and to the same times. MP4 cannot show two lines at once: it cuts the first
+/// short when the second starts.
+fn lines_survive(source: &Scan, output: &Scan, n: usize) -> Result<(), String> {
+    let (Some(had), Some(has)) = (
+        source.subtitles().get(n).copied(),
+        output.subtitles().get(n).copied(),
+    ) else {
+        return Ok(());
+    };
+    let mut unused: Vec<(f64, f64)> = has.cues.iter().map(|c| output.since_start(*c)).collect();
+    for cue in &had.cues {
+        let (from, to) = source.since_start(*cue);
+        let near = |(a, b): &(f64, f64)| {
+            (a - from).abs() < CUE_TOLERANCE_SECS && (b - to).abs() < CUE_TOLERANCE_SECS
+        };
+        let Some(at) = unused.iter().position(near) else {
+            return Err(format!(
+                "the output drops or retimes the subtitle line at {from:.1}s-{to:.1}s"
+            ));
+        };
+        unused.swap_remove(at);
+    }
     Ok(())
 }
 
@@ -280,7 +330,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
         .arg(
             "format=format_name,duration:stream=index,codec_name,codec_type,duration\
              :stream_tags=DURATION:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time",
+             :packet=stream_index,pts_time,dts_time,duration_time,size",
         )
         .arg(path);
     let mut scan = Scan::default();
@@ -300,10 +350,10 @@ const BITMAP_SUBTITLES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_s
 /// The source's text subtitle tracks that the output holds in another format,
 /// numbered among the source's subtitle tracks.
 fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<usize> {
-    let mut had: Vec<&Stream> = source.kind("subtitle").collect();
-    had.sort_by_key(|s| s.index);
-    had.iter()
-        .zip(output.kind("subtitle"))
+    source
+        .subtitles()
+        .into_iter()
+        .zip(output.subtitles())
         .enumerate()
         .filter(|(_, (a, b))| a.codec != b.codec && !BITMAP_SUBTITLES.contains(&a.codec.as_str()))
         .map(|(n, _)| n)
