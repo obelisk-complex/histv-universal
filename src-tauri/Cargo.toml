@@ -32,8 +32,7 @@ tauri-plugin-clipboard-manager = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "io-util", "io-std", "test-util"] }
-reqwest = { version = "0.13", features = ["stream"], optional = true }
-futures-util = { version = "0.3", optional = true }
+reqwest = { version = "0.13", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 indicatif = { version = "0.18", optional = true }
 console = { version = "0.16", optional = true }
@@ -54,7 +53,7 @@ custom-protocol = [
     "dep:tauri-plugin-notification",
     "dep:tauri-plugin-clipboard-manager",
 ]
-downloader = ["dep:reqwest", "dep:futures-util"]
+downloader = ["dep:reqwest"]
 cli = ["dep:clap", "dep:indicatif", "dep:ctrlc", "dep:console"]
 dovi = ["dep:dolby_vision", "dep:hdr10plus", "dep:hevc_parser"]
 
