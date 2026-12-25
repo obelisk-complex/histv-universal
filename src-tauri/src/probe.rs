@@ -103,6 +103,15 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// The `key=value` fields of a line of ffprobe's `-of compact`. ffprobe 4.4
+/// runs a side data section into the line with no separator
+/// (`channels=6side_data|`), so that word is cut from the end of a value.
+pub(crate) fn compact_fields(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    line.split('|')
+        .filter_map(|f| f.split_once('='))
+        .map(|(key, value)| (key, value.strip_suffix("side_data").unwrap_or(value)))
+}
+
 /// Bits per sample of ffmpeg's pixel format `pix_fmt`, counting 8 for
 /// anything shallower or unknown.
 pub fn bit_depth(pix_fmt: &str) -> u32 {
@@ -813,6 +822,16 @@ async fn packet_count_bitrate(file_path: &str, sink: &dyn EventSink) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_fields_read_the_value_before_a_glued_side_data_section() {
+        // ffprobe 4.4.2 on a transport stream.
+        let line = "frame|stream_index=1|channels=6side_data|";
+        assert_eq!(
+            compact_fields(line).collect::<Vec<_>>(),
+            [("stream_index", "1"), ("channels", "6")]
+        );
+    }
 
     // ── parse_duration_tag ────────────────────────────────────────
 
