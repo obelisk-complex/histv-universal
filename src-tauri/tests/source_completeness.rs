@@ -1815,3 +1815,27 @@ fn the_check_reports_its_progress() {
         assert!(percents[percents.len() - 1] > 90.0, "{step}: {seen:?}");
     }
 }
+
+/// The header gives the first part's depth, and the encode writes it all at
+/// that depth. A copy keeps each part's own.
+#[test]
+fn a_bit_depth_that_rises_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    let args = |format| ["-c:v", "libx264", "-pix_fmt", format, "-c:a", "aac"];
+    let (a, b) = (args("yuv420p"), args("yuv420p10le"));
+    spliced(&src, &[(VIDEO, &a, 0), (VIDEO, &b, 0)]);
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_original_kept(
+        &src,
+        &s,
+        "the output is 8-bit and the original is 10-bit partway",
+    );
+
+    std::fs::remove_file(dir.path().join("r.unverified.mkv")).unwrap();
+    let (item, log) = run(&src, &settings("replace", dir.path(), COPY), false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+}
