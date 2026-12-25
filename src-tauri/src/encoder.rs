@@ -4285,7 +4285,7 @@ async fn run_ffmpeg_with_progress(
         if now_mark != mark {
             mark = now_mark;
             idle.reset(std::time::Instant::now());
-        } else if idle.is_stuck(std::time::Instant::now(), || crate::stall::cpu_time(&child)) {
+        } else if idle.is_stuck(std::time::Instant::now(), || crate::stall::work(&child)) {
             // SIGKILL: a stuck ffmpeg ignores "q" and SIGTERM.
             let _ = child.kill().await;
             ctx.sink.log(&format!(
@@ -5374,6 +5374,13 @@ pub fn cleanup_stderr_logs(
     }
 }
 
+/// The count on an ffmpeg progress line, which pads it: `frame=  150 fps=`.
+fn frame_count(line: &[u8]) -> Option<u64> {
+    let at = line.windows(6).position(|w| w == b"frame=")?;
+    let value = std::str::from_utf8(&line[at + 6..]).ok()?;
+    value.split_whitespace().next()?.parse().ok()
+}
+
 /// Spawn a blocking thread that reads ffmpeg stderr, updates the
 /// progress counters, and appends all output to the shared batch log
 /// file. A separator header is written before the first byte so that
@@ -5445,19 +5452,8 @@ pub fn spawn_stderr_reader(
                                         }
                                     }
                                 }
-                                if let Some(pos) = line_buf.windows(6).position(|w| w == b"frame=")
-                                {
-                                    let start = pos + 6;
-                                    let end = line_buf[start..]
-                                        .iter()
-                                        .position(|&b| b == b' ' || b == b'\t')
-                                        .map(|p| start + p)
-                                        .unwrap_or(line_buf.len());
-                                    if let Ok(s) = std::str::from_utf8(&line_buf[start..end]) {
-                                        if let Ok(fc) = s.trim().parse::<u64>() {
-                                            frames.store(fc, std::sync::atomic::Ordering::Relaxed);
-                                        }
-                                    }
+                                if let Some(fc) = frame_count(&line_buf) {
+                                    frames.store(fc, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 line_buf.clear();
                             }
@@ -7935,5 +7931,12 @@ mod tests {
             !args.iter().any(|a| a == "-bsf:v"),
             "software encode must not include VAAPI crop BSF"
         );
+    }
+
+    #[test]
+    fn a_padded_frame_count_is_read() {
+        assert_eq!(frame_count(b"frame=  150 fps= 25 q=28.0"), Some(150));
+        assert_eq!(frame_count(b"frame=123456 fps=25"), Some(123456));
+        assert_eq!(frame_count(b"size=  0KiB time=00:00:01.00"), None);
     }
 }
