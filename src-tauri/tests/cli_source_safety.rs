@@ -335,3 +335,22 @@ fn an_unwritable_working_directory_is_named() {
     );
     assert!(err.contains(&named), "{err}");
 }
+
+#[cfg(unix)]
+#[test]
+fn an_existing_output_is_skipped_even_in_a_folder_that_cannot_be_written() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    stale_tag_mkv(&dir.path().join("a.mkv"));
+    let out = dir.path().join("output");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("a.mkv"), b"earlier").unwrap();
+    let args = ["a.mkv", "--output-mode", "beside", "--overwrite", "skip"];
+    let Some(err) = run_locked(dir.path(), &out, &args) else {
+        return;
+    };
+    assert!(err.contains("Skipped"), "{err}");
+    assert!(!err.contains("cannot write"), "{err}");
+}

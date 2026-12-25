@@ -1386,13 +1386,6 @@ struct WaveWork {
     total_waves: u32,
 }
 
-/// Whether a file can be made beside `destination`, by making one.
-fn try_writing(destination: &std::path::Path) -> std::io::Result<()> {
-    let trial = crate::output_install::staged_output_path(destination);
-    std::fs::File::create_new(&trial)?;
-    std::fs::remove_file(trial)
-}
-
 fn cannot_write_message(name: &str, dir: &std::path::Path, e: &std::io::Error) -> String {
     // A bare file name has an empty folder: the working directory.
     let dir = match std::path::absolute(dir.join(".")) {
@@ -2334,21 +2327,6 @@ async fn encode_single_file(
         return EncodeFileResult::Skipped;
     }
 
-    // A folder that cannot be written would fail every encoder alike. A staged
-    // output's folder may not exist yet: its delivery creates it.
-    if let Some(dir) = destination.parent() {
-        if output_dir_override.is_none() || dir.exists() {
-            if let Err(e) = try_writing(&destination) {
-                let msg = cannot_write_message(&item_file_name, dir, &e);
-                sink.log(&msg);
-                write_log(log_writer, &msg);
-                queue[idx].status = QueueItemStatus::Failed;
-                sink.queue_item_updated(idx, "Failed");
-                return EncodeFileResult::Failed;
-            }
-        }
-    }
-
     // Overwrite check. Replace mode replacing its own source needs no prompt;
     // any other file at the destination does.
     let dest_existed = destination.exists();
@@ -2369,6 +2347,27 @@ async fn encode_single_file(
                 return EncodeFileResult::CancelledAll;
             }
             _ => {} // "yes" - proceed
+        }
+    }
+    // A folder that cannot be written would fail every encoder alike. A staged
+    // output's folder may not exist yet: its delivery creates it.
+    if let Some(dir) = destination.parent() {
+        if output_dir_override.is_none() || dir.exists() {
+            // Tried under the name ffmpeg is about to write, so a share that
+            // refuses deletion is left with no other file.
+            let trial = match output_dir_override {
+                Some(_) => crate::output_install::staged_output_path(&destination),
+                None => temp_output_file.clone(),
+            };
+            if let Err(e) = std::fs::File::create_new(&trial) {
+                let msg = cannot_write_message(&item_file_name, dir, &e);
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::Failed;
+            }
+            let _ = std::fs::remove_file(&trial);
         }
     }
     let mut temp_guard = RemoveOnDrop(Some(temp_output_file.clone()));
