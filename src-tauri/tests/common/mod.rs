@@ -59,3 +59,34 @@ pub fn create_test_source(dir: &std::path::Path, duration_secs: u32) -> Option<P
         None
     }
 }
+
+/// The stub's sources are filler bytes: answer the completeness check for
+/// them as for a whole one-second file, and pass the rest to the real ffprobe.
+#[allow(dead_code)]
+pub fn write_stub_ffprobe(bin: &std::path::Path) {
+    let real = std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("ffprobe"))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("/bin/false"));
+    let script = format!(
+        r#"#!/bin/sh
+case "$*" in *format=format_name,duration*STUBSRC*) ;; *) exec "{}" "$@" ;; esac
+echo 'stream|index=0|codec_type=video'
+echo 'packet|stream_index=0|pts_time=0|duration_time=1'
+echo 'stream|index=1|codec_type=audio'
+echo 'packet|stream_index=1|pts_time=0|duration_time=1'
+echo 'format|format_name=mp4|duration=1'
+"#,
+        real.display()
+    );
+    let path = bin.join("ffprobe");
+    std::fs::write(&path, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}

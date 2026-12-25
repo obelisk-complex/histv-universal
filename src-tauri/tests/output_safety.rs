@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 
+mod common;
+
 static SETUP: Once = Once::new();
 
 /// Install the stub ffmpeg and a private staging dir, once per process.
@@ -41,9 +43,12 @@ fn setup() {
 case "$*" in *STUBSRC*) ;; *) exec "{real}" "$@" ;; esac
 in=""; prev=""; last=""
 for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
+# The completeness check's decode of the source.
+[ "$last" = - ] && exit 0
 case "$in" in *SLOW*) sleep 5 ;; esac
 case "$in" in *LATER*) printf theirs > "$(cat "{root}/$(basename "$in").dest")" ;; esac
 case "$in" in *APPEAR*) n=$(basename "$in"); printf theirs > "$(dirname "$(dirname "$last")")/${{n%.*}}.mkv" ;; esac
+case "$in" in *SWFAIL*) printf partial > "$last"; exit 1 ;; esac
 case "$in" in *HWFAIL*) case "$*" in *nvenc*) printf partial > "$last"; exit 1 ;; esac ;;
   *FAIL*) printf partial > "$last"; exit 1 ;; esac
 printf 'ENCODED:%s' "$in" > "$last"
@@ -56,6 +61,7 @@ exit 0
         std::fs::write(&stub, script).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_stub_ffprobe(&bin);
         std::env::set_var("HISTV_TMP", root.join("staging"));
         histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
     });
@@ -239,6 +245,7 @@ fn source(path: &Path) -> QueueItem {
         source_bytes: 1000,
         probe: ProbeResult {
             video_codec: "h264".into(),
+            pix_fmt: "yuv420p".into(),
             video_width: 320,
             video_height: 240,
             video_bitrate_bps: 40_000_000.0,
@@ -439,14 +446,14 @@ fn hardware_failure_that_stops_the_batch_is_counted_as_failed() {
 }
 
 /// Two files whose hardware encode fails at once, with the software fallback
-/// accepted. The offer is made once per batch, so the second file only fails.
+/// accepted. The second file's software encode fails too.
 fn second_hardware_failure(mode: &str, delete_source: bool) {
     setup();
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let first = dir.path().join("STUBSRC-HWFAIL-1.mkv");
-    let second = dir.path().join("STUBSRC-HWFAIL-2.mkv");
+    let second = dir.path().join("STUBSRC-HWFAIL-SWFAIL-2.mkv");
     let mut queue = vec![source(&first), source(&second)];
 
     let sink = Sink::default();
@@ -464,7 +471,7 @@ fn second_hardware_failure(mode: &str, delete_source: bool) {
     } else {
         assert_eq!(
             names(dir.path()),
-            vec!["STUBSRC-HWFAIL-1.mkv", "STUBSRC-HWFAIL-2.mkv", "out"]
+            vec!["STUBSRC-HWFAIL-1.mkv", "STUBSRC-HWFAIL-SWFAIL-2.mkv", "out"]
         );
     }
 }

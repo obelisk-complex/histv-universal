@@ -720,6 +720,11 @@ async fn run_pipeline(
     let mut stop: Option<Stop> = None;
 
     'frames: for (i, frame) in frames.iter().enumerate() {
+        // Unread and unfed, both ffmpeg processes stall on their pipes.
+        while batch_control.is_paused() && !cancel_requested(batch_control) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
         // Check for cancellation
         if cancel_requested(batch_control) {
             stop = Some(Stop::Cancelled);

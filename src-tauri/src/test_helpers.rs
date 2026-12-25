@@ -279,6 +279,7 @@ pub fn synthetic_probe(
 ) -> ProbeResult {
     ProbeResult {
         video_codec: codec.to_string(),
+        pix_fmt: "yuv420p".into(),
         video_width: 1920,
         video_height: 1080,
         video_bitrate_bps: bitrate_mbps * 1_000_000.0,

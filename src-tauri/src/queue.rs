@@ -27,6 +27,11 @@ pub enum QueueItemStatus {
     /// The output was written without all of the source's Dolby Vision or
     /// HDR10+ metadata. The source is kept.
     MetadataLost,
+    /// The output could not be shown to carry all of the source, so the
+    /// source is kept and the output saved beside it or elsewhere.
+    OriginalKept,
+    /// Not encoded: an earlier run left an unverified output for it.
+    UnverifiedExists,
 }
 
 impl std::fmt::Display for QueueItemStatus {
@@ -41,6 +46,8 @@ impl std::fmt::Display for QueueItemStatus {
             Self::Cancelled => write!(f, "Cancelled"),
             Self::NotConverted => write!(f, "NotConverted"),
             Self::MetadataLost => write!(f, "MetadataLost"),
+            Self::OriginalKept => write!(f, "OriginalKept"),
+            Self::UnverifiedExists => write!(f, "UnverifiedExists"),
         }
     }
 }
@@ -99,6 +106,20 @@ pub struct AddResult {
 /// instead of allocating a lowercase String per path.
 fn is_supported_extension(path: &str) -> bool {
     let p = Path::new(path);
+    // An unfinished output left beside a source, or one that could not be
+    // verified, is not a video to encode. A staging folder named by the user
+    // is still taken: a finished encode that could not be installed is there.
+    let in_staging = p
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(crate::output_install::is_staging_dir);
+    if p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        (!in_staging && crate::output_install::is_staged_name(&n))
+            || crate::output_install::is_unverified_name(&n)
+    }) {
+        return false;
+    }
     if let Some(ext) = p.extension() {
         let ext_os = ext.to_string_lossy();
         SUPPORTED_EXTENSIONS
@@ -338,7 +359,9 @@ pub fn requeue_items(queue: &mut [QueueItem], indices: &[usize]) {
                 | QueueItemStatus::Skipped
                 | QueueItemStatus::Cancelled
                 | QueueItemStatus::NotConverted
-                | QueueItemStatus::MetadataLost => {
+                | QueueItemStatus::MetadataLost
+                | QueueItemStatus::OriginalKept
+                | QueueItemStatus::UnverifiedExists => {
                     queue[idx].status = QueueItemStatus::Pending;
                 }
                 _ => {}
@@ -356,7 +379,9 @@ pub fn requeue_all(queue: &mut [QueueItem]) {
             | QueueItemStatus::Skipped
             | QueueItemStatus::Cancelled
             | QueueItemStatus::NotConverted
-            | QueueItemStatus::MetadataLost => {
+            | QueueItemStatus::MetadataLost
+            | QueueItemStatus::OriginalKept
+            | QueueItemStatus::UnverifiedExists => {
                 item.status = QueueItemStatus::Pending;
             }
             _ => {}
@@ -465,6 +490,29 @@ mod tests {
 
         add_paths_to_queue(&mut q, &[staging.to_string_lossy().into_owned()]);
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn staging_files_are_never_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        // This version's names, its DV and HDR10+ steps', and 2.6.0's.
+        let staged = [
+            "a.histv-tmp-0123456789abcdef-1-0.mkv",
+            "a.histv-tmp-0123456789abcdef-1-0.histv-dv.mp4",
+            "a.histv-tmp.mkv",
+        ];
+        for name in staged.iter().chain(&["a.mkv"]) {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let mut queue = Vec::new();
+        let folder = dir.path().to_string_lossy().into_owned();
+        add_paths_to_queue(&mut queue, &[folder]);
+        for name in staged {
+            let file = dir.path().join(name).to_string_lossy().into_owned();
+            add_paths_to_queue(&mut queue, &[file]);
+        }
+        let names: Vec<&str> = queue.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(names, ["a.mkv"]);
     }
 
     #[test]
