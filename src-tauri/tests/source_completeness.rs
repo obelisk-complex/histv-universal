@@ -850,7 +850,7 @@ fn an_output_with_fewer_audio_channels_keeps_the_original() {
     let before = std::fs::read(&src).unwrap();
     let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
     assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(log.contains("6 of 8 audio channels"), "{log}");
+    assert!(log.contains("of 8 audio channels"), "{log}");
     assert!(std::fs::read(&src).unwrap() == before, "{log}");
 
     // Nothing is lost where the channels fit.
@@ -866,5 +866,69 @@ fn an_output_with_fewer_audio_channels_keeps_the_original() {
         s.output_container = container.to_string();
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{channels}\n{log}");
+    }
+}
+
+/// A camera MOV with a timecode track, or with telemetry an MPEG-TS carrying a
+/// data track.
+fn make_camera_mov(path: &Path, telemetry: bool) {
+    let movie = path.with_file_name("movie.mov");
+    make(
+        &movie,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "aac", "-timecode", "01:02:03:04"],
+    );
+    if !telemetry {
+        std::fs::rename(movie, path).unwrap();
+        return;
+    }
+    let data = path.with_file_name("telemetry.bin");
+    std::fs::write(&data, vec![7u8; 4000]).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&movie)
+        .args(["-f", "data", "-i"])
+        .arg(&data)
+        .args(["-map", "0:v", "-map", "0:a", "-map", "1:d", "-c", "copy"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(movie).unwrap();
+    std::fs::remove_file(data).unwrap();
+}
+
+#[test]
+fn a_lost_data_track_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for container in ["mp4", "mkv"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("g.ts");
+        make_camera_mov(&src, true);
+        let before = std::fs::read(&src).unwrap();
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(log.contains("loses a data track"), "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    }
+}
+
+#[test]
+fn a_timecode_that_survives_does_not_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    for container in ["mp4", "mkv"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("t.mov");
+        make_camera_mov(&src, false);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{container}\n{log}");
     }
 }

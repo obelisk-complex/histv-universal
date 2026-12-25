@@ -118,6 +118,9 @@ struct Stream {
     cover_art: bool,
     codec: String,
     channels: u64,
+    /// The container's four-letter code, such as "tmcd".
+    tag: String,
+    timecode: Option<String>,
     declared: Option<f64>,
     first: Option<f64>,
     end: f64,
@@ -130,7 +133,19 @@ struct Scan {
     format: String,
     declared: Option<f64>,
     streams: Vec<Stream>,
+    chapters: usize,
+    timecode: Option<String>,
     error: Option<String>,
+}
+
+/// The timecode tag on a line of ffprobe's output, however it is capitalised.
+fn timecode(line: &str) -> Option<String> {
+    line.split('|')
+        .filter_map(|f| f.split_once('='))
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("tag:timecode")
+                .then(|| v.to_string())
+        })
 }
 
 /// "8.5" or "00:00:08.500000000".
@@ -187,14 +202,20 @@ impl Scan {
                     .or_else(|| field("tag:DURATION").and_then(seconds));
                 let codec = field("codec_name").unwrap_or_default().to_string();
                 let channels = index("channels").unwrap_or(0);
+                let tag = field("codec_tag_string").unwrap_or_default().to_string();
+                let timecode = timecode(line);
                 let stream = self.stream(i);
                 stream.channels = channels;
+                stream.tag = tag;
+                stream.timecode = timecode;
                 stream.codec = codec;
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
             }
+            "chapter" => self.chapters += 1,
             "format" => {
+                self.timecode = timecode(line);
                 self.format = field("format_name").unwrap_or_default().to_string();
                 self.declared = field("duration").and_then(seconds);
             }
@@ -301,6 +322,7 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
             )?;
         }
     }
+    data_survives(source, output)?;
     // Some encoders stop at 5.1. No setting asks for fewer channels.
     for (a, b) in source.kind("audio").zip(output.kind("audio")) {
         if b.channels < a.channels {
@@ -312,6 +334,40 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
     }
     for n in converted_text_subtitles(source, output) {
         lines_survive(source, output, n)?;
+    }
+    Ok(())
+}
+
+/// Data tracks that hold something, such as camera telemetry, are in the output
+/// too, or what they say is.
+fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
+    let data = |s: &Scan, tag: &str| {
+        s.kind("data")
+            .filter(|d| d.tag == tag && d.first.is_some())
+            .count()
+    };
+    for track in source.kind("data").filter(|d| d.first.is_some()) {
+        let survives = match track.tag.as_str() {
+            // Matroska keeps the timecode as a tag instead of a track.
+            "tmcd" if track.timecode.is_some() => output
+                .streams
+                .iter()
+                .map(|s| &s.timecode)
+                .chain([&output.timecode])
+                .any(|t| *t == track.timecode),
+            // The track MP4 keeps chapter names in.
+            "text" if source.chapters > 0 => output.chapters >= source.chapters,
+            tag => data(output, tag) >= data(source, tag),
+        };
+        if !survives {
+            // MPEG-TS has numbers where MP4 has four letters.
+            let name = if track.tag.starts_with('[') {
+                &track.codec
+            } else {
+                &track.tag
+            };
+            return Err(format!("the output loses a data track ({name})"));
+        }
     }
     Ok(())
 }
@@ -347,9 +403,10 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration:stream=index,codec_name,codec_type,channels,duration\
-             :stream_tags=DURATION:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time,size",
+            "format=format_name,duration:stream=index,codec_name,codec_type,codec_tag_string,channels,duration\
+             :stream_tags=DURATION,timecode:stream_disposition=attached_pic\
+             :packet=stream_index,pts_time,dts_time,duration_time,size\
+             :format_tags=timecode:chapter=id",
         )
         .arg(path);
     let mut scan = Scan::default();
