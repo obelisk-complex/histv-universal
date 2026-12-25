@@ -433,3 +433,104 @@ fn healthy_pictures_are_still_replaced() {
         }
     }
 }
+
+/// An MKV carrying `subs`, a subtitle file's bytes, as its only subtitle track.
+fn make_subbed(path: &Path, sub_name: &str, subs: &[u8]) {
+    let sub = path.with_file_name(sub_name);
+    std::fs::write(&sub, subs).unwrap();
+    let sub_arg = sub.to_string_lossy().into_owned();
+    make(
+        path,
+        VIDEO,
+        &[
+            "-i", &sub_arg, "-c:v", "libx264", "-c:a", "aac", "-c:s", "copy",
+        ],
+    );
+    std::fs::remove_file(sub).unwrap();
+}
+
+fn mp4_settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
+    let mut s = settings(mode, out, threshold);
+    s.output_container = "mp4".to_string();
+    s
+}
+
+/// Half-second cues, one after another; `line` gives each one's text.
+fn srt(line: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for n in 0..10 {
+        let (from, to) = (n * 500, n * 500 + 400);
+        out.extend(
+            format!(
+                "{}\n00:00:{:02},{:03} --> 00:00:{:02},{:03}\n",
+                n + 1,
+                from / 1000,
+                from % 1000,
+                to / 1000,
+                to % 1000
+            )
+            .bytes(),
+        );
+        out.extend(line(n));
+        out.extend(b"\n\n");
+    }
+    out
+}
+
+/// Replace `src` with an MP4: it has to survive untouched.
+fn assert_survives_mp4(src: &Path) {
+    let before = std::fs::read(src).unwrap();
+    for threshold in [ENCODE, COPY] {
+        let dir = src.parent().unwrap();
+        let (item, log) = run(src, &mp4_settings("replace", dir, threshold), false);
+        assert!(src.exists(), "source removed: {log}");
+        assert!(std::fs::read(src).unwrap() == before, "{log}");
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    }
+}
+
+fn assert_becomes_mp4(src: &Path) {
+    let dir = src.parent().unwrap();
+    let (item, log) = run(src, &mp4_settings("replace", dir, ENCODE), false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!src.exists(), "{log}");
+}
+
+#[test]
+fn subtitle_lines_that_do_not_convert_to_mp4_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("l.mkv");
+    let subs = srt(|n| {
+        if n == 3 || n == 7 {
+            b"caf\xe9 \xe0 c\xf4t\xe9".to_vec()
+        } else {
+            format!("line {n}").into_bytes()
+        }
+    });
+    make_subbed(&src, "l.srt", &subs);
+    assert_survives_mp4(&src);
+}
+
+#[test]
+fn healthy_text_subtitles_still_replace_the_original_with_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("u.mkv");
+    make_subbed(&src, "u.srt", &srt(|n| format!("café {n}").into_bytes()));
+    assert_becomes_mp4(&src);
+
+    let src = dir.path().join("a.mkv");
+    let ass =
+        "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n\
+               Style: Default,Arial,20\n\n[Events]\n\
+               Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+               Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,one\n\
+               Dialogue: 0,0:00:02.00,0:00:03.50,Default,,0,0,0,,{\\i1}two{\\i0}\n";
+    make_subbed(&src, "a.ass", ass.as_bytes());
+    assert_becomes_mp4(&src);
+}
