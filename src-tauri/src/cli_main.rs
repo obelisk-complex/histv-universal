@@ -217,13 +217,12 @@ fn collect_and_probe_files(
 
         match result {
             Ok(pr) => {
-                // Lightweight MKV tag repair: fix stale statistics
-                // so the queue shows the real bitrate from import.
-                let repair = histv_lib::mkv_tags::repair_after_probe(
+                // Stale MKV statistics tags: show the real bitrate from
+                // import, without writing into the source.
+                let repair = histv_lib::mkv_tags::corrected_bitrate(
                     &file_path,
                     pr.duration_secs,
                     &pr.audio_streams,
-                    args.dry_run,
                 );
                 queue_items[i].probe = pr;
                 queue_items[i].status = QueueItemStatus::Pending;

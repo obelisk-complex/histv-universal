@@ -540,17 +540,16 @@ pub fn lightweight_repair(
     Ok((patched, video_bps))
 }
 
-/// Probe-and-repair: checks if a file is MKV with valid duration, then runs
-/// `lightweight_repair` and returns the corrected video bitrate if any tags
-/// were updated. Encapsulates the pattern duplicated across lib.rs, cli_main.rs,
+/// The video bitrate an MKV with a valid duration should state, when its
+/// statistics tags are stale. Reads only: this is called on source files.
+/// Encapsulates the pattern duplicated across lib.rs, cli_main.rs,
 /// and encoder.rs.
 ///
-/// Returns `Some(corrected_video_bps)` if tags were patched, `None` otherwise.
-pub fn repair_after_probe(
+/// Returns `Some(corrected_video_bps)` if a tag is stale, `None` otherwise.
+pub fn corrected_bitrate(
     file_path: &str,
     duration_secs: f64,
     audio_streams: &[crate::queue::AudioStreamInfo],
-    dry_run: bool,
 ) -> Option<u64> {
     let ext = std::path::Path::new(file_path)
         .extension()
@@ -570,7 +569,7 @@ pub fn repair_after_probe(
         duration_secs,
         audio_total_bps,
         None,
-        dry_run,
+        true,
     ) {
         Ok((n, bps)) if n > 0 => Some(bps),
         _ => None,

@@ -2253,11 +2253,10 @@ async fn encode_single_file(
     // statistics tags, so the encoding decision uses it. Nothing is written
     // to the source.
     let mut item_video_bitrate_mbps = item_video_bitrate_mbps;
-    if let Some(bps) = crate::mkv_tags::repair_after_probe(
+    if let Some(bps) = crate::mkv_tags::corrected_bitrate(
         &item_full_path,
         item_duration_secs,
         &queue[idx].probe.audio_streams,
-        true,
     ) {
         let corrected_mbps = bps as f64 / 1_000_000.0;
         if (corrected_mbps - item_video_bitrate_mbps).abs() > 0.1 {

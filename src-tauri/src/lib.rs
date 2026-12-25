@@ -392,13 +392,12 @@ mod gui_commands {
             if index < q.len() {
                 match &result {
                     Ok(pr) => {
-                        // Lightweight MKV tag repair: fix stale statistics
-                        // so the queue shows the real bitrate from import.
-                        let repair = crate::mkv_tags::repair_after_probe(
+                        // Stale MKV statistics tags: show the real bitrate
+                        // from import, without writing into the source.
+                        let repair = crate::mkv_tags::corrected_bitrate(
                             &file_path,
                             pr.duration_secs,
                             &pr.audio_streams,
-                            false,
                         );
                         q[index].probe = pr.clone();
                         q[index].status = QueueItemStatus::Pending;

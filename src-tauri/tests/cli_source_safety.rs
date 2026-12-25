@@ -222,3 +222,24 @@ fn a_chosen_output_folder_inside_the_scan_keeps_its_sources() {
         assert!(!run.status.success(), "{chosen}: {err}");
     }
 }
+
+#[test]
+fn adding_a_file_does_not_write_into_it() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let src = dir.path().join("stale.mkv");
+    stale_tag_mkv(&src);
+    let before = std::fs::read(&src).unwrap();
+    let out_arg = out.path().to_string_lossy().into_owned();
+    cli(
+        home.path(),
+        &["--output-mode", "folder", "--output", &out_arg],
+        &src,
+    );
+    assert!(std::fs::read(&src).unwrap() == before, "source changed");
+}
