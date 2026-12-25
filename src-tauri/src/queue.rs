@@ -30,6 +30,8 @@ pub enum QueueItemStatus {
     /// The output could not be shown to carry all of the source, so the
     /// source is kept and the output saved beside it or elsewhere.
     OriginalKept,
+    /// Not encoded: an earlier run left an unverified output for it.
+    UnverifiedExists,
 }
 
 impl std::fmt::Display for QueueItemStatus {
@@ -45,6 +47,7 @@ impl std::fmt::Display for QueueItemStatus {
             Self::NotConverted => write!(f, "NotConverted"),
             Self::MetadataLost => write!(f, "MetadataLost"),
             Self::OriginalKept => write!(f, "OriginalKept"),
+            Self::UnverifiedExists => write!(f, "UnverifiedExists"),
         }
     }
 }
@@ -97,10 +100,12 @@ pub struct AddResult {
 /// instead of allocating a lowercase String per path.
 fn is_supported_extension(path: &str) -> bool {
     let p = Path::new(path);
-    // An unfinished output left behind is not a video to encode.
-    if p.file_name()
-        .is_some_and(|n| crate::output_install::is_staged_name(&n.to_string_lossy()))
-    {
+    // An unfinished output left behind, or one that could not be verified,
+    // is not a video to encode.
+    if p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        crate::output_install::is_staged_name(&n) || crate::output_install::is_unverified_name(&n)
+    }) {
         return false;
     }
     if let Some(ext) = p.extension() {
@@ -316,7 +321,8 @@ pub fn requeue_items(queue: &mut [QueueItem], indices: &[usize]) {
                 | QueueItemStatus::Cancelled
                 | QueueItemStatus::NotConverted
                 | QueueItemStatus::MetadataLost
-                | QueueItemStatus::OriginalKept => {
+                | QueueItemStatus::OriginalKept
+                | QueueItemStatus::UnverifiedExists => {
                     queue[idx].status = QueueItemStatus::Pending;
                 }
                 _ => {}
@@ -335,7 +341,8 @@ pub fn requeue_all(queue: &mut [QueueItem]) {
             | QueueItemStatus::Cancelled
             | QueueItemStatus::NotConverted
             | QueueItemStatus::MetadataLost
-            | QueueItemStatus::OriginalKept => {
+            | QueueItemStatus::OriginalKept
+            | QueueItemStatus::UnverifiedExists => {
                 item.status = QueueItemStatus::Pending;
             }
             _ => {}

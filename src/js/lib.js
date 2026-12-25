@@ -97,6 +97,7 @@ function statusLabel(status) {
   if (status === 'NotConverted') return 'Not converted';
   if (status === 'MetadataLost') return 'Metadata lost';
   if (status === 'OriginalKept') return 'Original kept';
+  if (status === 'UnverifiedExists') return 'Not re-encoded';
   return status || 'Pending';
 }
 

@@ -63,25 +63,56 @@ pub fn backup_path(source: &Path) -> PathBuf {
 /// of its source: `<stem>.unverified.<ext>`, numbered so that nothing there is
 /// written over.
 pub fn unverified_path(output: &Path) -> PathBuf {
-    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
     let ext = output
         .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
+        .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut n = 1u32;
     loop {
-        let number = if n == 1 {
-            String::new()
-        } else {
-            format!("-{n}")
-        };
-        let suffix = format!(".unverified{number}{ext}");
-        let path = output.with_file_name(format!("{}{suffix}", fit(&stem, suffix.len())));
+        let path = numbered_unverified(output, &ext, n);
         if path.symlink_metadata().is_err() {
             return path;
         }
         n += 1;
     }
+}
+
+fn numbered_unverified(output: &Path, ext: &str, n: u32) -> PathBuf {
+    let stem = output.file_stem().unwrap_or_default().to_string_lossy();
+    let number = if n == 1 {
+        String::new()
+    } else {
+        format!("-{n}")
+    };
+    let suffix = if ext.is_empty() {
+        format!(".unverified{number}")
+    } else {
+        format!(".unverified{number}.{ext}")
+    };
+    output.with_file_name(format!("{}{suffix}", fit(&stem, suffix.len())))
+}
+
+/// An unverified output an earlier run left for this one, in either container.
+pub fn existing_unverified(output: &Path) -> Option<PathBuf> {
+    // The user may have deleted some of the numbered ones.
+    (1..=20)
+        .flat_map(|n| ["mkv", "mp4"].map(|ext| numbered_unverified(output, ext, n)))
+        .find(|path| path.symlink_metadata().is_ok())
+}
+
+/// Whether `name` is an output kept because it could not be verified.
+pub fn is_unverified_name(name: &str) -> bool {
+    let Some((stem, _)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((_, mark)) = stem.rsplit_once('.') else {
+        return false;
+    };
+    mark.strip_prefix("unverified").is_some_and(|n| {
+        n.is_empty()
+            || n.strip_prefix('-')
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+    })
 }
 
 /// Copy `from` to `to`, a piece at a time, so that dropping the future stops

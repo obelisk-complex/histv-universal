@@ -47,6 +47,7 @@ pub(crate) enum DisplayStatus {
     NotConverted,
     MetadataLost,
     OriginalKept,
+    UnverifiedExists,
 }
 
 impl DisplayStatus {
@@ -60,6 +61,7 @@ impl DisplayStatus {
             "NotConverted" => Self::NotConverted,
             "MetadataLost" => Self::MetadataLost,
             "OriginalKept" => Self::OriginalKept,
+            "UnverifiedExists" => Self::UnverifiedExists,
             _ => Self::Pending,
         }
     }
@@ -75,6 +77,7 @@ impl DisplayStatus {
             Self::NotConverted => "Not converted",
             Self::MetadataLost => "Metadata lost",
             Self::OriginalKept => "Original kept",
+            Self::UnverifiedExists => "Not re-encoded",
         }
     }
 
@@ -88,6 +91,7 @@ impl DisplayStatus {
                 | Self::NotConverted
                 | Self::MetadataLost
                 | Self::OriginalKept
+                | Self::UnverifiedExists
         )
     }
 }
@@ -325,7 +329,8 @@ impl LiveDisplay {
             DisplayStatus::Skipped => ("\x1b[33m", "", "\x1b[0m"),         // yellow
             DisplayStatus::Cancelled
             | DisplayStatus::MetadataLost
-            | DisplayStatus::OriginalKept => {
+            | DisplayStatus::OriginalKept
+            | DisplayStatus::UnverifiedExists => {
                 ("\x1b[33m", "", "\x1b[0m") // yellow
             }
             DisplayStatus::Pending => ("\x1b[2m", "\x1b[2m", "\x1b[0m"), // dim

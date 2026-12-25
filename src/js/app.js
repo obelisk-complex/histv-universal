@@ -96,6 +96,7 @@
       if (status === 'NotConverted') return 'Not converted';
       if (status === 'MetadataLost') return 'Metadata lost';
       if (status === 'OriginalKept') return 'Original kept';
+      if (status === 'UnverifiedExists') return 'Not re-encoded';
       return status || 'Pending';
     }
 
@@ -109,7 +110,8 @@
       cancelled: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
       notconverted: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2.5"><path d="M6 6l12 12M18 6L6 18"/></svg>',
       metadatalost: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
-      originalkept: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>'
+      originalkept: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
+      unverifiedexists: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>'
 	};
 	
 	// Flatpak mode restrictions removed — with --filesystem=host, all
@@ -2019,12 +2021,12 @@
         const hasSelection = selectedRows.size > 0;
         const hasTerminal = queueData.some(i => {
           const s = (i.status || '').toLowerCase();
-          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept'].includes(s);
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept', 'unverifiedexists'].includes(s);
         });
         const selectedHasTerminal = hasSelection && Array.from(selectedRows).some(idx => {
           if (idx >= queueData.length) return false;
           const s = (queueData[idx].status || '').toLowerCase();
-          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept'].includes(s);
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept', 'unverifiedexists'].includes(s);
         });
 
         const setCtxState = (id, disabled) => {
@@ -2243,7 +2245,7 @@
     function updateBatchButtons() {
       // Single pass over queueData for both button state and summary (#10)
       let hasPending = false;
-      const counts = { pending: 0, done: 0, failed: 0, skipped: 0, cancelled: 0, encoding: 0, probing: 0, originalkept: 0 };
+      const counts = { pending: 0, done: 0, failed: 0, skipped: 0, cancelled: 0, encoding: 0, probing: 0, originalkept: 0, unverifiedexists: 0 };
       for (let i = 0; i < queueData.length; i++) {
         const s = (queueData[i].status || 'pending').toLowerCase();
         if (s === 'pending') hasPending = true;
@@ -2285,6 +2287,7 @@
       if (counts.skipped > 0)   parts.push(`${counts.skipped} skipped`);
       if (counts.cancelled > 0) parts.push(`${counts.cancelled} cancelled`);
       if (counts.originalkept > 0) parts.push(`${counts.originalkept} original kept`);
+      if (counts.unverifiedexists > 0) parts.push(`${counts.unverifiedexists} not re-encoded`);
       queueSummary.textContent = `(${total} - ${parts.join(', ')})`;
     }
 
