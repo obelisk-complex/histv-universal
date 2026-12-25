@@ -2992,8 +2992,6 @@ async fn encode_single_file(
             && precision_needs_two_pass_with_ram(cached_ram_gb);
         let use_two_pass = precision_two_pass;
 
-        let proc_start = std::time::Instant::now();
-
         if use_two_pass {
             // ── Two-pass VBR (software encoders only) (#5) ──
             // TempDir auto-cleans passlog files on drop (including break 'outer).
@@ -3151,10 +3149,9 @@ async fn encode_single_file(
             }
         }
 
-        let proc_duration = proc_start.elapsed();
-        // Encoder failure fallback (#6 - use run_ffmpeg_with_progress)
+        // Encoder failure fallback (#6 - use run_ffmpeg_with_progress),
+        // however far into the file the failure comes.
         if exit_code != 0
-            && proc_duration.as_secs() < 30
             && !matches!(decision, EncodeDecision::Copy)
             && *file_encoder != sw_fallback
             && (!batch_control.hw_fallback_offered() || *fallback_accepted)

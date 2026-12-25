@@ -78,7 +78,7 @@ async fn a_failed_fallback_fails_that_file_and_the_batch_goes_on() {
     std::fs::create_dir_all(&media).unwrap();
     let stub = bin.join("ffmpeg");
     let script = r#"#!/bin/sh
-case "$*" in *BAD*|*HW*h264_nvenc*) exit 1 ;; *GOOD*|*HW*) ;; *) exit 0 ;; esac
+case "$*" in *LATE*h264_nvenc*) sleep 31; exit 1 ;; *BAD*|*HW*h264_nvenc*) exit 1 ;; *GOOD*|*HW*|*LATE*) ;; *) exit 0 ;; esac
 for last in "$@"; do :; done
 printf encoded > "$last"
 "#;
@@ -92,7 +92,13 @@ printf encoded > "$last"
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&out).unwrap();
         let mut queue = Vec::new();
-        for name in ["BAD.mkv", "HW1.mkv", "HW2.mkv", "GOOD.mkv"] {
+        // LATE's hardware encode fails after half a minute, which is offered
+        // the software encoder like any other.
+        let late: &[&str] = if answer == "yes" { &["LATE.mkv"] } else { &[] };
+        for name in ["BAD.mkv", "HW1.mkv", "HW2.mkv", "GOOD.mkv"]
+            .iter()
+            .chain(late)
+        {
             let source = from.join(name);
             std::fs::write(&source, b"source").unwrap();
             add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
@@ -147,14 +153,16 @@ printf encoded > "$last"
         // HW1 and HW2 fail on the hardware encoder only: the one answer covers
         // both, and they are encoded in software after "yes".
         let (done, hw) = match answer {
-            "yes" => ((3, 1), QueueItemStatus::Done),
+            "yes" => ((4, 1), QueueItemStatus::Done),
             _ => ((1, 3), QueueItemStatus::Failed),
         };
         assert_eq!(counts, (done.0, done.1, 0, false), "{answer}\n{log}");
         assert_eq!(queue[0].status, QueueItemStatus::Failed, "{log}");
         assert_eq!(queue[1].status, hw, "{log}");
         assert_eq!(queue[2].status, hw, "{log}");
-        assert_eq!(queue[3].status, QueueItemStatus::Done, "{log}");
+        for item in &queue[3..] {
+            assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        }
         assert_eq!(control.prompts.into_inner(), 1, "{log}");
         assert!(!log.to_lowercase().contains("stopping batch"), "{log}");
         let summary = format!("Batch done. Done: {}, Failed: {}", done.0, done.1);
