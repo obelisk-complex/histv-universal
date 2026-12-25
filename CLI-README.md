@@ -280,7 +280,7 @@ Partial output files and temp copies are cleaned up automatically.
 | 1 | Some files failed |
 | 2 | Cancelled |
 | 3 | Nothing to encode |
-| 4 | Something went wrong before encoding could start (ffmpeg missing, can't write to output, etc.) |
+| 4 | Something went wrong before encoding could start (ffmpeg missing, can't create the output folder, etc.) |
 
 ## Unattended usage
 
