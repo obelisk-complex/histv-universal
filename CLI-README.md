@@ -83,7 +83,7 @@ Then the bitrate decides:
 | Unknown bitrate | **Encoded** at constant quality (QP or CRF) |
 | GIF, APNG or animated WebP | **Encoded** at constant quality, or to the target bitrate if above it |
 
-With `--compat`, a non-H.264 source is always re-encoded. Converting HDR to SDR also re-encodes.
+With `--compat`, a source that is not 8-bit 4:2:0 H.264 is always re-encoded. Converting HDR to SDR also re-encodes.
 
 If an encode is larger than its source by more than the expected container overhead, the CLI discards it and remuxes the source into the new container.
 
@@ -106,6 +106,10 @@ A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata n
 
 - `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed (exit code 1).
 - `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
+
+Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output or a missing track, the original is kept, the file is shown as `Original kept`, and it counts as failed.
+
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
 
 On Linux, a VAAPI encoder is replaced by libx265 for Dolby Vision. See the [main README](README.md#dolby-vision-and-hdr10) for the full routing table.
 
