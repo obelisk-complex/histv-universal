@@ -2880,6 +2880,17 @@ async fn handle_post_encode(
         }
     }
 
+    // A cancel during the steps above leaves an output without its metadata.
+    #[cfg(feature = "dovi")]
+    if (extracted_rpus.is_some() || extracted_hdr10plus.is_some())
+        && (batch_control.should_cancel_current() || batch_control.should_cancel_all())
+    {
+        let _ = std::fs::remove_file(temp_output_file);
+        queue[idx].status = QueueItemStatus::Cancelled;
+        sink.queue_item_updated(idx, "Cancelled");
+        return false;
+    }
+
     // Replace mode never swaps a source for an output that lacks its
     // metadata; the source stays as it is.
     if is_replace_mode && !loss.is_empty() && temp_output_file.exists() {
@@ -4070,6 +4081,17 @@ async fn encode_single_file(
     };
     #[cfg(not(feature = "dovi"))]
     let extracted_hdr10plus: Option<()> = None;
+
+    // A cancel ends the extraction steps with an error, which is not a loss.
+    if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
+        queue[idx].status = QueueItemStatus::Cancelled;
+        sink.queue_item_updated(idx, "Cancelled");
+        return if batch_control.should_cancel_all() {
+            EncodeFileResult::CancelledAll
+        } else {
+            EncodeFileResult::CancelledCurrent
+        };
+    }
 
     // Nothing would be replaced, so do not spend the encode.
     if is_replace_mode && !loss.is_empty() {

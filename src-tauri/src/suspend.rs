@@ -1,32 +1,44 @@
 //! Pause: the child process is suspended where it is, and continued later.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::Arc;
 
 use crate::events::BatchControl;
 use crate::stall::{self, TICK};
 
 tokio::task_local! {
-    /// Set by `scope`: whether the helper tools it covers are to be suspended.
-    static HOLD: Arc<AtomicBool>;
+    /// Set by `scope`: what the helper tools it covers are to do.
+    static ORDER: Arc<AtomicU8>;
+}
+
+const RUN: u8 = 0;
+const HOLD: u8 = 1;
+const STOP: u8 = 2;
+
+fn order(control: &dyn BatchControl) -> u8 {
+    if control.should_cancel_current() || control.should_cancel_all() {
+        STOP
+    } else if control.is_paused() {
+        HOLD
+    } else {
+        RUN
+    }
 }
 
 /// Run `work`, keeping each tool it runs through `helper_output` suspended
-/// while the batch is paused. For steps that are not handed the control.
+/// while the batch is paused, and stopping it on a cancel. For steps that are
+/// not handed the control.
 pub async fn scope<T>(control: &dyn BatchControl, work: impl Future<Output = T>) -> T {
-    // A cancel lets the tool run on, so that the step can end.
-    let held =
-        || control.is_paused() && !control.should_cancel_current() && !control.should_cancel_all();
-    let hold = Arc::new(AtomicBool::new(held()));
+    let ordered = Arc::new(AtomicU8::new(order(control)));
     let watch = async {
         loop {
             tokio::time::sleep(TICK).await;
-            hold.store(held(), SeqCst);
+            ordered.store(order(control), SeqCst);
         }
     };
     tokio::select! {
-        output = HOLD.scope(hold.clone(), work) => output,
+        output = ORDER.scope(ordered.clone(), work) => output,
         _ = watch => unreachable!("the watch never ends"),
     }
 }
@@ -38,63 +50,45 @@ fn stuck_error(limit: std::time::Duration) -> std::io::Error {
     ))
 }
 
-/// Run a helper tool to its end, suspended while the enclosing `scope` says
-/// so. Its stdout and stderr are as `cmd` sets them. A tool that changes none
+fn cancelled_error() -> std::io::Error {
+    std::io::Error::other("cancelled")
+}
+
+/// Run a helper tool to its end, suspended or stopped as the enclosing `scope`
+/// says. Its stdout and stderr are as `cmd` sets them. A tool that changes none
 /// of the files it was given for `stall::helper_limit` is killed.
 pub async fn helper_output(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<std::process::Output> {
-    let hold = HOLD.try_with(Arc::clone).ok();
-    let mut moved = stall::files(cmd.as_std().get_args());
+    let ordered = ORDER.try_with(Arc::clone).ok();
+    let now = move || ordered.as_ref().map_or(RUN, |o| o.load(SeqCst));
+    if now() == STOP {
+        return Err(cancelled_error());
+    }
+    let moved = stall::files(cmd.as_std().get_args());
     let child = cmd
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    let pid = child.id();
-    let process = stall::Process::of(&child);
-    let done = child.wait_with_output();
-    tokio::pin!(done);
-    // Declared after the child: see `Suspended`.
-    let mut suspended = None;
-    let mut watch = stall::Watch::new(stall::helper_limit());
-    loop {
-        let wanted = hold.as_ref().is_some_and(|h| h.load(SeqCst));
-        if wanted != suspended.is_some() {
-            suspended = pid.filter(|_| wanted).map(Suspended::new);
-            watch.restart();
-        }
-        tokio::select! {
-            output = &mut done => return output,
-            _ = tokio::time::sleep(TICK) => {}
-        }
-        if suspended.is_none() && watch.stuck(moved(), process) {
-            // Returning drops the child, which kills it.
-            return Err(stuck_error(watch.limit()));
-        }
-    }
-}
-
-/// Keep the process suspended for as long as the batch is paused. Returns at
-/// once if it is not, and also on a cancel, so that the process can be stopped.
-/// True if it was suspended.
-pub async fn while_paused(pid: Option<u32>, control: &dyn BatchControl) -> bool {
-    let cancelled = || control.should_cancel_current() || control.should_cancel_all();
-    if !control.is_paused() || cancelled() {
-        return false;
-    }
-    let _suspended = pid.map(Suspended::new);
-    while control.is_paused() && !cancelled() {
-        tokio::time::sleep(TICK).await;
-    }
-    true
+    output_as_ordered(child, now, moved)
+        .await
+        .unwrap_or_else(|| Err(cancelled_error()))
 }
 
 /// `child`'s output once it exits, the child suspended while the batch is
 /// paused. A cancel kills it, and `None` is returned. It is also killed, with
 /// an error, when `moved` has said nothing changed for `stall::helper_limit`.
 pub async fn output_unless_cancelled(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     control: &dyn BatchControl,
+    moved: impl FnMut() -> bool,
+) -> Option<std::io::Result<std::process::Output>> {
+    output_as_ordered(child, || order(control), moved).await
+}
+
+async fn output_as_ordered(
+    mut child: tokio::process::Child,
+    now: impl Fn() -> u8,
     mut moved: impl FnMut() -> bool,
 ) -> Option<std::io::Result<std::process::Output>> {
     let pid = child.id();
@@ -115,10 +109,11 @@ pub async fn output_unless_cancelled(
         let mut suspended = None;
         let mut watch = stall::Watch::new(stall::helper_limit());
         loop {
-            if control.should_cancel_current() || control.should_cancel_all() {
+            let order = now();
+            if order == STOP {
                 break None;
             }
-            let wanted = control.is_paused();
+            let wanted = order == HOLD;
             if wanted != suspended.is_some() {
                 suspended = pid.filter(|_| wanted).map(Suspended::new);
                 watch.restart();
@@ -137,6 +132,21 @@ pub async fn output_unless_cancelled(
         let _ = child.kill().await;
     }
     output
+}
+
+/// Keep the process suspended for as long as the batch is paused. Returns at
+/// once if it is not, and also on a cancel, so that the process can be stopped.
+/// True if it was suspended.
+pub async fn while_paused(pid: Option<u32>, control: &dyn BatchControl) -> bool {
+    let cancelled = || control.should_cancel_current() || control.should_cancel_all();
+    if !control.is_paused() || cancelled() {
+        return false;
+    }
+    let _suspended = pid.map(Suspended::new);
+    while control.is_paused() && !cancelled() {
+        tokio::time::sleep(TICK).await;
+    }
+    true
 }
 
 async fn read_to_end(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
@@ -302,6 +312,44 @@ mod tests {
         wait_for("not continued", || state(pid) == Some('S')).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(state(pid), Some('S'));
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_a_helper_tool_and_starts_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let control = CancellableBatchControl::new();
+        let tool = |file: &std::path::Path| {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args(["-c", "echo $$ > \"$0\"; exec sleep 30"])
+                .arg(file);
+            cmd
+        };
+        let second = dir.path().join("second");
+        let work = scope(&control, async {
+            let first = helper_output(&mut tool(&pid_file)).await;
+            (first, helper_output(&mut tool(&second)).await)
+        });
+        let cancel = async {
+            let pid = || {
+                std::fs::read_to_string(&pid_file)
+                    .ok()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            };
+            wait_for("the tool did not start", || pid().is_some()).await;
+            control.cancel_current.store(true, SeqCst);
+            pid().unwrap()
+        };
+        let ((first, next), pid) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(work, cancel)
+        })
+        .await
+        .expect("the cancel did not reach the tool");
+        assert!(first.is_err() && next.is_err());
+        assert_eq!(state(pid), None, "the tool was left running");
+        assert!(!second.exists(), "a tool was started after the cancel");
     }
 
     #[tokio::test]
