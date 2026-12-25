@@ -282,6 +282,17 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
             return Err(format!("the output has {has} of {had} {kind} tracks"));
         }
     }
+    // Fonts and other files attached to an MKV, including its cover images.
+    // Cover art in other containers is a tag, and is not compared.
+    let covers = |s: &Scan| s.streams.iter().filter(|s| s.cover_art).count();
+    let mut had = source.kind("attachment").count();
+    if source.format.contains("matroska") {
+        had += covers(source);
+    }
+    let has = output.kind("attachment").count() + covers(output);
+    if has < had {
+        return Err(format!("the output has {has} of {had} attached files"));
+    }
     for kind in ["video", "audio"] {
         for (a, b) in source.kind(kind).zip(output.kind(kind)) {
             reaches(

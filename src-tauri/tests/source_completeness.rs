@@ -174,6 +174,11 @@ fn settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
 
 /// Run one file through the loop. Returns the item and the log.
 fn run(path: &Path, s: &BatchSettings, staged: bool) -> (QueueItem, String) {
+    run_as(path, s, staged, None)
+}
+
+/// `run`, with the probe saying the source has `mbps` of video.
+fn run_as(path: &Path, s: &BatchSettings, staged: bool, mbps: Option<f64>) -> (QueueItem, String) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let sink = Sink::default();
     let mut queue = Vec::new();
@@ -191,6 +196,10 @@ fn run(path: &Path, s: &BatchSettings, staged: bool) -> (QueueItem, String) {
             std::fs::remove_file(twin).unwrap();
             probe
         });
+    if let Some(mbps) = mbps {
+        queue[0].probe.video_bitrate_mbps = mbps;
+        queue[0].probe.video_bitrate_bps = mbps * 1_000_000.0;
+    }
     let encoders = [EncoderInfo {
         name: "libx264".into(),
         codec_family: "h264".into(),
@@ -560,4 +569,113 @@ fn a_subtitle_line_cut_short_by_the_next_keeps_the_original() {
                 2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
     make_subbed(&src, "o.srt", subs.as_bytes());
     assert_survives_mp4(&src);
+}
+
+fn tracks(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// An MKV with a font attached.
+fn make_with_font(path: &Path, extra: &[&str]) {
+    let font = path.with_file_name("f.ttf");
+    std::fs::write(&font, b"not really a font").unwrap();
+    let font_arg = font.to_string_lossy().into_owned();
+    let mut args = vec!["-c:v", "libx264", "-c:a", "aac"];
+    args.extend(extra);
+    args.extend([
+        "-attach",
+        &font_arg,
+        "-metadata:s:t:0",
+        "mimetype=application/x-truetype-font",
+    ]);
+    make(path, VIDEO, &args);
+    std::fs::remove_file(font).unwrap();
+}
+
+#[test]
+fn attachments_are_carried_into_mkv_output() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("f.mkv");
+        make_with_font(&src, &[]);
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert!(std::fs::read(&src).unwrap() != before, "{log}");
+        assert!(tracks(&src).contains("attachment"), "{log}");
+    }
+
+    // An encode that comes out larger is remuxed from the source instead.
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("small.mkv");
+    make_with_font(&made, &["-c:v", "mpeg4", "-q:v", "31"]);
+    // Named .webm so that its stated bitrate is not corrected from the file:
+    // taken for a high one, it is encoded far above its real rate.
+    let src = dir.path().join("small.webm");
+    std::fs::rename(made, &src).unwrap();
+    let mut s = settings("replace", dir.path(), 50.0);
+    s.output_container = "mkv".to_string();
+    let (item, log) = run_as(&src, &s, false, Some(1000.0));
+    let src = dir.path().join("small.mkv");
+    assert!(log.contains("remuxing"), "{log}");
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(tracks(&src).contains("attachment"), "{log}");
+}
+
+#[test]
+fn attachments_that_the_output_cannot_hold_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.mkv");
+    make_with_font(&src, &[]);
+    assert_survives_mp4(&src);
+}
+
+#[test]
+fn an_attached_cover_image_that_is_not_carried_over_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cover = dir.path().join("cover.jpg");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64"])
+        .args(["-frames:v", "1"])
+        .arg(&cover)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let src = dir.path().join("c.mkv");
+    let cover_arg = cover.to_string_lossy().into_owned();
+    make(
+        &src,
+        VIDEO,
+        &[
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-attach",
+            &cover_arg,
+            "-metadata:s:t:0",
+            "mimetype=image/jpeg",
+            "-metadata:s:t:0",
+            "filename=cover.jpg",
+        ],
+    );
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
 }
