@@ -2880,11 +2880,8 @@ async fn handle_post_encode(
         }
     }
 
-    // A cancel during the steps above leaves an output without its metadata.
-    #[cfg(feature = "dovi")]
-    if (extracted_rpus.is_some() || extracted_hdr10plus.is_some())
-        && (batch_control.should_cancel_current() || batch_control.should_cancel_all())
-    {
+    // A cancel during either step leaves no output, and is not a lost feature.
+    if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
         let _ = std::fs::remove_file(temp_output_file);
         queue[idx].status = QueueItemStatus::Cancelled;
         sink.queue_item_updated(idx, "Cancelled");
