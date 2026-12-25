@@ -119,6 +119,7 @@ async fn check(source: &Path, output: &Path) -> Result<(), String> {
         low_priority: false,
         webp: None,
         compat: false,
+        duration_secs: 0.0,
     };
     verify(&check, &Control, &Sink::default()).await
 }

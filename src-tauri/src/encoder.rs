@@ -1904,7 +1904,6 @@ async fn handle_post_encode(
         let removes_source = is_replace_mode || (delete_source && loss.is_empty() && !input_staged);
         let incomplete = if removes_source {
             let msg = format!("  Checking the output against {}", queue[idx].file_name);
-            sink.batch_status(msg.trim_start());
             sink.log(&msg);
             let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
             if input_staged && size(source_path) != size(item_full_path) {
@@ -1917,6 +1916,7 @@ async fn handle_post_encode(
                         threads: settings.threads,
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
+                        duration_secs: item_duration_secs,
                         webp: webp
                             .as_ref()
                             .map(|damaged| crate::completeness::WebpDecode {
