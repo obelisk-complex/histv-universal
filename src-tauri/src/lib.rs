@@ -571,6 +571,11 @@ mod gui_commands {
             preserve_hdr: settings.pix_fmt == "p010le",
         };
         let mut warnings = encoder::preflight_scan(&q);
+        {
+            let detected = state.detected_video_encoders.read().await;
+            let name = encoder::resolve_file_settings("hevc", "mkv", &settings, &detected);
+            encoder::mark_vaapi_hdr10plus(&mut warnings, &q, out, &name.encoder_name).await;
+        }
         encoder::mark_kept_originals(&mut warnings, &q, out, &settings);
         Ok(warnings)
     }

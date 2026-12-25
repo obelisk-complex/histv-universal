@@ -109,6 +109,7 @@ fn main() {
         &video_encoders,
         &video_encoder,
         is_hw_encoder,
+        rt.block_on(encoder::vaapi_hdr10plus_refused(&video_encoder)),
         disk_info,
         is_tty,
     );
@@ -463,6 +464,7 @@ fn print_dry_run_plan(
     detected_encoders: &[EncoderInfo],
     video_encoder: &str,
     is_hw_encoder: bool,
+    vaapi_refused: bool,
     disk_info: Option<(u64, u64)>,
     is_tty: bool,
 ) {
@@ -646,6 +648,15 @@ fn print_dry_run_plan(
         }
 
         let sdr = args.compat || args.no_hdr;
+        if hdr10plus_count > 0 && vaapi_refused && !sdr {
+            eprintln!(
+                "  {yellow}{}WARNING:{reset} {} HDR10+ file{} will lose dynamic metadata ({})",
+                bold,
+                hdr10plus_count,
+                if hdr10plus_count == 1 { "" } else { "s" },
+                encoder::VAAPI_OLD_FFMPEG,
+            );
+        }
         let dovi_kept = caps.can_process_dovi && caps.can_package_dovi_mp4 && !args.no_hdr;
         let losing = probed_items
             .iter()
@@ -656,6 +667,7 @@ fn print_dry_run_plan(
                 let hdr10p = item.probe.has_hdr10plus
                     && (sdr
                         || !caps.can_process_hdr10plus
+                        || vaapi_refused
                         || (item.probe.dovi_profile.is_some() && dovi_kept));
                 dovi || hdr10p
             })
