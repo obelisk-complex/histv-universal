@@ -4863,10 +4863,10 @@ fn build_audio_args_from_probe(
     (map_args, codec_args)
 }
 
-/// Whether a finished batch is followed by its post-batch action. A custom
-/// command never follows a cancelled batch.
+/// Whether a finished batch is followed by its post-batch action. None follows
+/// a cancelled batch.
 pub fn post_batch_wanted(action: &str, cancelled: bool) -> bool {
-    action != "None" && !(cancelled && action == "Custom Command")
+    action != "None" && !cancelled
 }
 
 /// Run the command the user typed, through the system's shell, and log how it
