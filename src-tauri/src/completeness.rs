@@ -176,6 +176,9 @@ struct Stream {
     /// Where the header says the track starts.
     start_time: Option<f64>,
     first: Option<f64>,
+    /// The first packet that holds more than MP4's two-byte empty subtitle
+    /// sample, at zero if it is timed before that.
+    cue: Option<f64>,
     end: f64,
 }
 
@@ -237,6 +240,10 @@ impl Scan {
                 let stream = self.stream(i);
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
                 stream.end = stream.end.max(end);
+                if index("size").is_some_and(|size| size > 2) {
+                    let at = at.max(0.0);
+                    stream.cue = Some(stream.cue.map_or(at, |c| c.min(at)));
+                }
             }
             "stream" => {
                 let Some(i) = index("index") else {
@@ -315,13 +322,15 @@ impl Scan {
         first.unwrap_or(0.0)
     }
 
-    /// From the first picture or sound to the end of `stream`. Subtitles are
-    /// left out of the start: MP4 fills the time before a text track's first
-    /// line with an empty sample from zero, however late the film starts, and
-    /// the output has no such sample.
+    /// From the first picture, sound or subtitle line to the end of `stream`.
+    /// MP4 fills the time before a text track's first line with an empty
+    /// sample from zero, however late the film starts, and the output has no
+    /// such sample, so that does not count. A line timed before the film does:
+    /// ffmpeg moves it, and stretches the lines after it.
     fn length(&self, stream: &Stream) -> f64 {
         let firsts = self.kind("video").chain(self.kind("audio"));
-        let start = firsts.filter_map(|s| s.first).reduce(f64::min);
+        let cues = self.kind("subtitle").filter_map(|s| s.cue);
+        let start = firsts.filter_map(|s| s.first).chain(cues).reduce(f64::min);
         match stream.first {
             Some(_) => stream.end - start.unwrap_or(0.0),
             None => 0.0,
@@ -685,7 +694,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
         .arg(
             "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,codec_tag_string,channels,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time\
+             :packet=stream_index,pts_time,dts_time,duration_time,size\
              :format_tags=timecode:chapter=id",
         )
         .arg(path);
@@ -869,7 +878,7 @@ mod tests {
         // Film from 10 to 16 s, subtitles from zero.
         let source = scan(&[
             "packet|stream_index=0|pts_time=10.0|duration_time=6.0",
-            "packet|stream_index=1|pts_time=0.0|duration_time=10.5",
+            "packet|stream_index=1|pts_time=0.0|duration_time=10.5|size=2",
             "stream|index=0|codec_type=video",
             "stream|index=1|codec_type=subtitle",
         ]);
