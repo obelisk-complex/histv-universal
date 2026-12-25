@@ -74,6 +74,7 @@ pub fn write_stub_ffprobe(bin: &std::path::Path) {
     let script = format!(
         r#"#!/bin/sh
 case "$*" in *frame=width,height*STUBSRC*) echo 320,240; exit 0 ;; esac
+case "$*" in *frame=stream_index,channels*STUBSRC*) exit 0 ;; esac
 case "$*" in *compact*STUBSRC*) ;; *) exec "{}" "$@" ;; esac
 echo 'stream|index=0|codec_type=video'
 echo 'packet|stream_index=0|pts_time=0|duration_time=1'

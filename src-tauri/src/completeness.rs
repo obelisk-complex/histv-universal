@@ -12,6 +12,7 @@
 //!
 //! Anything that cannot be read or measured keeps the source.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -80,7 +81,8 @@ pub async fn verify(
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.compat)?;
     same_picture_size(check, &source, control).await?;
-    same_size_changes(check, control).await?;
+    same_picture_changes(check, control).await?;
+    same_channel_changes(check, &source, &output, control).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -373,12 +375,14 @@ fn is_font(s: &Stream) -> bool {
 /// How long reading the first picture may take.
 const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
 
-/// The ffprobe run that lists the sizes of the pictures `only` leaves in.
-fn size_probe(path: &Path, only: [&str; 2]) -> tokio::process::Command {
+/// The ffprobe run that lists each picture's size and pixel aspect, `how`
+/// saying which pictures or how to decode them.
+fn size_probe(path: &Path, how: [&str; 2]) -> tokio::process::Command {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "V:0"])
-        .args(only)
-        .args(["-show_entries", "frame=width,height", "-of", "csv=p=0"])
+        .args(how)
+        .args(["-show_entries", "frame=width,height,sample_aspect_ratio"])
+        .args(["-of", "csv=p=0"])
         .arg(path);
     cmd
 }
@@ -390,9 +394,6 @@ fn size(line: &str) -> Option<(u32, u32)> {
 
 /// The first two seconds' pictures.
 const FIRST: [&str; 2] = ["-read_intervals", "%+2"];
-
-/// Where a picture of a new size starts.
-const KEYFRAMES: [&str; 2] = ["-skip_frame", "nokey"];
 
 /// The size of the first picture `path` decodes to. A container can report
 /// another: a padded encode keeps the source's size there.
@@ -419,20 +420,116 @@ async fn sizes(
     Ok(found)
 }
 
-/// `Err` when the source's picture changes size partway and the output's does
-/// not: ffmpeg scales or crops the later pictures to the first size and exits
-/// 0. Only keyframes are read.
-async fn same_size_changes(check: &Check<'_>, control: &dyn BatchControl) -> Result<(), String> {
-    let had = sizes(check.source, KEYFRAMES, control).await?;
+/// A decoded picture: width, height and pixel aspect.
+type Picture = (u32, u32, (u32, u32));
+
+/// A line of `size_probe`'s output. An aspect that is not given is square.
+fn picture(line: &str) -> Option<Picture> {
+    let (w, h) = size(line)?;
+    let aspect = line.split(',').nth(2).and_then(|a| {
+        let (x, y) = a.trim().split_once(':')?;
+        Some((x.parse().ok()?, y.parse().ok()?)).filter(|&(x, y)| x > 0 && y > 0)
+    });
+    Some((w, h, aspect.unwrap_or((1, 1))))
+}
+
+/// Each picture `path` decodes to, listed once. Every frame is read: a new size
+/// need not start on a keyframe.
+async fn pictures(
+    check: &Check<'_>,
+    path: &Path,
+    control: &dyn BatchControl,
+) -> Result<Vec<Picture>, String> {
+    let threads = check.threads.to_string();
+    let mut cmd = size_probe(path, ["-threads", &threads]);
+    below_normal(&mut cmd, check.low_priority);
+    let mut found = Vec::new();
+    run(cmd, check.low_priority, control, |line| {
+        if let Some(picture) = picture(line).filter(|p| !found.contains(p)) {
+            found.push(picture);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+/// `Err` when the source's picture changes size or pixel aspect partway and the
+/// output's does not: ffmpeg fits the later pictures to the first and exits 0.
+async fn same_picture_changes(check: &Check<'_>, control: &dyn BatchControl) -> Result<(), String> {
+    let had = pictures(check, check.source, control).await?;
     if had.len() < 2 {
         return Ok(());
     }
-    let has = sizes(check.output, KEYFRAMES, control).await?;
-    if had.iter().all(|size| has.contains(size)) {
-        Ok(())
+    let has = pictures(check, check.output, control).await?;
+    let size_lost = had
+        .iter()
+        .any(|a| !has.iter().any(|b| (a.0, a.1) == (b.0, b.1)));
+    let what = if size_lost {
+        "picture size"
+    } else if had.iter().any(|a| !has.contains(a)) {
+        "pixel aspect"
     } else {
-        Err("the original changes picture size partway and the output does not".into())
+        return Ok(());
+    };
+    Err(format!(
+        "the original changes {what} partway and the output does not"
+    ))
+}
+
+/// The most channels each of `path`'s audio tracks decodes to, by stream index.
+async fn most_channels(
+    check: &Check<'_>,
+    path: &Path,
+    control: &dyn BatchControl,
+) -> Result<HashMap<u64, u64>, String> {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "a"])
+        .args(["-show_entries", "frame=stream_index,channels"])
+        .args(["-of", "csv=p=0"])
+        .arg(path);
+    below_normal(&mut cmd, check.low_priority);
+    let mut most = HashMap::new();
+    run(cmd, check.low_priority, control, |line| {
+        // Side data can follow on the same line.
+        let mut fields = line.split(',').map(|f| f.parse::<u64>().ok());
+        if let (Some(Some(index)), Some(Some(channels))) = (fields.next(), fields.next()) {
+            let seen = most.entry(index).or_insert(0);
+            *seen = channels.max(*seen);
+        }
+    })
+    .await?;
+    Ok(most)
+}
+
+/// `Err` when a source track has more channels partway than its output track
+/// ever does. The header gives only the first layout, and a transcode mixes
+/// the rest down to it; a copy keeps them.
+async fn same_channel_changes(
+    check: &Check<'_>,
+    source: &Scan,
+    output: &Scan,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    if source.kind("audio").next().is_none() {
+        return Ok(());
     }
+    let had = most_channels(check, check.source, control).await?;
+    let tracks = || source.kind("audio").zip(output.kind("audio"));
+    let more = |a: &Stream, b: &Stream| had.get(&a.index).is_some_and(|&n| n > b.channels);
+    if !tracks().any(|(a, b)| more(a, b)) {
+        return Ok(());
+    }
+    let has = most_channels(check, check.output, control).await?;
+    for (a, b) in tracks() {
+        let had = had.get(&a.index).copied().unwrap_or(0);
+        let has = has.get(&b.index).copied().unwrap_or(0);
+        if has < had {
+            return Err(format!(
+                "the original changes audio channels partway and the output keeps {has} of {had}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `work`, given up on after `limit`. Time the batch is paused does not count:
@@ -642,11 +739,7 @@ async fn decode(
         cmd.args([format!("-c:s:{n}"), "ass".to_string()]);
     }
     cmd.args(["-f", "null", "-"]);
-    #[cfg(windows)]
-    if check.low_priority {
-        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
-    }
+    below_normal(&mut cmd, check.low_priority);
     let total = source.declared().unwrap_or(0.0);
     let error = run(cmd, check.low_priority, control, |line| {
         let done = line
@@ -662,6 +755,17 @@ async fn decode(
         Some(error) => Err(format!("read errors in the original: {error}")),
         None => Ok(()),
     }
+}
+
+/// Lower `cmd`'s priority on Windows. `run` does it elsewhere.
+fn below_normal(cmd: &mut tokio::process::Command, low_priority: bool) {
+    #[cfg(windows)]
+    if low_priority {
+        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = (cmd, low_priority);
 }
 
 /// An error line without ffmpeg's "[component @ 0x...]" prefix. `None` for
