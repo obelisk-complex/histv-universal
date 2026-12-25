@@ -1063,21 +1063,21 @@ mod tests {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..300 {
-                        let staged = staged_output_path(&out);
-                        let g = StagedFileGuard::reserve(staged.clone()).unwrap();
-                        std::fs::write(&staged, b"x").unwrap();
+                        let g = StagedFileGuard::reserve(staged_output_path(&out)).unwrap();
+                        // `reserve` may have moved to a fallback folder.
+                        std::fs::write(g.path(), b"x").unwrap();
                         drop(g);
                     }
                 });
             }
         });
-        let folder = dir.path().join(STAGING_DIR);
-        let left = std::fs::read_dir(&folder)
-            .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>());
-        assert!(
-            !folder.exists(),
-            "staging folder left behind, holding {left:?}"
-        );
+        // Covers the fallback folders as well as the shared one.
+        let left = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>();
+        assert!(left.is_empty(), "staging folder left behind: {left:?}");
     }
 
     #[test]
