@@ -71,6 +71,16 @@ fn process_token() -> u64 {
 /// How long a refused staging folder is retried before giving up on it.
 const RESERVE_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// Waits between tries at removing a staging folder that lists as empty.
+const REMOVE_DELAYS: [Duration; 6] = [
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(25),
+    Duration::from_millis(50),
+];
+
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Longest staged or backup file name, in bytes. File systems allow 255;
@@ -510,10 +520,14 @@ impl StagedFileGuard {
         };
         let started = Instant::now();
         let mut delay = Duration::from_millis(1);
+        let mut created = false;
         loop {
             let made = match std::fs::create_dir(dir) {
                 Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
-                _ => std::fs::File::create(&hold),
+                result => {
+                    created |= result.is_ok();
+                    std::fs::File::create(&hold)
+                }
             };
             match made {
                 Ok(_) => break,
@@ -530,7 +544,13 @@ impl StagedFileGuard {
                     std::thread::sleep(delay);
                     delay = (delay * 2).min(Duration::from_millis(50));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // Only a folder made here: an older one may be another's.
+                    if created {
+                        remove_if_empty(dir, || std::fs::remove_dir(dir));
+                    }
+                    return Err(e);
+                }
             }
         }
         Ok(Self {
@@ -559,9 +579,23 @@ impl Drop for StagedFileGuard {
         let _ = std::fs::remove_file(&self.hold);
         // Fails, as it should, while anything is left in the folder.
         if let Some(dir) = self.path.parent() {
-            let _ = std::fs::remove_dir(dir);
+            remove_if_empty(dir, || std::fs::remove_dir(dir));
         }
     }
+}
+
+/// Run `remove` on the staging folder `dir`, again while it fails although the
+/// folder lists as empty: a removal can be refused for a moment while other
+/// encodes or programs are using the folder.
+fn remove_if_empty(dir: &Path, remove: impl FnMut() -> std::io::Result<()>) {
+    let _ = retry_transient(
+        &REMOVE_DELAYS,
+        |e| {
+            e.kind() != std::io::ErrorKind::NotFound
+                && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
+        },
+        remove,
+    );
 }
 
 /// Move a finished staged encode onto its final path, replacing any older
@@ -1037,7 +1071,51 @@ mod tests {
                 });
             }
         });
-        assert!(!dir.path().join(STAGING_DIR).exists());
+        let folder = dir.path().join(STAGING_DIR);
+        let left = std::fs::read_dir(&folder)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect::<Vec<_>>());
+        assert!(
+            !folder.exists(),
+            "staging folder left behind, holding {left:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_staging_folder_refusing_removal_once_is_still_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(STAGING_DIR);
+        std::fs::create_dir(&folder).unwrap();
+        let mut calls = 0;
+        remove_if_empty(&folder, || {
+            calls += 1;
+            if calls == 1 {
+                return Err(std::io::Error::other("refused"));
+            }
+            std::fs::remove_dir(&folder)
+        });
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_staging_folder_in_use_is_left_alone_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("theirs"), b"x").unwrap();
+        let mut calls = 0;
+        remove_if_empty(dir.path(), || {
+            calls += 1;
+            std::fs::remove_dir(dir.path())
+        });
+        assert_eq!(calls, 1);
+        assert!(dir.path().join("theirs").exists());
+    }
+
+    #[test]
+    fn a_failed_reservation_leaves_no_staging_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // Too long for a file name once `.hold` is added.
+        let staged = dir.path().join(STAGING_DIR).join("x".repeat(253));
+        assert!(StagedFileGuard::reserve(staged).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
