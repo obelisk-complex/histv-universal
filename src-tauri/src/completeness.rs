@@ -99,9 +99,7 @@ impl<'a> Meter<'a> {
 
 /// The value of `key` on a line of ffprobe's `-of compact` output.
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split('|')
-        .filter_map(|f| f.split_once('='))
-        .find_map(|(k, v)| (k == key).then_some(v))
+    crate::probe::compact_fields(line).find_map(|(k, v)| (k == key).then_some(v))
 }
 
 /// `Ok` when the output carries all of the source. `Err` says why the source
@@ -265,12 +263,10 @@ struct Scan {
 
 /// The timecode tag on a line of ffprobe's output, however it is capitalised.
 fn timecode(line: &str) -> Option<String> {
-    line.split('|')
-        .filter_map(|f| f.split_once('='))
-        .find_map(|(k, v)| {
-            k.eq_ignore_ascii_case("tag:timecode")
-                .then(|| v.to_string())
-        })
+    crate::probe::compact_fields(line).find_map(|(k, v)| {
+        k.eq_ignore_ascii_case("tag:timecode")
+            .then(|| v.to_string())
+    })
 }
 
 /// "8.5" or "00:00:08.500000000".
