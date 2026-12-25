@@ -120,6 +120,10 @@ fn rpu_stream() -> Vec<u8> {
 }
 
 fn hdr10plus_stream() -> Vec<u8> {
+    per_picture(INTRA, &hdr10plus_nal())
+}
+
+fn hdr10plus_nal() -> Vec<u8> {
     let meta = hdr10plus::metadata::Hdr10PlusMetadata {
         itu_t_t35_country_code: 0xB5,
         itu_t_t35_terminal_provider_code: 0x3C,
@@ -130,8 +134,7 @@ fn hdr10plus_stream() -> Vec<u8> {
         profile: "A".into(),
         ..Default::default()
     };
-    let nal = hdr10plus::hevc::encode_hdr10plus_nal(&meta, false).unwrap();
-    per_picture(INTRA, &nal)
+    hdr10plus::hevc::encode_hdr10plus_nal(&meta, false).unwrap()
 }
 
 fn fixture(name: &str, part: &str, bytes: &[u8]) {
@@ -379,6 +382,63 @@ impl Job {
 }
 
 // ── Replace mode ────────────────────────────────────────────────
+
+/// HDR10+ the probe did not see: further into the file than the probe read,
+/// or in a source it does not examine.
+#[test]
+fn replace_keeps_the_source_when_hdr10plus_is_found_after_the_probe() {
+    for (name, codec) in [("STUBSRC-late", "hevc"), ("STUBSRC-lateav1", "av1")] {
+        let mut j = job(name, Meta::Hdr10Plus, "replace", "libx264");
+        j.item.probe.has_hdr10plus = false;
+        j.item.probe.video_codec = codec.into();
+        let mut bytes = vec![b's'; 1000];
+        bytes.extend(hdr10plus_nal());
+        std::fs::write(&j.source, &bytes).unwrap();
+        assert_eq!(j.run(false), (0, 1), "{name}");
+        assert_eq!(std::fs::read(&j.source).unwrap(), bytes, "{name}");
+        assert_eq!(j.item.status, QueueItemStatus::NotConverted);
+        let warning = j.sink.warning();
+        assert!(warning.contains("HDR10+ cannot be kept"), "{warning}");
+    }
+}
+
+/// A source that cannot be read through may carry HDR10+.
+#[test]
+fn replace_keeps_the_source_when_the_hdr10plus_check_fails() {
+    let mut j = job("STUBSRC-unread", Meta::Hdr10Plus, "replace", "libx264");
+    j.item.probe.has_hdr10plus = false;
+    // A directory in the file's place: opening or reading it fails, as root too.
+    std::fs::remove_file(&j.source).unwrap();
+    std::fs::create_dir(&j.source).unwrap();
+    assert_eq!(j.run(false), (0, 1));
+    assert!(j.source.is_dir());
+    assert_eq!(j.item.status, QueueItemStatus::NotConverted);
+    let warning = j.sink.warning();
+    assert!(warning.contains("HDR10+ check failed"), "{warning}");
+    assert!(!root().join("STUBSRC-unread.args").exists(), "encoded");
+}
+
+/// A copy of VP9 can drop the HDR10+ its container holds beside the pictures.
+#[test]
+fn replace_keeps_the_source_of_a_vp9_copy_with_hdr10plus() {
+    let mut j = job("STUBSRC-vp9", Meta::Hdr10Plus, "replace", "hevc_nvenc");
+    j.item.probe.video_codec = "vp9".into();
+    j.item.probe.video_bitrate_mbps = 1.0;
+    j.item.probe.video_bitrate_bps = 1_000_000.0;
+    j.item.probe.audio_streams.clear();
+    j.assert_not_converted(false, "HDR10+ cannot be kept");
+}
+
+#[test]
+fn replace_still_converts_an_av1_file_without_hdr10plus() {
+    let mut j = job("STUBSRC-av1sdr", Meta::Hdr10Plus, "replace", "libx264");
+    j.item.probe.has_hdr10plus = false;
+    j.item.probe.video_codec = "av1".into();
+    j.item.probe.is_hdr = false;
+    j.item.probe.color_transfer = "bt709".into();
+    assert_eq!(j.run(false), (1, 0), "{:#?}", j.sink.logs.lock().unwrap());
+    assert_eq!(j.item.status, QueueItemStatus::Done);
+}
 
 #[test]
 fn replace_keeps_the_source_when_dolby_vision_packaging_fails() {
