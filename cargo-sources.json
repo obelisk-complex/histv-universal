@@ -2570,20 +2570,6 @@
   },
   {
     "type": "file",
-    "url": "https://static.crates.io/crates/serial_test/serial_test-3.5.0.crate",
-    "sha256": "699f4197115b8a7e7ff19c9a315a4bd6fffec26cc4626ef45ecaea389e081c6d",
-    "dest": "cargo/vendor",
-    "dest-filename": "serial_test-3.5.0.crate"
-  },
-  {
-    "type": "file",
-    "url": "https://static.crates.io/crates/serial_test_derive/serial_test_derive-3.5.0.crate",
-    "sha256": "94e153fc76e1c6a068703d6d29c508a0b15c061c4b7e43da59cc097bc342673c",
-    "dest": "cargo/vendor",
-    "dest-filename": "serial_test_derive-3.5.0.crate"
-  },
-  {
-    "type": "file",
     "url": "https://static.crates.io/crates/serialize-to-javascript/serialize-to-javascript-0.1.2.crate",
     "sha256": "04f3666a07a197cdb77cdf306c32be9b7f598d7060d50cfd4d5aa04bfd92f6c5",
     "dest": "cargo/vendor",

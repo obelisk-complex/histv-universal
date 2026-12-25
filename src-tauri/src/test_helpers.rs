@@ -364,3 +364,10 @@ pub fn make_queue_item_sized(
         probe,
     }
 }
+
+/// Held by a test that changes environment variables, which all tests in the
+/// process share.
+pub fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ENV.lock().unwrap_or_else(|e| e.into_inner())
+}

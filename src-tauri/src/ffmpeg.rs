@@ -987,15 +987,14 @@ fn resolve_binary(resource_dir: Option<&Path>, name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
     use std::fs;
 
     // ── app_data_bin_dir ────────────────────────────────────────
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial]
     fn test_app_data_bin_dir_xdg() {
+        let _env = crate::test_helpers::env_lock();
         let orig = std::env::var("XDG_DATA_HOME").ok();
         std::env::set_var("XDG_DATA_HOME", "/tmp/test-xdg-data");
         let result = app_data_bin_dir();
@@ -1012,8 +1011,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial]
     fn test_app_data_bin_dir_home_fallback() {
+        let _env = crate::test_helpers::env_lock();
         let orig_xdg = std::env::var("XDG_DATA_HOME").ok();
         let orig_home = std::env::var("HOME").ok();
         std::env::remove_var("XDG_DATA_HOME");
@@ -1037,8 +1036,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial]
     fn test_app_data_bin_dir_no_env() {
+        let _env = crate::test_helpers::env_lock();
         let orig_xdg = std::env::var("XDG_DATA_HOME").ok();
         let orig_home = std::env::var("HOME").ok();
         std::env::remove_var("XDG_DATA_HOME");
