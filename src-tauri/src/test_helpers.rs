@@ -302,6 +302,7 @@ pub fn synthetic_probe(
         has_hdr10plus: false,
         hdr10plus_profile: String::new(),
         video_rotation: 0,
+        orientation: Default::default(),
         video_fps: 23.976,
         subtitle_stream_count: 0,
         subtitle_codecs: Vec::new(),

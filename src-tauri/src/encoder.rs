@@ -746,6 +746,43 @@ static FFMPEG_CAPS: std::sync::RwLock<FfmpegCaps> = std::sync::RwLock::new(Ffmpe
     ffmpeg_major: None,
 });
 
+/// Why re-encoding cannot turn a picture with this orientation into pixels.
+fn cannot_turn(
+    orientation: crate::probe::Orientation,
+    ffmpeg_major: Option<u32>,
+) -> Option<&'static str> {
+    if !orientation.is_right_angled() {
+        Some("the source is rotated by an angle that would cut off the corners")
+    } else if orientation.is_mirrored() && ffmpeg_major.is_some_and(|m| m < 5) {
+        // Older releases rotate a mirrored picture and drop the mirroring.
+        Some("this ffmpeg cannot mirror the picture as the source asks")
+    } else {
+        None
+    }
+}
+
+/// Whether `output` shows its picture the way `source` does. A copied stream
+/// keeps the display matrix; a re-encode has turned the pixels instead, which
+/// exchanges the sides for a quarter turn. Sides within 64 pixels match, as a
+/// VAAPI header can differ from the picture by the padding.
+fn shows_as_source(
+    source: &crate::probe::ProbeResult,
+    output: crate::probe::VideoLayout,
+    copied: bool,
+) -> bool {
+    if copied {
+        return output.orientation == source.orientation;
+    }
+    let (w, h) = crate::probe::displayed_size(
+        source.video_width,
+        source.video_height,
+        source.video_rotation,
+    );
+    output.orientation.is_upright()
+        && output.width.abs_diff(w) < 64
+        && output.height.abs_diff(h) < 64
+}
+
 /// Major release number from `ffmpeg -version` output ("ffmpeg version
 /// n8.1.3 ..."), or from a bare version string. `None` for builds without a
 /// release number ("N-12345-g...", "git-...", "2024-05-01-git-...").
@@ -2757,6 +2794,8 @@ async fn handle_post_encode(
     // Skip for Copy decisions: the output is just a remux of the source, so
     // a "remux source instead" fallback would produce the same file again.
     let is_copy = matches!(decision, EncodeDecision::Copy);
+    // Whether the output's video is the source's own stream.
+    let mut copied = is_copy;
     if temp_output_file.exists() {
         let src_size = std::fs::metadata(item_full_path)
             .map(|m| m.len())
@@ -2795,6 +2834,7 @@ async fn handle_post_encode(
                 dst_size as f64 / 1_000_000.0, src_size as f64 / 1_000_000.0,
             ));
             write_log(log_writer, "  Output larger than source - remuxing");
+            copied = true;
             let _ = std::fs::remove_file(temp_output_file);
 
             // Remux with audio-strategy-aware stream mapping: use the same
@@ -2894,6 +2934,23 @@ async fn handle_post_encode(
                     src_size as f64 / 1_000_000.0,
                 ),
             );
+        }
+
+        let source_probe = &queue[idx].probe;
+        if !source_probe.orientation.is_upright() {
+            let shown = crate::probe::read_layout(temp_output_file)
+                .await
+                .is_some_and(|out| shows_as_source(source_probe, out, copied));
+            if !shown {
+                let msg = "  ERROR: Not converted, original kept: the output would not be \
+                           rotated or mirrored as the source is";
+                sink.log(msg);
+                write_log(log_writer, msg);
+                let _ = std::fs::remove_file(temp_output_file);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return false;
+            }
         }
 
         // Patch stale MKV stream statistics tags with the actual values.
@@ -3258,6 +3315,7 @@ async fn encode_single_file(
         &queue[idx].probe.hdr10plus_profile,
     );
 
+    let orientation = queue[idx].probe.orientation;
     let file_encoder = &resolved.encoder_name;
     let file_codec_family = &resolved.codec_family;
     // The RPU pipeline forces MP4 (MP4Box sets the DV flags); native DV
@@ -3881,6 +3939,17 @@ async fn encode_single_file(
         write_log(log_writer, &mode_desc);
     }
 
+    if !matches!(decision, EncodeDecision::Copy) && !orientation.is_upright() {
+        if let Some(why) = cannot_turn(orientation, ffmpeg_caps().ffmpeg_major) {
+            let msg = format!("  ERROR: Not encoded, original kept: {why}");
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::Failed;
+            sink.queue_item_updated(idx, "Failed");
+            return EncodeFileResult::Failed;
+        }
+    }
+
     // Native Dolby Vision: RPU coding plus the VBV that x265 requires.
     let is_copy_decision = matches!(decision, EncodeDecision::Copy);
     if is_dovi_native && !is_copy_decision {
@@ -4003,7 +4072,11 @@ async fn encode_single_file(
         // around high-contrast text: the flags force a VUI into the SPS that
         // triggers player tone mapping, creating edge overshoot on PQ content
         // that was previously displayed without mapping.
+        // ffmpeg neither turns frames decoded on the device nor keeps the
+        // display matrix for them.
+        let software_decode = !orientation.is_upright();
         let uses_vaapi_hwaccel_decode = is_vaapi_encoder(file_encoder)
+            && !software_decode
             && file_pix_fmt == "p010le"
             && tonemap_filter.is_none()
             && vaapi_device_decode_ok(file_encoder, ffmpeg_caps().hevc_metadata_size);
@@ -4073,6 +4146,8 @@ async fn encode_single_file(
             codec_family: target_codec,
             colour_metadata,
             vaapi_hevc_size: Some((out_w, out_h)),
+            software_decode,
+            mp4_drops_parameter_sets: ffmpeg_caps().ffmpeg_major.is_none_or(|m| m >= 8),
             bsf_has_size: ffmpeg_caps().hevc_metadata_size,
             dovi_in_output,
             dovi_p5: dovi_in_output && item_dovi_profile == Some(5),
@@ -4362,6 +4437,8 @@ async fn encode_single_file(
                     codec_family: target_codec,
                     colour_metadata: None, // SW encode propagates from input
                     vaapi_hevc_size: None, // SW encode doesn't need VAAPI crop fix
+                    software_decode: false,
+                    mp4_drops_parameter_sets: false,
                     bsf_has_size: false,
                     // Never native DV here: native routes are software already.
                     dovi_in_output: false,
@@ -5993,6 +6070,13 @@ struct FfmpegAssemblyParts<'a> {
     vaapi_hevc_size: Option<(u32, u32)>,
     /// ffmpeg's `hevc_metadata` has `width`/`height` (`FfmpegCaps`).
     bsf_has_size: bool,
+    /// Decode in software even where VAAPI could decode on the device.
+    software_decode: bool,
+    /// From ffmpeg 8 the MP4 `hvc1` tag drops the parameter sets from the
+    /// stream (unknown versions are new builds). The container's copy of
+    /// `hevc_vaapi`'s is not what the driver encoded with (AMD/Mesa), so the
+    /// picture would decode as garbage; `hev1` keeps them in the stream.
+    mp4_drops_parameter_sets: bool,
     /// The output stream carries Dolby Vision (native coding or a stream
     /// copy). MP4 then needs `-strict unofficial`, without which movenc
     /// drops the dvcC/dvvC record.
@@ -6073,7 +6157,8 @@ fn assemble_ffmpeg_args_for(
         parts.tonemap_filter.is_some(),
         render_node,
         os,
-        vaapi_device_decode_ok(encoder_name.unwrap_or(""), parts.bsf_has_size),
+        !parts.software_decode
+            && vaapi_device_decode_ok(encoder_name.unwrap_or(""), parts.bsf_has_size),
     );
     let size_fix = parts.vaapi_hevc_size.and_then(|(w, h)| {
         hevc_vaapi_size_fix(encoder_name.unwrap_or(""), w, h, parts.bsf_has_size)
@@ -6193,7 +6278,13 @@ fn assemble_ffmpeg_args_for(
         // hvc1 is de facto standard for universal hardware compatibility.
         // Only apply when the codec is actually HEVC to avoid tag mismatches.
         if parts.codec_family == "hevc" && !parts.keep_source_tag {
-            let tag = if parts.dovi_p5 { "dvh1" } else { "hvc1" };
+            let tag = if parts.dovi_p5 {
+                "dvh1"
+            } else if parts.mp4_drops_parameter_sets && encoder_name == Some("hevc_vaapi") {
+                "hev1"
+            } else {
+                "hvc1"
+            };
             args.extend(vec!["-tag:v".into(), tag.into()]);
         }
         if parts.dovi_in_output {
@@ -7990,6 +8081,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8019,6 +8112,8 @@ mod tests {
             codec_family: "h264",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8049,6 +8144,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8078,6 +8175,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8115,6 +8214,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8148,6 +8249,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8186,6 +8289,8 @@ mod tests {
             codec_family: "h264",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -8840,6 +8945,73 @@ mod tests {
     }
 
     #[test]
+    fn output_must_be_turned_as_the_source_is() {
+        use crate::probe::{Orientation, VideoLayout};
+        let source = crate::probe::ProbeResult {
+            video_width: 1920,
+            video_height: 1080,
+            video_rotation: 90,
+            orientation: Orientation([0, -1, 1, 0]),
+            ..Default::default()
+        };
+        let out = |width, height, orientation| VideoLayout {
+            width,
+            height,
+            orientation,
+        };
+        let upright = Orientation::default();
+        assert!(shows_as_source(&source, out(1080, 1920, upright), false));
+        assert!(shows_as_source(&source, out(1088, 1920, upright), false));
+        // The matrix was dropped with the pixels unturned.
+        assert!(!shows_as_source(&source, out(1920, 1080, upright), false));
+        assert!(!shows_as_source(&source, out(1920, 1080, upright), true));
+        // A copy keeps the matrix; a re-encode that kept it turns twice.
+        assert!(shows_as_source(
+            &source,
+            out(1920, 1080, source.orientation),
+            true
+        ));
+        assert!(!shows_as_source(
+            &source,
+            out(1080, 1920, source.orientation),
+            false
+        ));
+    }
+
+    #[test]
+    fn pictures_ffmpeg_cannot_turn_are_not_encoded() {
+        use crate::probe::Orientation;
+        let mirrored = Orientation([-1, 0, 0, 1]);
+        assert!(cannot_turn(mirrored, Some(4)).is_some());
+        assert!(cannot_turn(mirrored, Some(6)).is_none());
+        assert!(cannot_turn(Orientation([0, -1, 1, 0]), Some(4)).is_none());
+        assert!(cannot_turn(Orientation([1, -1, 1, 1]), Some(8)).is_some());
+    }
+
+    /// Only `hevc_vaapi` in MP4 moves to `hev1`, and only where `hvc1` would
+    /// drop its parameter sets.
+    #[test]
+    fn hevc_vaapi_mp4_keeps_parameter_sets_in_the_stream() {
+        let tag = |encoder: &'static str, drops: bool| {
+            let video_args = ["-c:v", encoder];
+            let args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                input_path: "in.mkv",
+                output_path: "out.mp4",
+                video_args: &video_args,
+                pix_fmt: "yuv420p",
+                codec_family: "hevc",
+                mp4_drops_parameter_sets: drops,
+                ..Default::default()
+            });
+            let at = args.iter().position(|a| a == "-tag:v").expect("tag");
+            args[at + 1].clone()
+        };
+        assert_eq!(tag("hevc_vaapi", true), "hev1");
+        assert_eq!(tag("hevc_vaapi", false), "hvc1");
+        assert_eq!(tag("libx265", true), "hvc1");
+    }
+
+    #[test]
     fn parse_bsf_help_has_size() {
         let new = "  -crop_bottom       <int>        ...V....B.. Set bottom border crop offset (from -1 to 16888) (default -1)\n  -width             <int>        ...V....B.. Set width after crop (from -1 to 16888) (default -1)\n  -height            <int>        ...V....B.. Set height after crop (from -1 to 16888) (default -1)\n";
         assert!(bsf_help_has_size(new));
@@ -9010,6 +9182,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9056,6 +9230,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9103,6 +9279,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9149,6 +9327,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9192,6 +9372,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9235,6 +9417,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9268,6 +9452,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9307,6 +9493,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9356,6 +9544,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9407,6 +9597,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: true,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9475,6 +9667,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9516,6 +9710,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9561,6 +9757,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9610,6 +9808,8 @@ mod tests {
                 range: "tv",
             }),
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9656,6 +9856,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9703,6 +9905,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9736,6 +9940,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: Some((1920, 1080)),
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: true,
             dovi_in_output: false,
             dovi_p5: false,
@@ -9821,6 +10027,8 @@ mod tests {
             codec_family: "hevc",
             colour_metadata: None,
             vaapi_hevc_size: None,
+            software_decode: false,
+            mp4_drops_parameter_sets: false,
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
