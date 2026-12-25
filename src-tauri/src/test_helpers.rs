@@ -307,6 +307,7 @@ pub fn synthetic_probe(
         video_fps: 23.976,
         subtitle_stream_count: 0,
         subtitle_codecs: Vec::new(),
+        x265_refuses_dovi: false,
     }
 }
 

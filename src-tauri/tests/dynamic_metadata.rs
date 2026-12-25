@@ -282,6 +282,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
             video_fps: 25.0,
             subtitle_stream_count: 0,
             subtitle_codecs: Vec::new(),
+            x265_refuses_dovi: false,
         },
     };
     let family = if encoder == "libx264" { "h264" } else { "hevc" };
