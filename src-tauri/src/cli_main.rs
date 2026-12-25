@@ -1115,9 +1115,20 @@ fn resolve_encoder(args: &cli::CliArgs, video_encoders: &[EncoderInfo]) -> Strin
         }
     };
 
-    video_encoders
-        .iter()
-        .find(|e| e.codec_family == target_family)
+    // Precision mode is software only.
+    if args.precision_mode {
+        return encoder::software_fallback(target_family).to_string();
+    }
+
+    // Hardware first: the list has the software encoders ahead of it.
+    let in_family = || {
+        video_encoders
+            .iter()
+            .filter(|e| e.codec_family == target_family)
+    };
+    in_family()
+        .find(|e| e.is_hardware)
+        .or_else(|| in_family().next())
         .map(|e| e.name.clone())
         .unwrap_or_else(|| encoder::software_fallback(target_family).to_string())
 }
@@ -1697,6 +1708,21 @@ mod tests {
             result.contains("hevc") || result.contains("x265") || result.contains("265"),
             "Expected HEVC encoder, got: {result}"
         );
+    }
+
+    #[test]
+    fn test_resolve_encoder_auto_prefers_hardware() {
+        let mut encoders = default_encoders();
+        encoders.push(EncoderInfo {
+            name: "hevc_nvenc".to_string(),
+            codec_family: "hevc".to_string(),
+            is_hardware: true,
+            pads_sizes: false,
+        });
+        let args = cli::CliArgs::parse_from(["histv-cli", "a.mkv"]);
+        assert_eq!(resolve_encoder(&args, &encoders), "hevc_nvenc");
+        let args = cli::CliArgs::parse_from(["histv-cli", "--precision", "a.mkv"]);
+        assert_eq!(resolve_encoder(&args, &encoders), "libx265");
     }
 
     #[test]
