@@ -626,17 +626,7 @@ mod gui_commands {
         }
 
         // Reset batch state and set running
-        {
-            let mut b = state_arc.batch.lock().await;
-            b.running = true;
-            b.cancel_current = false;
-            b.cancel_all = false;
-            b.paused = false;
-            b.overwrite_always = overwrite;
-            b.hw_fallback_offered = false;
-            b.overwrite_response = None;
-            b.fallback_response = None;
-        }
+        state_arc.batch.lock().await.start(overwrite)?;
 
         // Clone only the pending items for the encoding loop.
         // Previously the entire queue was cloned; now we build a compact
@@ -726,6 +716,12 @@ mod gui_commands {
                     }
                 }
             }
+
+            // Read before `running` is released: the next batch resets it.
+            let cancelled = was_cancelled || batch_ctrl.should_cancel_all();
+            // Released before the event that makes the frontend start a batch
+            // for files added during this one.
+            state_for_task.batch.lock().await.running = false;
             let _ = app_for_task.emit("queue-sync-complete", ());
 
             // GUI-specific post-batch actions
@@ -737,15 +733,8 @@ mod gui_commands {
                 ));
             }
 
-            let cancelled = was_cancelled || batch_ctrl.should_cancel_all();
             if encoder::post_batch_wanted(&post_action, cancelled) {
                 mapping_sink.post_batch(&post_action, post_countdown);
-            }
-
-            // Mark batch as finished
-            {
-                let mut b = state_for_task.batch.lock().await;
-                b.running = false;
             }
         });
         if let Ok(mut slot) = state_arc.batch_task.lock() {
