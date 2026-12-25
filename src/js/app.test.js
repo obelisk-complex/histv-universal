@@ -442,3 +442,17 @@ describe('Checking an output against its original', () => {
     assert.equal(app.$('#live-status').textContent, "Checking the original's picture");
   });
 });
+
+describe('Tauri plugins', () => {
+  it('each one the page calls is loaded and granted', () => {
+    const read = p => fs.readFileSync(path.join(__dirname, '../../src-tauri', p), 'utf8');
+    const page = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+    const { permissions } = JSON.parse(read('capabilities/default.json'));
+    const used = new Set([...page.matchAll(/plugin:([a-z-]+)\|/g)].map(m => m[1]));
+    assert.ok(used.size > 0);
+    for (const name of used) {
+      assert.ok(read('src/lib.rs').includes(`tauri_plugin_${name.replaceAll('-', '_')}::init()`), name);
+      assert.ok(permissions.some(p => p.startsWith(`${name}:`)), name);
+    }
+  });
+});
