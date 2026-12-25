@@ -365,6 +365,34 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         return Err("No video stream found".to_string());
     }
 
+    // HDR10+ is per-frame side data, which -show_streams never reports.
+    // Read the first frame of PQ HEVC sources to find it.
+    if !has_hdr10plus && video_codec == "hevc" && color_transfer == "smpte2084" {
+        let mut cmd = ffmpeg::ffprobe_command();
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+#1",
+            // Not -show_entries: ffprobe 4.4 has no frame_side_data section.
+            "-show_frames",
+            "-of",
+            "json",
+            file_path,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+        // Decodes one frame; the limit guards against a stuck decoder.
+        let frame_json =
+            crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(30))
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+        has_hdr10plus = frames_json_has_hdr10plus(&frame_json);
+    }
+
     let video_bitrate_mbps = video_bitrate_bps / 1_000_000.0;
 
     Ok(ProbeResult {
@@ -382,6 +410,23 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         has_hdr10plus,
         video_fps,
         subtitle_stream_count,
+    })
+}
+
+/// Whether any frame in ffprobe `-show_frames -of json`
+/// output carries HDR10+ (SMPTE ST 2094-40) side data.
+fn frames_json_has_hdr10plus(json: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    v["frames"].as_array().into_iter().flatten().any(|f| {
+        f["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|sd| {
+                sd["side_data_type"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("SMPTE2094-40") || t.contains("HDR10+"))
+            })
     })
 }
 
