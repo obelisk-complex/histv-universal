@@ -134,6 +134,8 @@ struct Stream {
     tag: String,
     timecode: Option<String>,
     declared: Option<f64>,
+    /// Where the header says the track starts.
+    start_time: Option<f64>,
     first: Option<f64>,
     end: f64,
 }
@@ -220,6 +222,7 @@ impl Scan {
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
+                stream.start_time = field("start_time").and_then(seconds);
             }
             "chapter" => self.chapters += 1,
             "format" => {
@@ -284,14 +287,15 @@ impl Scan {
         let tracks = self.media().filter_map(|s| s.declared).reduce(f64::max);
         let mut file = self.declared;
         // ffprobe 4.4 gives where an MP4 that starts late ends, not how long
-        // it is: its duration is then the start plus the longest track.
-        if let (Some(end), Some(longest)) = (file, tracks) {
-            let length = end - self.start_time;
-            if self.format.contains("mp4")
-                && self.start_time > 0.0
-                && (length - longest).abs() < 0.05
+        // it is: its duration is then where the last track ends. Left alone
+        // unless every track says where that is.
+        let last_end = self.media().try_fold(0.0, |last: f64, s| {
+            Some(last.max(s.start_time? + s.declared?))
+        });
+        if let (Some(end), Some(last_end)) = (file, last_end) {
+            if self.format.contains("mp4") && self.start_time > 0.0 && (end - last_end).abs() < 0.05
             {
-                file = Some(length);
+                file = Some(end - self.start_time);
             }
         }
         tracks.into_iter().chain(file).reduce(f64::max)
@@ -406,7 +410,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,codec_tag_string,channels,duration\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,codec_tag_string,channels,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time\
              :format_tags=timecode:chapter=id",
@@ -589,12 +593,26 @@ mod tests {
         let file = |end: f64| {
             scan(&[
                 &format!("packet|stream_index=0|pts_time=10.0|duration_time={}", end - 10.0),
-                "stream|index=0|codec_type=video|duration=6.000000",
+                "stream|index=0|codec_type=video|start_time=10.000000|duration=6.000000",
                 "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|start_time=10.000000|duration=16.000000",
             ])
         };
         assert!(file(16.0).reaches_declared_length().is_ok());
         assert!(file(13.0).reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn a_true_mp4_length_is_not_reduced() {
+        // Audio at 10 to 16 s, video at 20 to 26 s but cut at 21.5: sixteen
+        // seconds is the length, and also the start plus the longest track.
+        let file = scan(&[
+            "packet|stream_index=0|pts_time=20.0|duration_time=1.5",
+            "packet|stream_index=1|pts_time=9.976|duration_time=6.024",
+            "stream|index=0|codec_type=video|start_time=20.000000|duration=6.000000",
+            "stream|index=1|codec_type=audio|start_time=9.976000|duration=6.024000",
+            "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|start_time=9.976000|duration=16.024000",
+        ]);
+        assert!(file.reaches_declared_length().is_err());
     }
 
     #[test]
