@@ -145,7 +145,7 @@ jobs:
           bash tools/ffmpeg/verify.sh ffmpeg-bin "$PLATFORM"
 
       - name: Install Rust ${{ env.RUST_VERSION }}
-        uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ inputs.target }}
