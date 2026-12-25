@@ -4,10 +4,144 @@ use crate::events::EventSink;
 use crate::ffmpeg;
 use crate::queue::AudioStreamInfo;
 
+/// How a video stream asks to be shown: the signs of the 2x2 part of its
+/// display matrix, `[a, b, c, d]`, with x' = ax + cy and y' = bx + dy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Orientation(pub [i8; 4]);
+
+impl Default for Orientation {
+    fn default() -> Self {
+        Self([1, 0, 0, 1])
+    }
+}
+
+impl Orientation {
+    pub fn is_upright(self) -> bool {
+        self == Self::default()
+    }
+
+    /// The picture is shown with its width and height exchanged.
+    pub fn swaps_axes(self) -> bool {
+        let [a, _, _, d] = self.0;
+        a == 0 && d == 0
+    }
+
+    pub fn is_mirrored(self) -> bool {
+        let [a, b, c, d] = self.0;
+        a * d - b * c < 0
+    }
+
+    /// Turned by a multiple of 90 degrees, mirrored or not.
+    pub fn is_right_angled(self) -> bool {
+        let [a, b, c, d] = self.0;
+        (b == 0 && c == 0) || (a == 0 && d == 0)
+    }
+
+    /// The display matrix of one ffprobe `-of json` stream; upright without
+    /// one.
+    fn from_stream(stream: &serde_json::Value) -> Self {
+        stream["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|sd| Self::parse(sd["displaymatrix"].as_str()?))
+            .unwrap_or_default()
+    }
+
+    /// ffprobe prints the matrix as three "offset: x y z" rows.
+    fn parse(dump: &str) -> Option<Self> {
+        let mut rows = dump.lines().filter_map(|line| {
+            let mut values = line.split_once(':')?.1.split_whitespace();
+            let mut next = || Some(values.next()?.parse::<i64>().ok()?.signum() as i8);
+            Some([next()?, next()?])
+        });
+        let ([a, b], [c, d]) = (rows.next()?, rows.next()?);
+        Some(Self([a, b, c, d]))
+    }
+}
+
+/// The stored size of a video stream and how it is to be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoLayout {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: Orientation,
+}
+
+/// Run ffprobe on the first video stream of `path` and return the first entry
+/// of the JSON list `key`.
+async fn first_video_entry(
+    path: &std::path::Path,
+    extra: &[&str],
+    key: &str,
+) -> Option<serde_json::Value> {
+    let mut cmd = ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "v:0", "-of", "json"])
+        .args(extra)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(60)).await?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    json[key].get(0).cloned()
+}
+
+fn size_of(entry: &serde_json::Value) -> Option<(u32, u32)> {
+    let side = |key: &str| u32::try_from(entry[key].as_u64()?).ok();
+    Some((side("width")?, side("height")?))
+}
+
+/// The layout `path`'s header declares.
+pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
+    let stream = first_video_entry(path, &["-show_streams"], "streams").await?;
+    let (width, height) = size_of(&stream)?;
+    Some(VideoLayout {
+        width,
+        height,
+        orientation: Orientation::from_stream(&stream),
+    })
+}
+
+/// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
+/// 4:2:0. `false` when that cannot be read.
+pub fn is_compat_video(path: &std::path::Path) -> bool {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    let output = cmd
+        .as_std_mut()
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args([
+            "-show_entries",
+            "stream=codec_name,pix_fmt",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output();
+    output.is_ok_and(|o| shows_compat_video(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// ffprobe's "codec,pix_fmt". A transport stream lists the track once more
+/// under its programme, and a rotated one can leave a comma at the end.
+fn shows_compat_video(shown: &str) -> bool {
+    let line = shown.lines().find(|l| !l.is_empty()).unwrap_or_default();
+    let mut fields = line.trim().split(',');
+    fields.next() == Some("h264") && matches!(fields.next(), Some("yuv420p" | "yuvj420p"))
+}
+
+/// The size of `path`'s first decoded picture, which can differ from the size
+/// its header declares.
+pub async fn decoded_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let args = ["-read_intervals", "%+#1", "-show_frames"];
+    size_of(&first_video_entry(path, &args, "frames").await?)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
     pub video_codec: String,
+    #[serde(default)]
+    pub pix_fmt: String,
     pub video_width: u32,
     pub video_height: u32,
     pub video_bitrate_bps: f64,
@@ -21,6 +155,59 @@ pub struct ProbeResult {
     pub has_hdr10plus: bool,
     pub video_fps: f64,
     pub subtitle_stream_count: u32,
+    #[serde(default)]
+    pub orientation: Orientation,
+}
+
+/// The start of an HDR10+ (SMPTE ST 2094-40) ITU-T T.35 message: country,
+/// provider, provider-oriented code and application identifier. HEVC SEIs,
+/// AV1 metadata OBUs and Matroska block additions all carry these bytes as
+/// they are (no zero pair, so no emulation prevention byte among them).
+const HDR10PLUS_T35: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
+
+/// How far into a file the queue probe looks for HDR10+. The encode reads the
+/// whole file, so this only decides what the queue shows beforehand.
+const HDR10PLUS_PROBE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read `path`, up to `limit` bytes, for HDR10+ metadata anywhere in it.
+/// `Ok(None)` when `stop` asked for the read to end.
+///
+/// The file's own bytes are searched, so no codec or ffmpeg version is
+/// needed. A compressed video track (Matroska zlib) hides the bytes.
+pub async fn scan_for_hdr10plus(
+    path: &std::path::Path,
+    limit: Option<u64>,
+    stop: impl Fn() -> bool,
+) -> std::io::Result<Option<bool>> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path)
+        .await?
+        .take(limit.unwrap_or(u64::MAX));
+    // The last bytes of each read are kept for a match across the boundary.
+    const KEEP: usize = HDR10PLUS_T35.len() - 1;
+    let mut buf = vec![0u8; KEEP + 4 * 1024 * 1024];
+    let mut held = 0;
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        let n = file.read(&mut buf[held..]).await?;
+        if n == 0 {
+            return Ok(Some(false));
+        }
+        let end = held + n;
+        if has_hdr10plus_bytes(&buf[..end]) {
+            return Ok(Some(true));
+        }
+        held = end.min(KEEP);
+        buf.copy_within(end - held..end, 0);
+    }
+}
+
+fn has_hdr10plus_bytes(data: &[u8]) -> bool {
+    data.iter()
+        .enumerate()
+        .any(|(i, &b)| b == HDR10PLUS_T35[0] && data[i..].starts_with(&HDR10PLUS_T35))
 }
 
 /// Run ffprobe with the given arguments and return trimmed stdout.
@@ -89,6 +276,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
             };
             return Ok(ProbeResult {
                 video_codec: "webp".to_string(),
+                pix_fmt: String::new(),
                 video_width: info.width,
                 video_height: info.height,
                 video_bitrate_bps: bitrate_bps,
@@ -106,6 +294,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                     30.0
                 },
                 subtitle_stream_count: 0,
+                orientation: Orientation::default(),
             });
         }
         // Fall through to normal probe if RIFF parse fails
@@ -134,6 +323,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     // ── Single-pass stream extraction (#9) ──
     // Extract both video and audio stream info in one iteration.
     let mut video_codec = String::new();
+    let mut pix_fmt = String::new();
     let mut video_width: u32 = 0;
     let mut video_height: u32 = 0;
     let mut stream_bitrate: Option<f64> = None;
@@ -148,6 +338,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     let mut has_hdr10plus = false;
     let mut video_fps: f64 = 0.0;
     let mut subtitle_stream_count: u32 = 0;
+    let mut orientation = Orientation::default();
 
     if let Some(streams_arr) = streams {
         for s in streams_arr {
@@ -178,7 +369,9 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                         }
                     }
                 }
+                orientation = Orientation::from_stream(s);
                 video_codec = s["codec_name"].as_str().unwrap_or("").to_string();
+                pix_fmt = s["pix_fmt"].as_str().unwrap_or("").to_string();
                 video_width = s["width"].as_u64().unwrap_or(0) as u32;
                 video_height = s["height"].as_u64().unwrap_or(0) as u32;
 
@@ -365,10 +558,54 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         return Err("No video stream found".to_string());
     }
 
+    // HDR10+ is per-frame side data, which -show_streams never reports.
+    // Read the first frame of PQ HEVC sources to find it.
+    if !has_hdr10plus && video_codec == "hevc" && color_transfer == "smpte2084" {
+        let mut cmd = ffmpeg::ffprobe_command();
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+#1",
+            // Not -show_entries: ffprobe 4.4 has no frame_side_data section.
+            "-show_frames",
+            "-of",
+            "json",
+            file_path,
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+        // Decodes one frame; the limit guards against a stuck decoder.
+        let frame_json =
+            crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(30))
+                .await
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+        has_hdr10plus = frames_json_has_hdr10plus(&frame_json);
+    }
+
+    // HDR10+ can start after the first picture, and ffprobe reports it for
+    // HEVC only here. A failed read is left to the encode, which reads again.
+    if !has_hdr10plus
+        && matches!(video_codec.as_str(), "hevc" | "av1" | "vp9")
+        && color_transfer == "smpte2084"
+    {
+        let found = scan_for_hdr10plus(
+            std::path::Path::new(file_path),
+            Some(HDR10PLUS_PROBE_BYTES),
+            || false,
+        )
+        .await;
+        has_hdr10plus = matches!(found, Ok(Some(true)));
+    }
+
     let video_bitrate_mbps = video_bitrate_bps / 1_000_000.0;
 
     Ok(ProbeResult {
         video_codec,
+        pix_fmt,
         video_width,
         video_height,
         video_bitrate_bps,
@@ -382,6 +619,24 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         has_hdr10plus,
         video_fps,
         subtitle_stream_count,
+        orientation,
+    })
+}
+
+/// Whether any frame in ffprobe `-show_frames -of json`
+/// output carries HDR10+ (SMPTE ST 2094-40) side data.
+fn frames_json_has_hdr10plus(json: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    v["frames"].as_array().into_iter().flatten().any(|f| {
+        f["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|sd| {
+                sd["side_data_type"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("SMPTE2094-40") || t.contains("HDR10+"))
+            })
     })
 }
 
@@ -649,5 +904,91 @@ mod tests {
     #[test]
     fn test_parse_numeric_negative_returns_none() {
         assert!(parse_numeric("-100").is_none());
+    }
+
+    // ── scan_for_hdr10plus ────────────────────────────────────────
+
+    async fn scan(bytes: &[u8], limit: Option<u64>) -> Option<bool> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, bytes).unwrap();
+        scan_for_hdr10plus(&path, limit, || false).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn scan_finds_hdr10plus_anywhere_in_the_file() {
+        // Across the 4 MiB read boundary, and at the very end.
+        for at in [0, 4 * 1024 * 1024 - 3, 4 * 1024 * 1024 + 2, 9_000_000] {
+            let mut bytes = vec![0xB5u8; at];
+            bytes.extend(HDR10PLUS_T35);
+            assert_eq!(scan(&bytes, None).await, Some(true), "at {at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_reports_none_and_stops_at_the_limit() {
+        let mut bytes = vec![0u8; 100];
+        // Every byte but the application identifier.
+        bytes.extend([0xB5, 0x00, 0x3C, 0x00, 0x01, 0x05]);
+        assert_eq!(scan(&bytes, None).await, Some(false));
+        bytes.extend(HDR10PLUS_T35);
+        assert_eq!(scan(&bytes, Some(111)).await, Some(false));
+        assert_eq!(scan(&bytes, Some(112)).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn scan_errors_and_stops_are_not_a_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(scan_for_hdr10plus(&missing, None, || false).await.is_err());
+        assert!(scan_for_hdr10plus(dir.path(), None, || false)
+            .await
+            .is_err());
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            scan_for_hdr10plus(&file, None, || true).await.unwrap(),
+            None
+        );
+    }
+
+    /// ffprobe 4.4 to 8 print the display matrix this way.
+    #[test]
+    fn orientation_is_read_from_the_display_matrix() {
+        let stream = |dump: &str| {
+            Orientation::from_stream(&serde_json::json!({
+                "side_data_list": [{ "displaymatrix": dump }]
+            }))
+        };
+        let quarter = "\n00000000:            0      -65536           0\n\
+                       00000001:        65536           0           0\n\
+                       00000002:            0    70778880  1073741824\n";
+        assert_eq!(stream(quarter), Orientation([0, -1, 1, 0]));
+        assert!(stream(quarter).swaps_axes());
+        assert!(!stream(quarter).is_mirrored());
+        let mirrored = "\n00000000:       -65536           0           0\n\
+                        00000001:            0       65536           0\n";
+        assert_eq!(stream(mirrored), Orientation([-1, 0, 0, 1]));
+        assert!(stream(mirrored).is_mirrored());
+        assert!(Orientation::from_stream(&serde_json::json!({})).is_upright());
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::shows_compat_video;
+
+    #[test]
+    fn compatible_video_however_ffprobe_lists_it() {
+        for shown in [
+            "h264,yuv420p\n",
+            "h264,yuv420p,\n",
+            "h264,yuvj420p\n\nh264,yuvj420p\n",
+        ] {
+            assert!(shows_compat_video(shown), "{shown:?}");
+        }
+        for shown in ["", "hevc,yuv420p\n", "h264,yuv420p10le,\n"] {
+            assert!(!shows_compat_video(shown), "{shown:?}");
+        }
     }
 }

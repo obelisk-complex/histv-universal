@@ -204,41 +204,27 @@ impl MountCache {
 
     #[cfg(target_os = "windows")]
     fn mount_info_windows(&mut self, path: &Path) -> Option<MountInfo> {
-        let path_str = path.to_string_lossy();
-
-        // std::fs::canonicalize on Windows produces \\?\ extended-length
-        // path prefixes (e.g. \\?\F:\...). Strip this before checking
-        // for UNC paths, otherwise every local drive looks like a UNC share.
-        let clean_str = if path_str.starts_with("\\\\?\\") {
-            &path_str[4..]
-        } else {
-            &path_str
-        };
-
         // UNC paths are always remote (\\server\share\...)
-        if clean_str.starts_with("\\\\") {
-            return Some(MountInfo {
-                mount_point: PathBuf::from(
-                    clean_str.split('\\').take(4).collect::<Vec<_>>().join("\\"),
-                ),
-                fs_type: "UNC".to_string(),
-                is_remote: true,
-            });
-        }
-
-        // Drive letter paths: check GetDriveTypeW
-        let drive_letter = clean_str.chars().next()?;
-        if !drive_letter.is_ascii_alphabetic() {
-            return None;
-        }
+        let drive_letter = match windows_root(&path.to_string_lossy()) {
+            WindowsRoot::Unc(share) => {
+                return Some(MountInfo {
+                    mount_point: PathBuf::from(share),
+                    fs_type: "UNC".to_string(),
+                    is_remote: true,
+                });
+            }
+            // Drive letter paths: check GetDriveTypeW
+            WindowsRoot::Drive(letter) => letter,
+            WindowsRoot::Other => return None,
+        };
 
         let is_remote = self
             .drive_cache
-            .entry(drive_letter.to_ascii_uppercase())
+            .entry(drive_letter)
             .or_insert_with(|| check_drive_type_windows(drive_letter));
 
         Some(MountInfo {
-            mount_point: PathBuf::from(format!("{}:\\", drive_letter.to_ascii_uppercase())),
+            mount_point: PathBuf::from(format!("{drive_letter}:\\")),
             fs_type: if *is_remote {
                 "network".to_string()
             } else {
@@ -246,6 +232,37 @@ impl MountCache {
             },
             is_remote: *is_remote,
         })
+    }
+}
+
+// ── Windows path classification ────────────────────────────────
+
+/// What a Windows path, plain or canonicalised, points into.
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsRoot {
+    /// A UNC share, as `\\server\share`.
+    Unc(String),
+    Drive(char),
+    Other,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_root(path: &str) -> WindowsRoot {
+    let path = path.replace('/', r"\");
+    // `canonicalize` spells a share `\\?\UNC\server\share` and a drive `\\?\F:`.
+    let clean = match path.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.strip_prefix(r"\\?\").unwrap_or(&path).to_string(),
+    };
+    if clean.starts_with(r"\\") && !clean.starts_with(r"\\.\") {
+        return WindowsRoot::Unc(clean.split('\\').take(4).collect::<Vec<_>>().join(r"\"));
+    }
+    match clean.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            WindowsRoot::Drive(drive.to_ascii_uppercase() as char)
+        }
+        _ => WindowsRoot::Other,
     }
 }
 
@@ -665,6 +682,20 @@ mod tests {
             cache.dir_canon_cache.contains_key(Path::new("/tmp")),
             "dir_canon_cache should have an entry for /tmp"
         );
+    }
+
+    #[test]
+    fn windows_root_sees_shares_and_drives_in_every_spelling() {
+        let unc = || WindowsRoot::Unc(r"\\nas\media".to_string());
+        // `canonicalize` returns the first form for a share or mapped drive.
+        assert_eq!(windows_root(r"\\?\UNC\nas\media\a.mkv"), unc());
+        assert_eq!(windows_root(r"\\nas\media\a.mkv"), unc());
+        assert_eq!(windows_root("//nas/media/a.mkv"), unc());
+        assert_eq!(windows_root(r"\\?\F:\a.mkv"), WindowsRoot::Drive('F'));
+        assert_eq!(windows_root("f:/a.mkv"), WindowsRoot::Drive('F'));
+        // A relative path is not the drive named by its first letter.
+        assert_eq!(windows_root(r"videos\a.mkv"), WindowsRoot::Other);
+        assert_eq!(windows_root(r"\\?\Volume{1234}\a.mkv"), WindowsRoot::Other);
     }
 
     // ── Property-based tests ─────────────────────────────────────

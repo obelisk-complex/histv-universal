@@ -123,3 +123,46 @@ async fn stage_file_drop_cleans_up() {
         "Drop guard should clean up staged file"
     );
 }
+
+/// Closing the window drops the task that is staging, part way through a copy.
+#[tokio::test]
+async fn a_staging_copy_that_is_dropped_part_way_leaves_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("big.mkv");
+    let len = 1u64 << 30;
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    let staging_dir = tmp.path().join("staging");
+
+    let task = {
+        let (source, staging_dir) = (source.clone(), staging_dir.clone());
+        tokio::spawn(async move {
+            let _ctx =
+                histv_lib::staging::StagingContext::stage_file(&source, &staging_dir, 0, &NoopSink)
+                    .await;
+            std::future::pending::<()>().await;
+        })
+    };
+    let staged = || {
+        let dir = std::fs::read_dir(&staging_dir).ok()?.next()?.ok()?;
+        let file = std::fs::read_dir(dir.path()).ok()?.next()?.ok()?;
+        Some(file.metadata().ok()?.len())
+    };
+    while staged().is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    assert!(
+        staged().unwrap() < len,
+        "the copy finished before the abort"
+    );
+    task.abort();
+    let _ = task.await;
+
+    let left: Vec<_> = std::fs::read_dir(&staging_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

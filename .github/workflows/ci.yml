@@ -29,6 +29,9 @@ jobs:
         with:
           fetch-depth: 1 # build/test needs only the tip commit, not full history
 
+      - name: Check ffmpeg pins agree
+        run: bash tools/ffmpeg/check-pins.sh
+
       - name: Install Rust ${{ env.RUST_VERSION }}
         uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
         with:
@@ -82,7 +85,7 @@ jobs:
       - name: Frontend JS tests
         run: node --test src/js/lib.test.js
 
-  # Cross-platform cargo check (compilation only, no tests)
+  # Cross-platform compile check and tests
   check-platforms:
     strategy:
       fail-fast: false
@@ -90,10 +93,19 @@ jobs:
         include:
           - os: macos-15
             features: "dovi,cli"
+            ffmpeg_asset: histv-ffmpeg-macos-arm64.zip
+            ffmpeg_sha: 6e8d74820cefbbc3b997cb972b13f1dbca9b60da013b2e80a899d249c7e9f80e
           - os: windows-2022
             features: "dovi,cli"
+            ffmpeg_asset: histv-ffmpeg-windows-x64.zip
+            ffmpeg_sha: 32f0ef2378efb7db546cd76e9b7d32de3175b6df0af0b84fe1ac713a477edb94
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
+      # Tests compare checked-in text files byte for byte.
+      - name: Keep LF line endings
+        run: git config --global core.autocrlf false
+
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -115,6 +127,38 @@ jobs:
       - name: Cargo check (all targets)
         working-directory: src-tauri
         run: cargo check --features ${{ matrix.features }} --all-targets
+
+      # The release pipeline builds the CLI with this feature set.
+      - name: Cargo check (CLI-only, release feature set)
+        working-directory: src-tauri
+        run: cargo check --no-default-features --features cli --lib --bin histv-cli
+
+      # A pinned HISTV build of ffmpeg, used here by the tests only.
+      - name: Put ffmpeg on PATH for the tests
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o ffmpeg.zip \
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/ffmpeg-n8.1.3-histv.2/${{ matrix.ffmpeg_asset }}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | sha256sum -c -
+          else
+            echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | shasum -a 256 -c -
+          fi
+          # Windows runners have no unzip.
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x ffmpeg.zip -o"$RUNNER_TEMP/ffmpeg" -y
+          else
+            unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
+          fi
+          chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+
+      # Without the GUI feature, which the check above has compiled: less to
+      # build, and on Windows a test binary linking Tauri lacks the manifest
+      # it needs to start.
+      - name: Run tests (library, integration, CLI binary)
+        working-directory: src-tauri
+        run: cargo test --no-default-features --features cli,dovi,downloader --no-fail-fast
 
   # Scan the locked dependency tree for known RustSec advisories. Runs in
   # parallel with the test/check jobs so it doesn't add to the critical path.

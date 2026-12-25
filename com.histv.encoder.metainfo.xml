@@ -99,6 +99,25 @@
   </content_rating>
 
   <releases>
+    <release version="2.6.1" date="2026-12-24">
+      <description>
+        <p>This release fixes ways you could lose video files. If you used 2.6.0 or earlier, check any that apply to you.</p>
+        <p>You could lose an original: when the output folder was the folder holding your files, it could be written over or deleted. When a second hardware encode failed quickly in one batch, Replace mode could swap your original for a partial file, and delete-source could remove it. A failed Dolby Vision packaging step could leave an empty or partial file in place of the finished encode.</p>
+        <p>Command line: flags typed after a file name were read as more file names, so --dry-run encoded your files and options such as -o and --output-mode were ignored. A file name that begins with "-" now needs -- before it.</p>
+        <p>--dry-run no longer changes your files. Before, it rewrote the statistics tags in MKV files, including with --repair-tags and --deep-repair. Adding an MKV to the queue no longer rewrites them either.</p>
+        <p>Network shares: in Replace mode, two files with the same name in different folders could leave one holding the other's video. With the output on a share, a file that could not be copied for encoding could be deleted by delete-source without its encode being delivered, a failed copy back was reported as done and the encode deleted, and overwrite "skip" was ignored.</p>
+        <p>An existing file is now replaced only by a finished encode. Replace mode asks before overwriting a different file that has the new name, and two files in one batch can no longer overwrite each other's only copy. On the command line, scanning a folder again no longer queues the earlier encodes in its output folder.</p>
+        <p>Delete-source does not remove originals that were copied from a network share for encoding, and now says so instead of reporting them deleted.</p>
+        <p>Dolby Vision and HDR10+: when a re-encode does not keep a file's dynamic metadata, the original is no longer removed. Replace mode leaves the file as it is and shows "Not converted"; delete-source keeps it. Stream copies of Dolby Vision into MP4 now keep the Dolby Vision configuration record.</p>
+        <p>A cut-off or damaged file could be encoded to part of its length, reported as done and then replaced or deleted. The original is now decoded in full and compared with the output before it is removed, and is kept with "Original kept" if anything is missing. This includes subtitle lines lost or cut short on conversion to MP4, and attached files such as fonts, which MKV output now keeps. Compatibility mode writes subtitles as plain text without their styling or fonts, merges overlapping lines, and always produces H.264. Pause now suspends the encode. An MPEG-TS or M2TS recording that ends partway through a packet is kept too.</p>
+        <p>HDR10+ files could be saved with pictures out of order and with damaged metadata, and Dolby Vision and HDR10+ metadata could land on the wrong pictures. HDR10+ is now encoded without B-frames. A Dolby Vision or HDR10+ step that changes the timing or loses an audio or subtitle track now counts as failed, so the original is kept. This includes Dolby Vision files with sound other than a single AAC track, or with subtitles. Check files converted with 2.6.0 or earlier before deleting any backup.</p>
+        <p>HDR10+ is no longer added to VAAPI encodes with ffmpeg older than 7, where it could corrupt the picture; the original is kept.</p>
+        <p>The check before encoding now says when an original will not be replaced or deleted.</p>
+        <p>HEVC encodes with VAAPI could lose the bottom 8 rows of the picture (for example 10-bit 720p and 2160p), show extra rows or columns of padding, or play as a garbled picture in MP4 with ffmpeg 8 or newer. MP4 files made this way are now tagged hev1, which some Apple players do not open. Check files converted with VAAPI before deleting any backup.</p>
+        <p>10-bit VAAPI encodes of rotated or mirrored sources played sideways or unmirrored. They are now encoded in software. If an output would not be turned the way its source is, the file fails and the original is kept.</p>
+        <p>ffmpeg in the -full builds, the Flatpak and the in-app download is now HISTV's own build of FFmpeg 8.1.3. It needs macOS 11 or later, or a Linux with glibc 2.35 or later. It cannot decode teletext or ARIB captions. A copy of ffmpeg downloaded by an earlier version stays in use.</p>
+      </description>
+    </release>
     <release version="2.6.0" date="2026-04-13">
       <description>
         <p>Fix VAAPI/QSV GPU encoder detection on Linux: hardware device initialisation flags were missing from test-encode and production ffmpeg invocations, causing all hardware encoding to fail silently.</p>

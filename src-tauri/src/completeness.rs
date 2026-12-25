@@ -1,0 +1,684 @@
+//! Whether an output carries all of its source, asked before the source is
+//! removed or overwritten.
+//!
+//! The encode runs with `-err_detect ignore_err` and exits 0 for a source cut
+//! short or with a hole in it, so its exit code says nothing about this. The
+//! source is replaced only when all of these hold:
+//!
+//! - the whole source decodes without an error, copied streams included;
+//! - its packets reach the length its container declares;
+//! - the output has as many video, audio and subtitle tracks;
+//! - each video and audio track of the output is as long as the source's.
+//!
+//! Anything that cannot be read or measured keeps the source.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+
+use crate::events::{BatchControl, EventSink};
+
+/// Seconds a length may fall short before it counts.
+const TOLERANCE_SECS: f64 = 0.5;
+
+/// What an animated WebP transcode reports: ffmpeg cannot read the source, so
+/// the pipeline that decoded it vouches for it instead.
+pub struct WebpDecode<'a> {
+    pub damaged: Option<&'a str>,
+    pub duration_secs: f64,
+}
+
+pub struct Check<'a> {
+    pub source: &'a Path,
+    pub output: &'a Path,
+    pub threads: u32,
+    pub low_priority: bool,
+    pub webp: Option<WebpDecode<'a>>,
+    /// Compatibility mode: subtitle styling and fonts are not carried, by choice.
+    pub compat: bool,
+}
+
+/// `Ok` when the output carries all of the source. `Err` says why the source
+/// has to be kept.
+pub async fn verify(
+    check: &Check<'_>,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<(), String> {
+    if !is_whole(check.source).await.map_err(could_not_run)? {
+        return Err("the original is cut short".into());
+    }
+    if let Some(webp) = &check.webp {
+        if let Some(why) = webp.damaged {
+            return Err(format!("read errors in the original: {why}"));
+        }
+        let output = scan(check.output, control).await?;
+        let length = output
+            .kind("video")
+            .next()
+            .map_or(0.0, |s| output.length(s));
+        return reaches("output video", length, webp.duration_secs);
+    }
+
+    let source = scan(check.source, control).await?;
+    // A transport stream declares no length, so a cut one shows only here.
+    if source.format.contains("mpegts") {
+        let whole = whole_packets(check.source).await.map_err(could_not_run)?;
+        match whole {
+            Some(true) => {}
+            Some(false) => return Err("the original ends partway through a packet".into()),
+            None => return Err("the packets of the original could not be found".into()),
+        }
+    }
+    if let Some(error) = &source.error {
+        return Err(format!("read errors in the original: {error}"));
+    }
+    source.reaches_declared_length()?;
+    let output = scan(check.output, control).await?;
+    decode(check, &source, &output, control, sink).await?;
+    compare(&source, &output, check.compat)?;
+    let converted = converted_text_subtitles(&source, &output);
+    if converted.is_empty() {
+        return Ok(());
+    }
+    let had = crate::subtitles::extract(check.source, &converted, control).await?;
+    let has = crate::subtitles::extract(check.output, &converted, control).await?;
+    for (had, has) in had.iter().zip(&has) {
+        crate::subtitles::every_line_shown(had, has)?;
+    }
+    Ok(())
+}
+
+fn could_not_run(e: std::io::Error) -> String {
+    format!("the check could not run: {e}")
+}
+
+fn reaches(what: &str, length: f64, wanted: f64) -> Result<(), String> {
+    if length + TOLERANCE_SECS < wanted {
+        return Err(format!("the {what} ends at {length:.1}s of {wanted:.1}s"));
+    }
+    Ok(())
+}
+
+/// False for a GIF, APNG or WebP without its end: ffmpeg reads one cut between
+/// two frames without complaint, and none of them declares a length.
+async fn is_whole(path: &Path) -> std::io::Result<bool> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "gif" | "apng" | "webp") {
+        return Ok(true);
+    }
+    let mut file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head).await?;
+    if ext == "webp" {
+        let declared = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        return Ok(len >= u64::from(declared) + 8);
+    }
+    file.seek(std::io::SeekFrom::End(-(len.min(12) as i64)))
+        .await?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).await?;
+    Ok(match ext.as_str() {
+        "gif" => tail.last() == Some(&0x3B),
+        _ => tail.windows(4).any(|w| w == b"IEND"),
+    })
+}
+
+/// Whether an MPEG-TS file ends where one of its packets does. `None` when no
+/// packets are found. The size is read from the spacing of the sync bytes: 188
+/// bytes, 192 with a timestamp before each (M2TS), or 204 with a code after.
+async fn whole_packets(path: &Path) -> std::io::Result<Option<bool>> {
+    let file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    let mut head = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut head).await?;
+    Ok(first_packet(&head).map(|(sync, size)| {
+        let before_sync = if size == 192 { 4 } else { 0 };
+        (len + before_sync - sync as u64).is_multiple_of(size as u64)
+    }))
+}
+
+/// Where the first sync byte of a run of packets is, and their size.
+fn first_packet(head: &[u8]) -> Option<(usize, usize)> {
+    const RUN: usize = 8;
+    (0..head.len()).find_map(|at| {
+        [188, 192, 204]
+            .into_iter()
+            .find(|size| (0..RUN).all(|n| head.get(at + n * size) == Some(&0x47)))
+            .map(|size| (at, size))
+    })
+}
+
+#[derive(Debug, Default)]
+struct Stream {
+    index: u64,
+    kind: String,
+    cover_art: bool,
+    codec: String,
+    channels: u64,
+    /// Of an attached file.
+    mimetype: String,
+    /// The container's four-letter code, such as "tmcd".
+    tag: String,
+    timecode: Option<String>,
+    declared: Option<f64>,
+    /// Where the header says the track starts.
+    start_time: Option<f64>,
+    first: Option<f64>,
+    end: f64,
+}
+
+#[derive(Debug, Default)]
+struct Scan {
+    format: String,
+    declared: Option<f64>,
+    /// Where the header says the file starts.
+    start_time: f64,
+    streams: Vec<Stream>,
+    chapters: usize,
+    timecode: Option<String>,
+    error: Option<String>,
+}
+
+/// The timecode tag on a line of ffprobe's output, however it is capitalised.
+fn timecode(line: &str) -> Option<String> {
+    line.split('|')
+        .filter_map(|f| f.split_once('='))
+        .find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("tag:timecode")
+                .then(|| v.to_string())
+        })
+}
+
+/// "8.5" or "00:00:08.500000000".
+fn seconds(value: &str) -> Option<f64> {
+    value
+        .split(':')
+        .try_fold(0.0, |total, part| {
+            Some(total * 60.0 + part.parse::<f64>().ok()?)
+        })
+        .filter(|v| v.is_finite())
+}
+
+impl Scan {
+    /// One line of ffprobe's `-of compact` output.
+    fn read(&mut self, line: &str) {
+        let mut fields = line.split('|');
+        let section = fields.next().unwrap_or_default();
+        let field = |key: &str| {
+            line.split('|')
+                .filter_map(|f| f.split_once('='))
+                .find_map(|(k, v)| (k == key).then_some(v))
+        };
+        let index = |key: &str| field(key).and_then(|v| v.parse::<u64>().ok());
+        match section {
+            "packet" => {
+                let Some(at) = field("pts_time")
+                    .and_then(seconds)
+                    .or_else(|| field("dts_time").and_then(seconds))
+                else {
+                    return;
+                };
+                let Some(i) = index("stream_index") else {
+                    return;
+                };
+                let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
+                let stream = self.stream(i);
+                stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
+                stream.end = stream.end.max(end);
+            }
+            "stream" => {
+                let Some(i) = index("index") else {
+                    return;
+                };
+                let kind = field("codec_type").unwrap_or_default().to_string();
+                let cover_art = field("disposition:attached_pic") == Some("1");
+                let declared = field("duration")
+                    .and_then(seconds)
+                    .or_else(|| field("tag:DURATION").and_then(seconds));
+                let codec = field("codec_name").unwrap_or_default().to_string();
+                let channels = index("channels").unwrap_or(0);
+                let tag = field("codec_tag_string").unwrap_or_default().to_string();
+                let timecode = timecode(line);
+                let mimetype = field("tag:mimetype").unwrap_or_default().to_string();
+                let stream = self.stream(i);
+                stream.channels = channels;
+                stream.tag = tag;
+                stream.timecode = timecode;
+                stream.mimetype = mimetype;
+                stream.codec = codec;
+                stream.kind = kind;
+                stream.cover_art = cover_art;
+                stream.declared = declared;
+                stream.start_time = field("start_time").and_then(seconds);
+            }
+            "chapter" => self.chapters += 1,
+            "format" => {
+                self.timecode = timecode(line);
+                self.format = field("format_name").unwrap_or_default().to_string();
+                self.declared = field("duration").and_then(seconds);
+                self.start_time = field("start_time").and_then(seconds).unwrap_or(0.0);
+            }
+            _ => {}
+        }
+    }
+
+    fn stream(&mut self, index: u64) -> &mut Stream {
+        let at = match self.streams.iter().position(|s| s.index == index) {
+            Some(at) => at,
+            None => {
+                self.streams.push(Stream {
+                    index,
+                    ..Stream::default()
+                });
+                self.streams.len() - 1
+            }
+        };
+        &mut self.streams[at]
+    }
+
+    /// The tracks of one kind, in order, without cover art.
+    fn kind<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = &'a Stream> {
+        self.streams
+            .iter()
+            .filter(move |s| s.kind == kind && !s.cover_art)
+    }
+
+    fn media(&self) -> impl Iterator<Item = &Stream> {
+        ["video", "audio", "subtitle"]
+            .into_iter()
+            .flat_map(|k| self.kind(k))
+    }
+
+    /// The subtitle tracks in the order ffmpeg numbers them.
+    fn subtitles(&self) -> Vec<&Stream> {
+        let mut tracks: Vec<&Stream> = self.kind("subtitle").collect();
+        tracks.sort_by_key(|s| s.index);
+        tracks
+    }
+
+    fn start(&self) -> f64 {
+        let first = self.media().filter_map(|s| s.first).reduce(f64::min);
+        first.unwrap_or(0.0)
+    }
+
+    /// From the start of the file to the end of `stream`.
+    fn length(&self, stream: &Stream) -> f64 {
+        match stream.first {
+            Some(_) => stream.end - self.start(),
+            None => 0.0,
+        }
+    }
+
+    /// The longest length the headers give, if they give one.
+    fn declared(&self) -> Option<f64> {
+        let tracks = self.media().filter_map(|s| s.declared).reduce(f64::max);
+        let mut file = self.declared;
+        // ffprobe 4.4 gives where an MP4 that starts late ends, not how long
+        // it is: its duration is then where the last track ends. Left alone
+        // unless every track says where that is.
+        let last_end = self.media().try_fold(0.0, |last: f64, s| {
+            Some(last.max(s.start_time? + s.declared?))
+        });
+        if let (Some(end), Some(last_end)) = (file, last_end) {
+            if self.format.contains("mp4") && self.start_time > 0.0 && (end - last_end).abs() < 0.05
+            {
+                file = Some(end - self.start_time);
+            }
+        }
+        tracks.into_iter().chain(file).reduce(f64::max)
+    }
+
+    fn reaches_declared_length(&self) -> Result<(), String> {
+        let Some(declared) = self.declared() else {
+            return Ok(());
+        };
+        let end = self.media().map(|s| s.end).fold(0.0, f64::max);
+        // Matroska declares the last timestamp; the others a length.
+        let length = if self.format.contains("matroska") {
+            end
+        } else {
+            end - self.start()
+        };
+        // Declared lengths are rounded and estimated more loosely on long files.
+        let slack = declared * 0.001;
+        reaches("original", length, declared - slack)
+    }
+}
+
+/// Whether an attached file is a font.
+fn is_font(s: &Stream) -> bool {
+    let kind = format!("{} {}", s.mimetype, s.codec).to_lowercase();
+    ["font", "truetype", "opentype", "ttf", "otf"]
+        .iter()
+        .any(|k| kind.contains(k))
+}
+
+fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
+    for kind in ["video", "audio", "subtitle"] {
+        let (had, has) = (source.kind(kind).count(), output.kind(kind).count());
+        if has < had {
+            return Err(format!("the output has {has} of {had} {kind} tracks"));
+        }
+    }
+    // Attached files such as fonts, and cover images in any container.
+    let covers = |s: &Scan| s.streams.iter().filter(|s| s.cover_art).count();
+    let wanted = source
+        .kind("attachment")
+        .filter(|s| !(compat && is_font(s)));
+    let had = wanted.count() + covers(source);
+    let has = output.kind("attachment").count() + covers(output);
+    if has < had {
+        return Err(format!("the output has {has} of {had} attached files"));
+    }
+    for kind in ["video", "audio"] {
+        for (a, b) in source.kind(kind).zip(output.kind(kind)) {
+            reaches(
+                &format!("output {kind}"),
+                output.length(b),
+                source.length(a),
+            )?;
+        }
+    }
+    data_survives(source, output)?;
+    // Some encoders stop at 5.1. No setting asks for fewer channels.
+    for (a, b) in source.kind("audio").zip(output.kind("audio")) {
+        if b.channels < a.channels {
+            return Err(format!(
+                "the output has {} of {} audio channels",
+                b.channels, a.channels
+            ));
+        }
+    }
+    let ass_to_text = converted_text_subtitles(source, output)
+        .into_iter()
+        .any(|n| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
+    if ass_to_text && !compat {
+        return Err("MP4 cannot keep the styling and positioning of the ASS subtitles".into());
+    }
+    Ok(())
+}
+
+/// Data tracks that hold something, such as camera telemetry, are in the output
+/// too, or what they say is.
+fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
+    let data = |s: &Scan, tag: &str| {
+        s.kind("data")
+            .filter(|d| d.tag == tag && d.first.is_some())
+            .count()
+    };
+    for track in source.kind("data").filter(|d| d.first.is_some()) {
+        let survives = match track.tag.as_str() {
+            // Matroska keeps the timecode as a tag instead of a track.
+            "tmcd" if track.timecode.is_some() => output
+                .streams
+                .iter()
+                .map(|s| &s.timecode)
+                .chain([&output.timecode])
+                .any(|t| *t == track.timecode),
+            // The track MP4 keeps chapter names in.
+            "text" if source.chapters > 0 => output.chapters >= source.chapters,
+            tag => data(output, tag) >= data(source, tag),
+        };
+        if !survives {
+            // MPEG-TS has numbers where MP4 has four letters.
+            let name = if track.tag.starts_with('[') {
+                &track.codec
+            } else {
+                &track.tag
+            };
+            return Err(format!("the output loses a data track ({name})"));
+        }
+    }
+    Ok(())
+}
+
+/// Every packet and header of `path`, without decoding.
+async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
+        .arg(
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,codec_tag_string,channels,duration,start_time\
+             :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
+             :packet=stream_index,pts_time,dts_time,duration_time\
+             :format_tags=timecode:chapter=id",
+        )
+        .arg(path);
+    let mut scan = Scan::default();
+    scan.error = run(cmd, false, control, |line| scan.read(line)).await?;
+    if scan.kind("video").next().is_none() {
+        return Err(format!(
+            "the check could not run: no video found in {}",
+            path.display()
+        ));
+    }
+    Ok(scan)
+}
+
+/// Subtitles made of pictures. Every other kind is text.
+pub(crate) const BITMAP_SUBTITLES: [&str; 4] =
+    ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
+
+/// The source's text subtitle tracks that the output holds in another format,
+/// numbered among the source's subtitle tracks.
+fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<usize> {
+    source
+        .subtitles()
+        .into_iter()
+        .zip(output.subtitles())
+        .enumerate()
+        .filter(|(_, (a, b))| a.codec != b.codec && !BITMAP_SUBTITLES.contains(&a.codec.as_str()))
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// Decode the whole source and throw the result away.
+async fn decode(
+    check: &Check<'_>,
+    source: &Scan,
+    output: &Scan,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<(), String> {
+    let mut cmd = crate::ffmpeg::ffmpeg_command();
+    cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    if check.threads > 0 {
+        cmd.args(["-threads", &check.threads.to_string()]);
+    }
+    cmd.arg("-i").arg(check.source).args([
+        "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy",
+    ]);
+    // Text that was converted for the output is decoded here too: a line
+    // ffmpeg cannot read is left out of the output without failing it.
+    for n in converted_text_subtitles(source, output) {
+        cmd.args([format!("-c:s:{n}"), "ass".to_string()]);
+    }
+    cmd.args(["-f", "null", "-"]);
+    #[cfg(windows)]
+    if check.low_priority {
+        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+    }
+    let total = source.declared().unwrap_or(0.0);
+    let error = run(cmd, check.low_priority, control, |line| {
+        let done = line
+            .strip_prefix("out_time_us=")
+            .and_then(|v| v.parse::<f64>().ok());
+        if let (Some(done), true) = (done, total > 0.0) {
+            let secs = done / 1_000_000.0;
+            sink.file_progress((secs / total * 100.0).min(100.0), secs, total, None);
+        }
+    })
+    .await?;
+    match error {
+        Some(error) => Err(format!("read errors in the original: {error}")),
+        None => Ok(()),
+    }
+}
+
+/// An error line without ffmpeg's "[component @ 0x...]" prefix. `None` for
+/// lines that say nothing about the input.
+fn input_error(line: &str) -> Option<String> {
+    let line = line.trim();
+    // The discarding muxer complains of timestamps it was handed.
+    if line.is_empty() || line.starts_with("[null @") || line.starts_with("Last message") {
+        return None;
+    }
+    let text = match line.strip_prefix('[').and_then(|l| l.split_once("] ")) {
+        Some((_, rest)) => rest,
+        None => line,
+    };
+    Some(text.to_string())
+}
+
+/// Run `cmd`, handing each line of stdout to `each`. Returns the first error
+/// it reports, or an `Err` when it could not finish.
+pub(crate) async fn run(
+    mut cmd: tokio::process::Command,
+    low_priority: bool,
+    control: &dyn BatchControl,
+    mut each: impl FnMut(&str),
+) -> Result<Option<String>, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(could_not_run)?;
+    #[cfg(unix)]
+    if let (true, Some(pid)) = (low_priority, child.id()) {
+        let _ = std::process::Command::new("renice")
+            .args(["-n", "10", "-p", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = low_priority;
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err("the check could not run: no output pipes".into());
+    };
+    // Drained as it arrives, so a damaged file cannot fill the pipe and stall.
+    let errors = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).split(b'\n');
+        let mut first = None;
+        while let Ok(Some(line)) = lines.next_segment().await {
+            first = first.or_else(|| input_error(&String::from_utf8_lossy(&line)));
+        }
+        first
+    });
+    let mut lines = BufReader::new(stdout).split(b'\n');
+    loop {
+        if control.should_cancel_current() || control.should_cancel_all() {
+            let _ = child.kill().await;
+            return Err("the check was cancelled".into());
+        }
+        crate::suspend::while_paused(child.id(), control).await;
+        tokio::select! {
+            line = lines.next_segment() => match line.map_err(could_not_run)? {
+                Some(line) => each(String::from_utf8_lossy(&line).trim_end()),
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+    let status = child.wait().await.map_err(could_not_run)?;
+    let first = errors.await.ok().flatten();
+    match (status.success(), first) {
+        (true, first) => Ok(first),
+        (false, Some(first)) => Err(format!("read errors in the original: {first}")),
+        (false, None) => Err(format!("the check could not run: {status}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(lines: &[&str]) -> Scan {
+        let mut scan = Scan::default();
+        lines.iter().for_each(|l| scan.read(l));
+        scan
+    }
+
+    #[test]
+    fn a_length_is_declared_from_zero_in_matroska_and_from_the_start_elsewhere() {
+        let file = |format: &str| {
+            scan(&[
+                "packet|stream_index=0|pts_time=10.0|dts_time=10.0|duration_time=6.0",
+                "stream|index=0|codec_type=video|duration=N/A",
+                &format!("format|format_name={format}|duration=16.0"),
+            ])
+        };
+        assert!(file("matroska,webm").reaches_declared_length().is_ok());
+        // Ten seconds late and six long, so ten short of sixteen.
+        assert!(file("mpegts").reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn an_mp4_duration_that_counts_the_start_offset_is_not_a_length() {
+        // As ffprobe 4.4 reads six seconds offset by ten.
+        let file = |end: f64| {
+            scan(&[
+                &format!("packet|stream_index=0|pts_time=10.0|duration_time={}", end - 10.0),
+                "stream|index=0|codec_type=video|start_time=10.000000|duration=6.000000",
+                "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|start_time=10.000000|duration=16.000000",
+            ])
+        };
+        assert!(file(16.0).reaches_declared_length().is_ok());
+        assert!(file(13.0).reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn a_true_mp4_length_is_not_reduced() {
+        // Audio at 10 to 16 s, video at 20 to 26 s but cut at 21.5: sixteen
+        // seconds is the length, and also the start plus the longest track.
+        let file = scan(&[
+            "packet|stream_index=0|pts_time=20.0|duration_time=1.5",
+            "packet|stream_index=1|pts_time=9.976|duration_time=6.024",
+            "stream|index=0|codec_type=video|start_time=20.000000|duration=6.000000",
+            "stream|index=1|codec_type=audio|start_time=9.976000|duration=6.024000",
+            "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|start_time=9.976000|duration=16.024000",
+        ]);
+        assert!(file.reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn packets_with_error_correction_codes_are_204_bytes() {
+        let mut head = vec![0u8; 7 + 204 * 8];
+        head.iter_mut().skip(7).step_by(204).for_each(|b| *b = 0x47);
+        assert_eq!(first_packet(&head), Some((7, 204)));
+        assert_eq!(first_packet(&head[..100]), None);
+    }
+
+    #[test]
+    fn cover_art_is_not_a_video_track() {
+        let source = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=video|disposition:attached_pic=1",
+        ]);
+        let kept = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=video|disposition:attached_pic=1",
+        ]);
+        assert!(compare(&source, &kept, false).is_ok());
+        // Without its cover the output has every video track, but not every file.
+        let lost = compare(&source, &scan(&["stream|index=0|codec_type=video"]), false);
+        assert_eq!(lost.unwrap_err(), "the output has 0 of 1 attached files");
+    }
+
+    #[test]
+    fn muxer_timestamp_lines_are_not_input_errors() {
+        assert_eq!(input_error("[null @ 0x1] non monotonically"), None);
+        assert_eq!(
+            input_error("[matroska,webm @ 0x1] File ended prematurely").as_deref(),
+            Some("File ended prematurely")
+        );
+    }
+}

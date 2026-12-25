@@ -370,6 +370,203 @@ where
     Ok(())
 }
 
+// ── Display order ─────────────────────────────────────────────────
+
+/// Bytes of each NAL handed to `hevc_parser`. It reads at most 2048 bytes
+/// of a NAL (slice headers only), so copying more would be wasted.
+#[cfg(feature = "dovi")]
+const PARSE_PREFIX: usize = 4096;
+
+/// For each picture in decode order, its index in display order.
+///
+/// Per-frame metadata (DV RPUs, HDR10+ SEIs) is stored in decode order in
+/// the bitstream, but encoders reorder B-frames differently, so metadata has
+/// to be matched to pictures by display position. Uses `hevc_parser` for
+/// slice headers and POC, streaming one NAL at a time.
+#[cfg(feature = "dovi")]
+pub fn display_order(path: &Path) -> io::Result<Vec<usize>> {
+    display_order_from(std::fs::File::open(path)?)
+}
+
+/// [`display_order`] run off the async executor, with parser panics turned
+/// into errors. `hevc_parser` asserts on malformed slice headers, and a
+/// damaged user file must not take down the batch.
+#[cfg(feature = "dovi")]
+pub async fn display_order_guarded(path: &Path) -> io::Result<Vec<usize>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || display_order_contained(|| display_order(&path)))
+        .await
+        .map_err(|e| io::Error::other(format!("picture order task failed: {e}")))?
+}
+
+/// Run a display-order parse, converting a panic into an error.
+#[cfg(feature = "dovi")]
+fn display_order_contained<F>(parse: F) -> io::Result<Vec<usize>>
+where
+    F: FnOnce() -> io::Result<Vec<usize>>,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(parse)).unwrap_or_else(|p| {
+        let msg = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("damaged bitstream, picture order parser panicked: {msg}"),
+        ))
+    })
+}
+
+#[cfg(feature = "dovi")]
+fn display_order_from<R: Read>(input: R) -> io::Result<Vec<usize>> {
+    let mut reader = NalReader::new(input);
+    let mut parser = hevc_parser::HevcParser::default();
+    let mut buf: Vec<u8> = Vec::with_capacity(PARSE_PREFIX + 3);
+
+    while let Some(nalu) = reader.next_nalu()? {
+        if nalu.data.len() < 2 {
+            continue;
+        }
+        buf.clear();
+        buf.extend_from_slice(&[0, 0, 1]);
+        buf.extend_from_slice(&nalu.data[..nalu.data.len().min(PARSE_PREFIX)]);
+        parser
+            .split_nals(&buf, &[0], 0, true)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    }
+    parser.finish();
+
+    let frames = parser.ordered_frames();
+    let mut order = vec![usize::MAX; frames.len()];
+    for f in frames {
+        let (d, p) = (f.decoded_number as usize, f.presentation_number as usize);
+        if d >= order.len() || p >= order.len() || order[d] != usize::MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "picture order is not a permutation",
+            ));
+        }
+        order[d] = p;
+    }
+    Ok(order)
+}
+
+/// Move decode-order items to display order using `order` from
+/// [`display_order`]. Returns the items unchanged as `Err` when the counts
+/// differ or `order` is not a permutation.
+pub fn decode_to_display<T>(items: Vec<T>, order: &[usize]) -> Result<Vec<T>, Vec<T>> {
+    let mut seen = vec![false; order.len()];
+    let is_perm = order
+        .iter()
+        .all(|&p| p < seen.len() && !std::mem::replace(&mut seen[p], true));
+    if items.len() != order.len() || !is_perm {
+        return Err(items);
+    }
+    let mut slots: Vec<Option<T>> = (0..items.len()).map(|_| None).collect();
+    for (item, &p) in items.into_iter().zip(order) {
+        slots[p] = Some(item);
+    }
+    Ok(slots.into_iter().flatten().collect())
+}
+
+/// Display index of the `decode_index`-th output picture, or the decode
+/// index itself when no order is known.
+pub fn display_index(order: Option<&[usize]>, decode_index: usize) -> usize {
+    order
+        .and_then(|o| o.get(decode_index).copied())
+        .unwrap_or(decode_index)
+}
+
+// ── Remux check ──────────────────────────────────────────────────
+
+/// How far a picture may move against the encode, in seconds. Covers the
+/// millisecond rounding of Matroska timestamps.
+const TIMING_TOLERANCE: f64 = 0.02;
+
+/// How far the sound may move against the picture. Covers the AAC priming
+/// an ADTS file drops, and is below what a viewer notices.
+const SYNC_TOLERANCE: f64 = 0.05;
+
+/// The kind of every audio and subtitle stream, in order of kind.
+async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
+    let out = crate::ffmpeg::ffprobe_command()
+        .args(["-v", "error", "-show_entries", "stream=codec_type"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("Could not check the tracks: {e}"))?;
+    if !out.status.success() {
+        return Err("Could not check the tracks: ffprobe failed".to_string());
+    }
+    let mut kinds: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim_end_matches(',').to_string())
+        .filter(|k| k == "audio" || k == "subtitle")
+        .collect();
+    kinds.sort();
+    Ok(kinds)
+}
+
+/// Presentation times of one stream, in order. Empty when there is none.
+async fn packet_times(path: &Path, stream: &str) -> Result<Vec<f64>, String> {
+    let out = crate::ffmpeg::ffprobe_command()
+        .args(["-v", "error", "-select_streams", stream])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("Could not check the timing: {e}"))?;
+    if !out.status.success() {
+        return Err("Could not check the timing: ffprobe failed".to_string());
+    }
+    let mut times: Vec<f64> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    Ok(times)
+}
+
+/// Check that `rebuilt`, packaged from raw HEVC, keeps every audio and
+/// subtitle track of `encoded` and shows each picture when it does. Raw HEVC carries no timestamps, so the packager assumes a
+/// constant frame rate and a zero start.
+pub async fn check_remux(encoded: &Path, rebuilt: &Path) -> Result<(), String> {
+    if track_kinds(encoded).await? != track_kinds(rebuilt).await? {
+        return Err("Tracks lost in the remux".to_string());
+    }
+    let (want, got) = (
+        packet_times(encoded, "v:0").await?,
+        packet_times(rebuilt, "v:0").await?,
+    );
+    if want.is_empty() || want.len() != got.len() {
+        return Err(format!(
+            "Frame count changed in the remux ({} to {})",
+            want.len(),
+            got.len()
+        ));
+    }
+    let moved = |w: &f64, g: &f64| ((w - want[0]) - (g - got[0])).abs() > TIMING_TOLERANCE;
+    if want.iter().zip(&got).any(|(w, g)| moved(w, g)) {
+        return Err("Frame timing changed in the remux".to_string());
+    }
+    // The start of the picture against the start of the sound.
+    let offset = |video: f64, audio: Vec<f64>| audio.first().map(|a| video - a);
+    let before = offset(want[0], packet_times(encoded, "a:0").await?);
+    let after = offset(got[0], packet_times(rebuilt, "a:0").await?);
+    if let (Some(b), Some(a)) = (before, after) {
+        if (b - a).abs() > SYNC_TOLERANCE {
+            return Err("Audio sync changed in the remux".to_string());
+        }
+    }
+    Ok(())
+}
+
 // ── Pipeline helpers ─────────────────────────────────────────────
 
 /// Demux a video file to raw Annex B HEVC using ffmpeg.
@@ -433,6 +630,83 @@ pub fn make_tempdir(prefix: &str, near: Option<&Path>) -> Result<TempDir, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "dovi")]
+    fn fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn display_order_identity_for_intra_only() {
+        // libx265 keyint=1, three frames.
+        assert_eq!(
+            display_order(&fixture("intra_only.h265")).unwrap(),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn display_order_matches_known_gop() {
+        // libx265 bframes=3, b-pyramid, closed GOP of 12. Decode-order POCs
+        // from ffmpeg's trace_headers: IDR, then 4 2 1 3 8 6 5 7 11 10 9.
+        assert_eq!(
+            display_order(&fixture("gop_bframes.h265")).unwrap(),
+            vec![0, 4, 2, 1, 3, 8, 6, 5, 7, 11, 10, 9]
+        );
+    }
+
+    /// Bit-flipped variants of a real stream: parser panics stay contained.
+    /// The seed is fixed, so the run is deterministic; at least one variant
+    /// must panic the raw parser, or the test proves nothing.
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn display_order_contains_parser_panics() {
+        let clean = std::fs::read(fixture("gop_bframes.h265")).unwrap();
+        let mut seed: u64 = 0x5eed_1234_abcd_0001;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let mut contained = 0;
+        for _ in 0..3000 {
+            let mut data = clean.clone();
+            for _ in 0..1 + next() % 4 {
+                let i = next() % data.len();
+                data[i] ^= 1 << (next() % 8);
+            }
+            let r = display_order_contained(|| display_order_from(std::io::Cursor::new(&data)));
+            if let Err(e) = r {
+                if e.to_string().contains("panicked") {
+                    contained += 1;
+                }
+            }
+        }
+        assert!(contained > 0, "no variant panicked the parser");
+    }
+
+    #[test]
+    fn decode_to_display_places_items() {
+        let order = [0, 2, 1];
+        assert_eq!(
+            decode_to_display(vec!["a", "c", "b"], &order).unwrap(),
+            vec!["a", "b", "c"]
+        );
+        // Count mismatch and non-permutations hand the input back unchanged.
+        assert_eq!(
+            decode_to_display(vec!["a", "b"], &order).unwrap_err(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            decode_to_display(vec!["a", "b", "c"], &[0, 0, 1]).unwrap_err(),
+            vec!["a", "b", "c"]
+        );
+    }
 
     /// Build a minimal Annex B bitstream from raw NAL payloads.
     fn annex_b(nalus: &[&[u8]]) -> Vec<u8> {

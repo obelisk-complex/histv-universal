@@ -53,7 +53,7 @@ Available as a desktop app and a headless CLI for servers (see [CLI-README.md](C
 - **Output options** - save to a folder, next to the source file, or replace the source. Container is preserved per-file (MKV stays MKV, MP4 stays MP4, MOV stays MOV; other formats default to MKV).
 - **Queue columns** - source file size, estimated compressed size, resolution, HDR type badge (DV8, HDR10+, HDR10, HLG, SDR), source and target bitrates, and resizable column headers.
 - **Size safety net** - if the encoded file ends up meaningfully bigger than the original (accounting for container overhead based on frame rate and audio streams), the app throws it away and copies the original into the new container instead. Files already below the target threshold are copied without re-encoding.
-- **MKV tag repair** - detects and corrects stale stream statistics tags left behind by ffmpeg and third-party muxing tools, so bitrate decisions use the real numbers. Runs automatically at import and after each encode, with optional manual deep repair for severely corrupted metadata.
+- **MKV tag repair** - detects and corrects stale stream statistics tags left behind by ffmpeg and third-party muxing tools, so bitrate decisions use the real numbers. Outputs are corrected after each encode. Adding a file reads the real numbers without writing into it; your own files are changed only when you run a repair, with optional deep repair for severely corrupted metadata.
 - **Performance controls** - limit CPU threads and/or run encoding at low priority so your PC stays usable.
 - **ETA** - shows estimated time remaining in the progress bar and the window title, so you can see it from the taskbar.
 - **Batch controls** - start, pause, cancel current file, cancel everything. Progress bars per file and overall. Files added mid-batch are picked up automatically.
@@ -66,7 +66,7 @@ Available as a desktop app and a headless CLI for servers (see [CLI-README.md](C
 - **Auto-clear** - optionally clears finished items from the queue.
 - **Flatpak support** - available as a Flatpak bundle for Linux with host filesystem access so ffmpeg subprocesses can reach your files directly.
 - **Themes** - six built-in themes (dark, light, and four community-inspired palettes). Create your own with just 6 colour values - the app derives everything else automatically. See [THEMES.md](THEMES.md).
-- **ffmpeg downloader** - offers to download ffmpeg for you if it's not installed.
+- **ffmpeg downloader** - offers to download ffmpeg for you if it's not installed. It fetches HISTV's own ffmpeg build first and checks it against a pinned SHA-256 before using it. If that download fails, it falls back to third-party static builds, which are not checksum-verified. A downloaded copy is used ahead of an ffmpeg in a system folder such as `/usr/bin`.
 - **Remembers settings** - everything is saved to config.json in the same folder as the .exe, and restored on next launch.
 - **CLI version** - same engine as a command-line tool for servers and scripts. Shows a persistent queue table during encoding matching the GUI's columns. See [CLI-README.md](CLI-README.md).
 
@@ -76,7 +76,7 @@ Available as a desktop app and a headless CLI for servers (see [CLI-README.md](C
 
 Grab the latest build from the GitHub **[Releases page](https://github.com/obelisk-complex/histv-universal/releases)**.
 
-Each platform has a standard build (you provide ffmpeg) and a **-full** build (ffmpeg included). The full builds are larger but work out of the box with no extra setup.
+Each platform has a standard build (you provide ffmpeg) and a **-full** build (ffmpeg included). The full builds are larger but work out of the box with no extra setup. Their ffmpeg needs macOS 11 or later, or a Linux with glibc 2.35 or later.
 
 **Standard builds** - ffmpeg not included:
 
@@ -193,6 +193,14 @@ When "Preserve HDR" is ticked, the app automatically detects Dolby Vision and HD
 
 All bitstream processing uses streaming I/O so memory usage stays bounded regardless of file size. If a DV/HDR10+ pipeline step fails, the app falls back to the next best option and logs why.
 
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, HDR10+ on a Dolby Vision file or with H.264 or AV1 output, HDR10+ with VAAPI and ffmpeg older than 7, and conversion to SDR. HDR10+ can start part-way through a file, so before encoding the app reads each file through to look for it. A file that cannot be read through is treated as if it may carry HDR10+, and is not removed. A step also fails if its output changes the timing or lacks an audio or subtitle track; Dolby Vision is currently kept only for files with a single AAC track (or no sound) and no subtitles. In "Replace source" mode nothing is replaced and the file shows as "Not converted". In the other modes the output is written with a warning, the file shows as "Metadata lost" and delete source keeps the original. A Dolby Vision profile 5 stream copy into MP4 is treated the same way, because its MP4 sample entry is not kept.
+
+Before Replace or delete source removes an original, the app decodes all of it and compares it with the output. The original is kept, and the file shows as "Original kept", if the original has read errors or ends before its declared length, or if the output is shorter, lacks a video, audio or subtitle track or an attached file, has fewer audio channels (E-AC-3 and AC-3 stop at 5.1), loses a data track such as camera telemetry, or drops or cuts short a line of subtitles converted to MP4. MP4 output outside Compatibility mode also keeps originals with ASS/SSA subtitles, whose styling and positioning it cannot hold. The output is saved as `name.unverified.ext`, or under its normal name in the output folder if that name is free. Files named `.unverified` are never queued, and an original with one beside its output shows "Not re-encoded" until you delete or rename it. The check adds the time of one decode to each of these files. MKV output keeps attached files, such as fonts and cover images. MP4 cannot hold fonts, so those originals are kept.
+
+Compatibility mode writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted.
+
+Rotated and mirrored sources keep their orientation. A VAAPI encode of one decodes in software. If the output would not be turned as the source is (for example a stream copy into MKV with ffmpeg 4.4), the file fails and the original is kept.
+
 ### Precision mode
 
 One checkbox for the best quality the app can produce. It picks the smartest encoding strategy based on how much RAM your system has:
@@ -272,7 +280,9 @@ People with a pile of video files at different sizes and formats who want to shr
 
 ### Third-party software
 
-The **-full** builds bundle [FFmpeg](https://ffmpeg.org) and [MP4Box](https://gpac.io) (GPAC). FFmpeg is licensed under the [GNU General Public Licence v2+](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html). The bundled FFmpeg binaries are unmodified static GPL builds from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) (Windows/Linux) and [evermeet.cx](https://evermeet.cx/ffmpeg/) (macOS). MP4Box is licensed under the [GNU Lesser General Public Licence v2.1+](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). The corresponding source code is available from those repositories. We will provide the source on request for three years from the date of each release - file an issue on this repo.
+The **-full** builds bundle [FFmpeg](https://ffmpeg.org) n8.1.3. [MP4Box](https://gpac.io) (GPAC) is not bundled; the app offers to download it when Dolby Vision packaging needs it. The bundled ffmpeg and ffprobe are HISTV's own static builds, compiled from unmodified upstream source with `--enable-gpl --enable-version3` and linked against GPL libraries (x264, x265), so they are distributed under the [GNU General Public Licence v3+](https://www.gnu.org/licenses/gpl-3.0.html). They also contain SVT-AV1, dav1d, zimg, Opus, libogg, libvorbis and LAME (LGPL v2+), plus libva, libdrm, zlib and libvpl on Linux; every component and its licence is listed in [THIRD-PARTY-LICENCES](THIRD-PARTY-LICENCES). MP4Box is licensed under the [GNU Lesser General Public Licence v2.1+](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
+
+The corresponding source is the upstream source at the versions pinned in [`build-ffmpeg.yml`](https://github.com/obelisk-complex/histv-universal/blob/ffmpeg-n8.1.3-histv.2/.github/workflows/build-ffmpeg.yml), which is also the build recipe. Each archive ships a `BUILDINFO.txt` with every source pin and the exact configure line, and the archives are published as the `ffmpeg-*` [releases](https://github.com/obelisk-complex/histv-universal/releases). We will also provide the source on request for three years from the date of each release - file an issue on this repo.
 
 Dolby Vision processing uses the [dolby_vision](https://crates.io/crates/dolby_vision) crate by quietvoid (MIT). HDR10+ processing uses the [hdr10plus](https://crates.io/crates/hdr10plus) crate by quietvoid (MIT).
 

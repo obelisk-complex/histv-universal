@@ -28,12 +28,17 @@ pub struct ExtractedRpus {
     pub source_profile: u8,
     /// Whether profile conversion to 8.1 was applied.
     pub converted_to_81: bool,
+    /// Some RPUs were not read, converted or matched to their pictures.
+    pub incomplete: bool,
 }
 
 /// Result of the full DV pipeline (inject + MP4Box packaging).
 pub struct DoviPipelineResult {
     pub output_path: PathBuf,
     pub success: bool,
+    /// RPUs were injected in decode order without a check against the
+    /// pictures.
+    pub order_unverified: bool,
     pub message: String,
 }
 
@@ -64,6 +69,10 @@ pub async fn extract_rpus(
     })
     .map_err(|e| format!("Failed to read bitstream: {e}"))?;
 
+    // RPUs sit in decode order; the encoder reorders pictures its own way,
+    // so they are matched to pictures by display position.
+    let source_order = hevc_utils::display_order_guarded(&raw_hevc).await;
+
     // TempDir dropped here — large demuxed file cleaned up automatically
     drop(temp_dir);
 
@@ -80,12 +89,14 @@ pub async fn extract_rpus(
 
     let mut rpu_payloads: Vec<Vec<u8>> = Vec::with_capacity(nalu_data.len());
     let mut conversion_applied = false;
+    let mut incomplete = false;
 
     for (i, nalu) in nalu_data.iter().enumerate() {
         match DoviRpu::parse_unspec62_nalu(nalu) {
             Ok(mut rpu) => {
                 if needs_conversion {
                     if let Err(e) = rpu.convert_with_mode(ConversionMode::To81) {
+                        incomplete = true;
                         if i == 0 {
                             sink.log(&format!("  DV: Profile conversion warning: {e}"));
                         }
@@ -97,6 +108,7 @@ pub async fn extract_rpus(
                 match rpu.write_hevc_unspec62_nalu() {
                     Ok(bytes) => rpu_payloads.push(bytes),
                     Err(e) => {
+                        incomplete = true;
                         if i == 0 {
                             sink.log(&format!("  DV: RPU write error at frame {i}: {e}"));
                         }
@@ -105,6 +117,7 @@ pub async fn extract_rpus(
                 }
             }
             Err(e) => {
+                incomplete = true;
                 if i == 0 {
                     sink.log(&format!("  DV: RPU parse error at frame {i}: {e}"));
                 }
@@ -112,6 +125,25 @@ pub async fn extract_rpus(
             }
         }
     }
+
+    let rpu_payloads = match source_order {
+        Ok(order) => hevc_utils::decode_to_display(rpu_payloads, &order).unwrap_or_else(|p| {
+            incomplete = true;
+            sink.log(&format!(
+                "  DV: Warning: {} RPUs for {} pictures - keeping decode order",
+                p.len(),
+                order.len()
+            ));
+            p
+        }),
+        Err(e) => {
+            incomplete = true;
+            sink.log(&format!(
+                "  DV: Warning: could not read picture order ({e}) - keeping decode order"
+            ));
+            rpu_payloads
+        }
+    };
 
     let count = rpu_payloads.len();
     sink.log(&format!(
@@ -126,6 +158,7 @@ pub async fn extract_rpus(
         rpus: rpu_payloads,
         source_profile: dovi_profile,
         converted_to_81: conversion_applied,
+        incomplete,
     })
 }
 
@@ -174,6 +207,28 @@ pub async fn inject_and_package(
     sink.log("  DV: Extracting encoded HEVC bitstream...");
     hevc_utils::demux_to_annexb(encoded_path, &encoded_hevc, sink, "DV inject").await?;
 
+    // The encoded picture order maps each output picture to the RPU of the
+    // same display position.
+    let output_order = match hevc_utils::display_order_guarded(&encoded_hevc).await {
+        Ok(o) if o.len() == rpus.rpus.len() => Some(o),
+        Ok(o) => {
+            sink.log(&format!(
+                "  DV: Warning: {} pictures for {} RPUs - injecting in decode order",
+                o.len(),
+                rpus.rpus.len()
+            ));
+            None
+        }
+        Err(e) => {
+            sink.log(&format!(
+                "  DV: Warning: could not read picture order ({e}) - injecting in decode order"
+            ));
+            None
+        }
+    };
+    let order_unverified = output_order.is_none();
+    let output_order = output_order.as_deref();
+
     // Step 2: Stream through encoded bitstream, inject RPU NALUs
     //
     // Frame boundaries are detected via `first_slice_segment_in_pic_flag`
@@ -201,7 +256,7 @@ pub async fn inject_and_package(
 
             // Inject RPU at picture boundary (end of previous frame's access unit)
             if (is_new_picture || is_non_vcl_after_vcl) && in_frame && rpu_index < rpus_ref.len() {
-                writer.write_nalu(&rpus_ref[rpu_index])?;
+                writer.write_nalu(&rpus_ref[hevc_utils::display_index(output_order, rpu_index)])?;
                 rpu_index += 1;
                 in_frame = false;
             }
@@ -226,7 +281,9 @@ pub async fn inject_and_package(
             .map_err(|e| format!("Could not append trailing RPU: {e}"))?;
         while rpu_index < rpus_ref.len() {
             f.write_all(&hevc_utils::START_CODE)
-                .and_then(|_| f.write_all(&rpus_ref[rpu_index]))
+                .and_then(|_| {
+                    f.write_all(&rpus_ref[hevc_utils::display_index(output_order, rpu_index)])
+                })
                 .map_err(|e| format!("Write error: {e}"))?;
             rpu_index += 1;
         }
@@ -366,9 +423,12 @@ pub async fn inject_and_package(
         return Ok(DoviPipelineResult {
             output_path: final_mp4_path.to_path_buf(),
             success: false,
+            order_unverified,
             message: msg,
         });
     }
+
+    hevc_utils::check_remux(encoded_path, final_mp4_path).await?;
 
     sink.log(&format!(
         "  DV: Packaged as {} (profile {})",
@@ -379,6 +439,7 @@ pub async fn inject_and_package(
     Ok(DoviPipelineResult {
         output_path: final_mp4_path.to_path_buf(),
         success: true,
+        order_unverified,
         message: format!("Dolby Vision preserved ({})", dv_profile_str),
     })
 }

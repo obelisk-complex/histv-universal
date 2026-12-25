@@ -44,6 +44,10 @@ pub(crate) enum DisplayStatus {
     Failed,
     Skipped,
     Cancelled,
+    NotConverted,
+    MetadataLost,
+    OriginalKept,
+    UnverifiedExists,
 }
 
 impl DisplayStatus {
@@ -54,6 +58,10 @@ impl DisplayStatus {
             "Failed" => Self::Failed,
             "Skipped" => Self::Skipped,
             "Cancelled" => Self::Cancelled,
+            "NotConverted" => Self::NotConverted,
+            "MetadataLost" => Self::MetadataLost,
+            "OriginalKept" => Self::OriginalKept,
+            "UnverifiedExists" => Self::UnverifiedExists,
             _ => Self::Pending,
         }
     }
@@ -66,13 +74,24 @@ impl DisplayStatus {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
+            Self::NotConverted => "Not converted",
+            Self::MetadataLost => "Metadata lost",
+            Self::OriginalKept => "Original kept",
+            Self::UnverifiedExists => "Not re-encoded",
         }
     }
 
     fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Done | Self::Failed | Self::Skipped | Self::Cancelled
+            Self::Done
+                | Self::Failed
+                | Self::Skipped
+                | Self::Cancelled
+                | Self::NotConverted
+                | Self::MetadataLost
+                | Self::OriginalKept
+                | Self::UnverifiedExists
         )
     }
 }
@@ -303,15 +322,22 @@ impl LiveDisplay {
         // Status colouring
         let (status_colour, name_colour, reset) = match item.status {
             DisplayStatus::Done => ("\x1b[32m", "", "\x1b[0m"), // green
-            DisplayStatus::Failed => ("\x1b[31m", "\x1b[31m", "\x1b[0m"), // red
+            DisplayStatus::Failed | DisplayStatus::NotConverted => {
+                ("\x1b[31m", "\x1b[31m", "\x1b[0m") // red
+            }
             DisplayStatus::Encoding => ("\x1b[36m", "\x1b[1m", "\x1b[0m"), // cyan/bold
-            DisplayStatus::Skipped => ("\x1b[33m", "", "\x1b[0m"), // yellow
-            DisplayStatus::Cancelled => ("\x1b[33m", "", "\x1b[0m"), // yellow
+            DisplayStatus::Skipped => ("\x1b[33m", "", "\x1b[0m"),         // yellow
+            DisplayStatus::Cancelled
+            | DisplayStatus::MetadataLost
+            | DisplayStatus::OriginalKept
+            | DisplayStatus::UnverifiedExists => {
+                ("\x1b[33m", "", "\x1b[0m") // yellow
+            }
             DisplayStatus::Pending => ("\x1b[2m", "\x1b[2m", "\x1b[0m"), // dim
         };
 
         buf.push_str(&format!(
-            "{}{}{:<nw$}{}  {:>9}  {:>10}  {:>10}  {:<6}  {:>10}  {:<20}  {}{:<10}{}\x1b[K\n",
+            "{}{}{:<nw$}{}  {:>9}  {:>10}  {:>10}  {:<6}  {:>10}  {:<20}  {}{:<13}{}\x1b[K\n",
             prefix,
             name_colour,
             name,

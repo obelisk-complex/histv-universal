@@ -22,6 +22,7 @@
 	let batchWasCancelled = false;     // check if batch was user-cancelled
     let themes = [];                   // Theme[]
     let selectedRows = new Set();      // indices of selected rows
+    let customCommandRunning = false;
     let batchRunning = false;
     let encoderDetectionDone = false;
     let saveDebounce = null;
@@ -91,6 +92,15 @@
     const liveStatus      = $('#live-status');
 
     // Status icons - done/failed/cancelled colours are updated by applyTheme
+    // Mirrors statusLabel in lib.js, which carries the unit tests.
+    function statusLabel(status) {
+      if (status === 'NotConverted') return 'Not converted';
+      if (status === 'MetadataLost') return 'Metadata lost';
+      if (status === 'OriginalKept') return 'Original kept';
+      if (status === 'UnverifiedExists') return 'Not re-encoded';
+      return status || 'Pending';
+    }
+
     let STATUS_ICONS = {
       pending: '',
       probing: '<svg aria-hidden="true" class="spinner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10" stroke-dasharray="31.4 31.4" stroke-linecap="round"/></svg>',
@@ -99,6 +109,10 @@
       failed: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2.5"><path d="M6 6l12 12M18 6L6 18"/></svg>',
       skipped: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 5l14 7-14 7V5z"/><line x1="19" y1="5" x2="19" y2="19"/></svg>',
       cancelled: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
+      notconverted: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#f87171" stroke-width="2.5"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+      metadatalost: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
+      originalkept: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
+      unverifiedexists: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="#fb923c" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>'
 	};
 	
 	// Flatpak mode restrictions removed — with --filesystem=host, all
@@ -203,7 +217,7 @@
         chkForceLocal.checked = cfg.forceLocal || false;
         selPostAction.value = cfg.postAction || 'None';
         toggleCustomCommand();
-        txtCustomCmd.value = cfg.customCommand || '';
+        txtCustomCmd.value = cfg.postCommand || '';
         numCountdown.value = cfg.postCountdown || 0;
         if (cfg.logDrawerOpen) {
           bottomPanelBody.classList.add('open');
@@ -238,7 +252,7 @@
               forceLocal: chkForceLocal.checked,
               postAction: selPostAction.value,
               postCountdown: parseInt(numCountdown.value, 10) || 0,
-              customCommand: txtCustomCmd.value,
+              postCommand: txtCustomCmd.value,
               targetBitrate: parseInt(numBitrate.value, 10) || 4,
               peakMultiplier: getCurrentPeakMultiplier(),
               qpI: parseInt(numQpI.value, 10) || 20,
@@ -588,6 +602,9 @@
     // and only updates cells within a row if the underlying values differ.
     // Falls back to a full rebuild when the row count changes.
     function renderQueue() {
+      // What the queue holds decides which encoders the line names. Until they
+      // are detected it shows the detection's own message.
+      if (videoEncoders.length > 0) updateEncoderSummary();
       const existingRows = queueBody.children;
 
       // Full rebuild needed if row count changed
@@ -672,7 +689,7 @@
               iconSpan.innerHTML = icon;
               badge.appendChild(iconSpan);
             }
-            badge.appendChild(document.createTextNode(item.status || 'Pending'));
+            badge.appendChild(document.createTextNode(statusLabel(item.status)));
             tr.dataset.status = statusLower;
           }
         }
@@ -778,7 +795,7 @@
           iconSpan.innerHTML = icon;
           badge.appendChild(iconSpan);
         }
-        badge.appendChild(document.createTextNode(item.status || 'Pending'));
+        badge.appendChild(document.createTextNode(statusLabel(item.status)));
         tdStatus.appendChild(badge);
         tr.appendChild(tdStatus);
         fragment.appendChild(tr);
@@ -911,6 +928,7 @@
         qpP: parseInt(numQpP.value, 10) || 22,
         crf: parseInt(numCrf.value, 10) || 20,
         rcMode: getCurrentRcMode(),
+        compat: chkCompat.checked,
         targetCodecFamily: chkCompat.checked ? 'h264' : 'hevc',
       };
     }
@@ -936,6 +954,13 @@
       return (n / 1000000).toFixed(1) + ' MB';
     }
 
+    // Compatibility mode copies only what it would write: 8-bit 4:2:0 H.264 in SDR.
+    function compatReencodes(item, settings) {
+      if (!settings.compat) return false;
+      const codec = (item.videoCodec || '').toLowerCase();
+      return codec !== 'h264' || item.isHdr || !['yuv420p', 'yuvj420p'].includes(item.pixFmt);
+    }
+
     // ── Target bitrate label (§5.7) ──
     function computeTargetBitrateLabel(item, settings) {
       const mbps = item.videoBitrateMbps;
@@ -955,7 +980,7 @@
       if (mbps > settings.target * 1.15 || (mbps > settings.target && !isSameCodec)) {
         const peak = (settings.target * settings.peakMultiplier).toFixed(1).replace(/\.0$/, '');
         return `${settings.target}/${peak}Mbps (VBR)`;
-      } else if (isNonCopyable) {
+      } else if (isNonCopyable || compatReencodes(item, settings)) {
         if (settings.rcMode === 'CRF') {
           return `CRF ${settings.crf}`;
         }
@@ -993,8 +1018,8 @@
         // VBR decision
         const estimatedBytes = (settings.target * 1000000 * item.durationSecs) / 8;
         return { bytes: Math.round(estimatedBytes), approx: false };
-      } else if (isNonCopyable) {
-        // CQP/CRF for non-copyable codecs
+      } else if (isNonCopyable || compatReencodes(item, settings)) {
+        // CQP/CRF for what cannot be copied
         return { bytes: item.sourceBytes, approx: true };
       } else if (mbps > 0) {
         // Copy decision
@@ -1561,8 +1586,9 @@
 
     function toggleCustomCommand() {
       const isNone = selPostAction.value === 'None';
-      rowCustomCmd.style.display = selPostAction.value === 'Custom Command' ? 'flex' : 'none';
-      rowCountdown.style.display = isNone ? 'none' : 'flex';
+      // .hidden wins over an inline display, so the class is what changes.
+      rowCustomCmd.classList.toggle('hidden', selPostAction.value !== 'Custom Command');
+      rowCountdown.classList.toggle('hidden', isNone);
     }
 
     function getOutputMode() {
@@ -1598,13 +1624,8 @@
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-pressed', isActive);
       }
-      if (mode === 'CRF') {
-        rowQp.style.display = 'none';
-        rowCrf.style.display = 'flex';
-      } else {
-        rowQp.style.display = 'flex';
-        rowCrf.style.display = 'none';
-      }
+      rowQp.classList.toggle('hidden', mode === 'CRF');
+      rowCrf.classList.toggle('hidden', mode !== 'CRF');
     }
 
     function isSoftwareEncoder(name) {
@@ -1792,11 +1813,34 @@
     //  ENCODER DETECTION (§8)
     // ═══════════════════════════════════════════════════════════════
     // ── Encoder summary line (§2.4.0) ──
+    // The encoder line: what each queued file will be encoded with. Mirrors the
+    // per-file codec choice in resolve_file_settings (encoder.rs).
+    function encoderSummaryText(items, options, encoders) {
+      const families = new Set(items.map(item => {
+        const source = (item.videoCodec || '').toLowerCase();
+        if (options.compat || source === 'h264') return 'h264';
+        if (source === 'av1' && options.preserveAv1) return 'av1';
+        return 'hevc';
+      }));
+      if (families.size === 0) families.add(options.compat ? 'h264' : 'hevc');
+      const software = { h264: 'libx264', hevc: 'libx265', av1: 'libsvtav1' };
+      const labels = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1' };
+      const parts = Object.keys(labels).filter(f => families.has(f)).map(family => {
+        const found = encoders.filter(e => e.codecFamily === family);
+        const match = found.find(e => e.isHardware) || found[0];
+        const name = options.precision || !match ? software[family] : match.name;
+        return `${name} (${name.startsWith('lib') ? 'SW' : 'HW'}) - ${labels[family]}`;
+      });
+      return `Encoder: ${parts.join(', ')}`;
+    }
+
     function updateEncoderSummary() {
-      const { family, encoder } = resolveActiveEncoder();
-      const isHw = !encoder.startsWith('lib');
-      const familyLabel = family === 'h264' ? 'H.264' : family === 'av1' ? 'AV1' : 'HEVC';
-      encoderSummary.textContent = `Encoder: ${encoder} (${isHw ? 'HW' : 'SW'}) - ${familyLabel}`;
+      const options = {
+        compat: chkCompat.checked,
+        preserveAv1: chkPreserveAv1.checked,
+        precision: chkPrecision.checked,
+      };
+      encoderSummary.textContent = encoderSummaryText(queueData, options, videoEncoders);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -2012,12 +2056,12 @@
         const hasSelection = selectedRows.size > 0;
         const hasTerminal = queueData.some(i => {
           const s = (i.status || '').toLowerCase();
-          return s === 'done' || s === 'failed' || s === 'skipped' || s === 'cancelled';
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept', 'unverifiedexists'].includes(s);
         });
         const selectedHasTerminal = hasSelection && Array.from(selectedRows).some(idx => {
           if (idx >= queueData.length) return false;
           const s = (queueData[idx].status || '').toLowerCase();
-          return s === 'done' || s === 'failed' || s === 'skipped' || s === 'cancelled';
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept', 'unverifiedexists'].includes(s);
         });
 
         const setCtxState = (id, disabled) => {
@@ -2216,7 +2260,10 @@
     function setupBottomButtons() {
       btnStart.addEventListener('click', startBatch);
       btnCancelCur.addEventListener('click', () => invoke('cancel_current'));
-      btnCancelAll.addEventListener('click', () => { batchWasCancelled = true; invoke('cancel_all'); });
+      btnCancelAll.addEventListener('click', () => {
+        if (customCommandRunning) invoke('cancel_custom_command');
+        if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
+      });
       btnPause.addEventListener('click', togglePause);
 
       // Browse output folder
@@ -2236,7 +2283,7 @@
     function updateBatchButtons() {
       // Single pass over queueData for both button state and summary (#10)
       let hasPending = false;
-      const counts = { pending: 0, done: 0, failed: 0, skipped: 0, cancelled: 0, encoding: 0, probing: 0 };
+      const counts = { pending: 0, done: 0, failed: 0, skipped: 0, cancelled: 0, encoding: 0, probing: 0, originalkept: 0, unverifiedexists: 0 };
       for (let i = 0; i < queueData.length; i++) {
         const s = (queueData[i].status || 'pending').toLowerCase();
         if (s === 'pending') hasPending = true;
@@ -2245,7 +2292,7 @@
 
       btnStart.disabled = !encoderDetectionDone || batchRunning || !hasPending;
       btnCancelCur.disabled = !batchRunning;
-      btnCancelAll.disabled = !batchRunning;
+      btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
 
       // Start button tooltip - explain why it's disabled
@@ -2277,7 +2324,37 @@
       if (counts.failed > 0)    parts.push(`${counts.failed} failed`);
       if (counts.skipped > 0)   parts.push(`${counts.skipped} skipped`);
       if (counts.cancelled > 0) parts.push(`${counts.cancelled} cancelled`);
+      if (counts.originalkept > 0) parts.push(`${counts.originalkept} original kept`);
+      if (counts.unverifiedexists > 0) parts.push(`${counts.unverifiedexists} not re-encoded`);
       queueSummary.textContent = `(${total} - ${parts.join(', ')})`;
+    }
+
+    // The settings sent with `start_batch` and `preflight_check`.
+    function batchSettings() {
+      return {
+        outputFolder: txtOutputFolder.value,
+        outputMode: getOutputMode(),
+        outputContainer: 'auto',
+        targetBitrate: parseFloat(numBitrate.value) || 4,
+        peakMultiplier: getCurrentPeakMultiplier(),
+        qpI: parseInt(numQpI.value, 10) || 20,
+        qpP: parseInt(numQpP.value, 10) || 22,
+        crf: parseInt(numCrf.value, 10) || 20,
+        rateControlMode: getCurrentRcMode(),
+        pixFmt: chkHdr.checked ? 'p010le' : 'yuv420p',
+        precisionMode: chkPrecision.checked,
+        compatibilityMode: chkCompat.checked,
+        preserveAv1: chkPreserveAv1.checked,
+        threads: parseInt(numThreads.value, 10) || 0,
+        lowPriority: chkLowPriority.checked,
+        overwrite: chkOverwrite.checked,
+        deleteSource: chkDeleteSource.checked,
+        saveLog: chkSaveLog.checked,
+        showToast: chkToast.checked,
+        postAction: selPostAction.value,
+        postCountdown: parseInt(numCountdown.value, 10) || 0,
+        forceLocal: chkForceLocal.checked,
+      };
     }
 
     // ── Start batch (§10.1) ──
@@ -2290,7 +2367,7 @@
       // Pre-flight DV/HDR10+ check
       if (!skipPreflight) {
         try {
-          const warnings = await invoke('preflight_check');
+          const warnings = await invoke('preflight_check', { settings: batchSettings() });
           if (warnings && warnings.length > 0) {
             const action = await showPreflightModal(warnings);
             if (action === 'cancel') return;
@@ -2300,8 +2377,8 @@
                 await invoke('download_mp4box');
                 appendLog('[preflight] MP4Box installed - starting encode');
                 // Re-run preflight; if clear, fall through to start
-                const recheck = await invoke('preflight_check');
-                if (recheck && recheck.length > 0) {
+                const recheck = await invoke('preflight_check', { settings: batchSettings() });
+                if (recheck && recheck.some(w => w.missingTool)) {
                   appendLog('[preflight] Warning: some files still affected after download');
                 }
               } catch (e) {
@@ -2345,32 +2422,7 @@
 
     async function doStartBatch() {
       try {
-        await invoke('start_batch', {
-          settings: {
-            outputFolder: txtOutputFolder.value,
-            outputMode: getOutputMode(),
-            outputContainer: 'auto',
-            targetBitrate: parseFloat(numBitrate.value) || 4,
-            peakMultiplier: getCurrentPeakMultiplier(),
-            qpI: parseInt(numQpI.value, 10) || 20,
-            qpP: parseInt(numQpP.value, 10) || 22,
-            crf: parseInt(numCrf.value, 10) || 20,
-            rateControlMode: getCurrentRcMode(),
-            pixFmt: chkHdr.checked ? 'p010le' : 'yuv420p',
-            precisionMode: chkPrecision.checked,
-            compatibilityMode: chkCompat.checked,
-            preserveAv1: chkPreserveAv1.checked,
-            threads: parseInt(numThreads.value, 10) || 0,
-            lowPriority: chkLowPriority.checked,
-            overwrite: chkOverwrite.checked,
-            deleteSource: chkDeleteSource.checked,
-            saveLog: chkSaveLog.checked,
-            showToast: chkToast.checked,
-            postAction: selPostAction.value,
-            postCountdown: parseInt(numCountdown.value, 10) || 0,
-            forceLocal: chkForceLocal.checked,
-          }
-        });
+        await invoke('start_batch', { settings: batchSettings() });
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
@@ -2639,9 +2691,14 @@
     async function executePostAction(action) {
       try {
         if (action === 'Custom Command') {
-          // Custom command is handled differently - just log it for now
-          appendLog(`[post-batch] Executing custom command: ${txtCustomCmd.value}`);
-          // The backend could handle this, but for custom we'd invoke a separate command
+          customCommandRunning = true;
+          updateBatchButtons();
+          try {
+            await invoke('run_custom_command', { command: txtCustomCmd.value });
+          } finally {
+            customCommandRunning = false;
+            updateBatchButtons();
+          }
         } else {
           await invoke('execute_post_batch_action', { action });
         }
@@ -2823,7 +2880,7 @@
               iconSpan.innerHTML = icon;
               badge.appendChild(iconSpan);
             }
-            badge.appendChild(document.createTextNode(status || 'Pending'));
+            badge.appendChild(document.createTextNode(statusLabel(status)));
             tr.dataset.status = statusLower;
           }
         } else {
