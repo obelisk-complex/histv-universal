@@ -601,6 +601,9 @@
     // and only updates cells within a row if the underlying values differ.
     // Falls back to a full rebuild when the row count changes.
     function renderQueue() {
+      // What the queue holds decides which encoders the line names. Until they
+      // are detected it shows the detection's own message.
+      if (videoEncoders.length > 0) updateEncoderSummary();
       const existingRows = queueBody.children;
 
       // Full rebuild needed if row count changed
@@ -1801,11 +1804,34 @@
     //  ENCODER DETECTION (§8)
     // ═══════════════════════════════════════════════════════════════
     // ── Encoder summary line (§2.4.0) ──
+    // The encoder line: what each queued file will be encoded with. Mirrors the
+    // per-file codec choice in resolve_file_settings (encoder.rs).
+    function encoderSummaryText(items, options, encoders) {
+      const families = new Set(items.map(item => {
+        const source = (item.videoCodec || '').toLowerCase();
+        if (options.compat || source === 'h264') return 'h264';
+        if (source === 'av1' && options.preserveAv1) return 'av1';
+        return 'hevc';
+      }));
+      if (families.size === 0) families.add(options.compat ? 'h264' : 'hevc');
+      const software = { h264: 'libx264', hevc: 'libx265', av1: 'libsvtav1' };
+      const labels = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1' };
+      const parts = Object.keys(labels).filter(f => families.has(f)).map(family => {
+        const found = encoders.filter(e => e.codecFamily === family);
+        const match = found.find(e => e.isHardware) || found[0];
+        const name = options.precision || !match ? software[family] : match.name;
+        return `${name} (${name.startsWith('lib') ? 'SW' : 'HW'}) - ${labels[family]}`;
+      });
+      return `Encoder: ${parts.join(', ')}`;
+    }
+
     function updateEncoderSummary() {
-      const { family, encoder } = resolveActiveEncoder();
-      const isHw = !encoder.startsWith('lib');
-      const familyLabel = family === 'h264' ? 'H.264' : family === 'av1' ? 'AV1' : 'HEVC';
-      encoderSummary.textContent = `Encoder: ${encoder} (${isHw ? 'HW' : 'SW'}) - ${familyLabel}`;
+      const options = {
+        compat: chkCompat.checked,
+        preserveAv1: chkPreserveAv1.checked,
+        precision: chkPrecision.checked,
+      };
+      encoderSummary.textContent = encoderSummaryText(queueData, options, videoEncoders);
     }
 
     // ═══════════════════════════════════════════════════════════════
