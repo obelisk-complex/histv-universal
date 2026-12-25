@@ -260,13 +260,12 @@ pub async fn inject_hdr10plus(
 
     // Step 3: Remux the injected bitstream with the other tracks of the encoded output
     sink.log("  HDR10+: Remuxing with injected metadata...");
-    let remux_output = ffbin::ffmpeg_command()
+    let mut remux = ffbin::ffmpeg_command();
+    remux
         .args(remux_args(&injected_hevc, encoded_path, output_path))
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch ffmpeg for remux: {e}"))?
-        .wait_with_output()
+        .stderr(std::process::Stdio::piped());
+    let remux_output = crate::suspend::helper_output(&mut remux)
         .await
         .map_err(|e| format!("Failed to remux: {e}"))?;
 

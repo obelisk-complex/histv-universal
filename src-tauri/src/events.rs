@@ -108,6 +108,12 @@ pub trait BatchControl: Send + Sync {
     fn is_paused(&self) -> bool;
     fn clear_cancel_current(&self);
 
+    /// False once the user unticks "Delete source" while the batch runs.
+    /// It can only withhold a deletion the batch was started with.
+    fn delete_source_allowed(&self) -> bool {
+        true
+    }
+
     // ── Overwrite policy ───────────────────────────────────────
     fn overwrite_always(&self) -> bool;
     fn set_overwrite_always(&self);

@@ -276,14 +276,6 @@ struct Candidate {
 
 #[cfg(feature = "downloader")]
 impl Candidate {
-    fn unverified(url: &str, archive_type: &'static str) -> Self {
-        Self {
-            url: url.to_string(),
-            archive_type,
-            sha256: None,
-        }
-    }
-
     /// An asset of the histv release, verified against `sha256`.
     #[allow(dead_code)] // unused on platforms without a histv build
     fn histv(asset: &str, archive_type: &'static str, sha256: &'static str) -> Self {
@@ -298,79 +290,41 @@ impl Candidate {
     }
 }
 
-/// Download candidates for the platform-appropriate ffmpeg static build,
-/// tried in order. The histv release comes first and is verified; the
-/// third-party builds after it are unverified fallbacks.
+/// Where the platform's ffmpeg is downloaded from: HISTV's own release, and
+/// nothing else. Empty on a platform it has no build for.
 #[cfg(feature = "downloader")]
 fn download_urls() -> Vec<Candidate> {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
-        vec![
-            Candidate::histv(
-                "histv-ffmpeg-windows-x64.zip",
-                "zip",
-                histv_release::SHA256_WINDOWS_X64,
-            ),
-            Candidate::unverified(
-                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
-                "zip",
-            ),
-            Candidate::unverified(
-                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-gpl-7.1.zip",
-                "zip",
-            ),
-        ]
+        vec![Candidate::histv(
+            "histv-ffmpeg-windows-x64.zip",
+            "zip",
+            histv_release::SHA256_WINDOWS_X64,
+        )]
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
-        vec![
-            Candidate::histv(
-                "histv-ffmpeg-linux-x64.tar.gz",
-                "tar.gz",
-                histv_release::SHA256_LINUX_X64,
-            ),
-            Candidate::unverified(
-                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
-                "tar.xz",
-            ),
-            Candidate::unverified(
-                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-linux64-gpl-7.1.tar.xz",
-                "tar.xz",
-            ),
-            Candidate::unverified(
-                "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
-                "tar.xz",
-            ),
-        ]
+        vec![Candidate::histv(
+            "histv-ffmpeg-linux-x64.tar.gz",
+            "tar.gz",
+            histv_release::SHA256_LINUX_X64,
+        )]
     }
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
     {
-        // BtbN does not publish macOS x86_64 builds; only the evermeet
-        // universal/x64 archive is available as a fallback. If evermeet is
-        // down, users should install via Homebrew (`brew install ffmpeg`).
-        vec![
-            Candidate::histv(
-                "histv-ffmpeg-macos-x64.zip",
-                "zip",
-                histv_release::SHA256_MACOS_X64,
-            ),
-            Candidate::unverified("https://evermeet.cx/ffmpeg/get/zip", "zip"),
-        ]
+        vec![Candidate::histv(
+            "histv-ffmpeg-macos-x64.zip",
+            "zip",
+            histv_release::SHA256_MACOS_X64,
+        )]
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
-        vec![
-            Candidate::histv(
-                "histv-ffmpeg-macos-arm64.zip",
-                "zip",
-                histv_release::SHA256_MACOS_ARM64,
-            ),
-            Candidate::unverified("https://evermeet.cx/ffmpeg/get/zip", "zip"),
-            Candidate::unverified(
-                "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-macosarm64-gpl.zip",
-                "zip",
-            ),
-        ]
+        vec![Candidate::histv(
+            "histv-ffmpeg-macos-arm64.zip",
+            "zip",
+            histv_release::SHA256_MACOS_ARM64,
+        )]
     }
     // No known source for other platforms
     #[cfg(not(any(
@@ -382,20 +336,6 @@ fn download_urls() -> Vec<Candidate> {
     {
         vec![]
     }
-}
-
-/// Download URL candidates for ffprobe on platforms where it is bundled separately.
-/// On macOS (evermeet.cx), ffmpeg and ffprobe are separate downloads.
-/// The BtbN builds include ffprobe in the main archive so only evermeet needs this.
-#[cfg(all(feature = "downloader", target_os = "macos"))]
-fn ffprobe_download_urls() -> Vec<(&'static str, &'static str)> {
-    vec![("https://evermeet.cx/ffmpeg/get/ffprobe/zip", "zip")]
-}
-
-#[cfg(all(feature = "downloader", not(target_os = "macos")))]
-fn ffprobe_download_urls() -> Vec<(&'static str, &'static str)> {
-    // On Windows/Linux, ffprobe is included in the main archive
-    vec![]
 }
 
 // ── Download & extraction ───────────────────────────────────────
@@ -426,7 +366,6 @@ fn client_with_timeouts(
 
 /// Download ffmpeg and ffprobe to the given directory.
 /// Uses reqwest for cross-platform HTTP with progress reporting.
-/// Tries each URL in the fallback chain until one succeeds.
 /// Returns Ok(()) on success.
 #[cfg(feature = "downloader")]
 pub async fn download_to_dir(
@@ -436,7 +375,7 @@ pub async fn download_to_dir(
     let urls = download_urls();
     if urls.is_empty() {
         return Err("Automatic download is not available on this platform \
-                     (install ffmpeg manually, e.g. via Homebrew on macOS)"
+                     (install ffmpeg manually)"
             .to_string());
     }
 
@@ -446,36 +385,7 @@ pub async fn download_to_dir(
 
     download_from_candidates(&client, &urls, target_dir, "ffmpeg", sink)
         .await
-        .map_err(|e| format!("All download mirrors failed: {e}"))?;
-
-    // On macOS, the evermeet fallback ships ffprobe separately. Skip it when
-    // the primary archive already provided one.
-    let probe_urls = ffprobe_download_urls();
-    if !probe_urls.is_empty() && !target_dir.join(format!("ffprobe{EXE_EXT}")).exists() {
-        sink.ffmpeg_download_progress("Downloading ffprobe");
-        let mut probe_ok = false;
-        let mut probe_err = String::new();
-        for (i, (url, archive_type)) in probe_urls.iter().enumerate() {
-            let candidate = Candidate::unverified(url, archive_type);
-            match download_file(&client, &candidate, target_dir, "ffprobe", sink).await {
-                Ok(()) => {
-                    probe_ok = true;
-                    break;
-                }
-                Err(e) => {
-                    probe_err = e;
-                    if i + 1 < probe_urls.len() {
-                        sink.log(&format!(
-                            "[ffmpeg] ffprobe mirror {url} failed ({probe_err}), trying next..."
-                        ));
-                    }
-                }
-            }
-        }
-        if !probe_ok {
-            return Err(format!("All ffprobe download mirrors failed: {probe_err}"));
-        }
-    }
+        .map_err(|e| format!("Download failed: {e}"))?;
 
     // Verify the binaries exist
     let ffmpeg_name = format!("ffmpeg{EXE_EXT}");
@@ -516,7 +426,7 @@ async fn download_from_candidates(
                     if last_err.starts_with("Checksum mismatch") {
                         sink.log(&format!(
                             "[ffmpeg] WARNING: {url} did not match its pinned checksum ({last_err}). \
-                             Trying the next source, which is not checksum-verified."
+                             Trying the next source."
                         ));
                     } else {
                         sink.log(&format!(
@@ -1367,17 +1277,18 @@ mod download_tests {
     }
 
     #[test]
-    fn candidate_list_puts_verified_histv_release_first() {
+    fn only_verified_histv_builds_are_downloaded() {
         let list = download_urls();
         if list.is_empty() {
             return; // platform without a download source
         }
-        let first = &list[0];
-        assert!(first
-            .url
-            .contains("/releases/download/ffmpeg-n8.1.3-histv.2/histv-ffmpeg-"));
-        assert!(first.sha256.is_some());
-        assert!(list[1..].iter().all(|c| c.sha256.is_none()));
+        for candidate in &list {
+            assert!(candidate.url.starts_with(
+                "https://github.com/obelisk-complex/histv-universal/releases/download/\
+                 ffmpeg-n8.1.3-histv.2/histv-ffmpeg-"
+            ));
+            assert!(candidate.sha256.is_some());
+        }
     }
 
     // ── Local HTTP server and archive fixtures (Linux only: uses tar) ──
@@ -1706,8 +1617,7 @@ mod download_tests {
                 .find(|l| l.contains("/tampered.tar.gz"))
                 .unwrap_or_default();
             assert!(
-                mismatch_line.contains("did not match its pinned checksum")
-                    && mismatch_line.contains("not checksum-verified"),
+                mismatch_line.contains("did not match its pinned checksum"),
                 "{logs}"
             );
             // A plain failure keeps the generic wording.

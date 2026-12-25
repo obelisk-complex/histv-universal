@@ -490,13 +490,14 @@ const SYNC_TOLERANCE: f64 = 0.05;
 
 /// The kind of every audio, subtitle and attachment stream, in order of kind.
 async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
-    let out = crate::ffmpeg::ffprobe_command()
+    let mut probe = crate::ffmpeg::ffprobe_command();
+    probe
         .args(["-v", "error", "-show_entries", "stream=codec_type"])
         .args(["-of", "csv=p=0"])
         .arg(path)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stderr(std::process::Stdio::piped());
+    let out = crate::suspend::helper_output(&mut probe)
         .await
         .map_err(|e| format!("Could not check the tracks: {e}"))?;
     if !out.status.success() {
@@ -513,13 +514,14 @@ async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
 
 /// Presentation times of one stream, in order. Empty when there is none.
 async fn packet_times(path: &Path, stream: &str) -> Result<Vec<f64>, String> {
-    let out = crate::ffmpeg::ffprobe_command()
+    let mut probe = crate::ffmpeg::ffprobe_command();
+    probe
         .args(["-v", "error", "-select_streams", stream])
         .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
         .arg(path)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stderr(std::process::Stdio::piped());
+    let out = crate::suspend::helper_output(&mut probe)
         .await
         .map_err(|e| format!("Could not check the timing: {e}"))?;
     if !out.status.success() {
@@ -583,7 +585,8 @@ pub async fn demux_to_annexb(
     sink: &dyn crate::events::EventSink,
     label: &str,
 ) -> Result<(), String> {
-    let demux_output = crate::ffmpeg::ffmpeg_command()
+    let mut demux = crate::ffmpeg::ffmpeg_command();
+    demux
         .args([
             "-y",
             "-i",
@@ -599,12 +602,10 @@ pub async fn demux_to_annexb(
             &output_path.to_string_lossy(),
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch ffmpeg for {label} demux: {e}"))?
-        .wait_with_output()
+        .stderr(std::process::Stdio::piped());
+    let demux_output = crate::suspend::helper_output(&mut demux)
         .await
-        .map_err(|e| format!("Failed to wait for ffmpeg {label} demux: {e}"))?;
+        .map_err(|e| format!("Failed to run ffmpeg for {label} demux: {e}"))?;
 
     if !demux_output.status.success() {
         let stderr = String::from_utf8_lossy(&demux_output.stderr);

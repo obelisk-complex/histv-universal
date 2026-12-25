@@ -377,6 +377,20 @@ fn unescape_mount_path(s: &str) -> String {
 
 // ── macOS mount table parsing ──────────────────────────────────
 
+/// The device, mount point and filesystem type on a line of `mount` output:
+/// `<device> on <mount_point> (<fs_type>, <options>...)`.
+#[cfg(any(target_os = "macos", test))]
+fn split_mount_line(line: &str) -> Option<(&str, &str, &str)> {
+    let (device, rest) = line.split_once(" on ")?;
+    let (mount_point, options) = rest.rsplit_once(" (")?;
+    if mount_point.is_empty() {
+        return None;
+    }
+    let options = options.strip_suffix(')').unwrap_or(options);
+    let fs_type = options.split(',').next().unwrap_or("").trim();
+    Some((device, mount_point, fs_type))
+}
+
 #[cfg(target_os = "macos")]
 fn parse_mount_table() -> Vec<MountEntry> {
     // Parse `mount` output. Each line looks like:
@@ -394,21 +408,13 @@ fn parse_mount_table() -> Vec<MountEntry> {
     let mut entries: Vec<MountEntry> = output
         .lines()
         .filter_map(|line| {
-            // Format: <device> on <mount_point> (<fs_type>, <options>...)
-            let on_idx = line.find(" on ")?;
-            let paren_idx = line.rfind(" (")?;
-            if paren_idx <= on_idx + 4 {
-                return None;
-            }
-            let mount_point = &line[on_idx + 4..paren_idx];
-            let opts_str = &line[paren_idx + 2..line.len().saturating_sub(1)];
-            let fs_type = opts_str.split(',').next().unwrap_or("").trim().to_string();
+            let (device, mount_point, fs_type) = split_mount_line(line)?;
+            let fs_type = fs_type.to_string();
             // macOS: treat FUSE mounts as remote unless the mount source
             // starts with /dev/, which indicates a local block device
             // (e.g. NTFS-3G mounting a USB drive via macFUSE).
             // macfuse/osxfuse types need device-field heuristics to
             // distinguish sshfs/rclone from local FUSE (e.g. ext4fuse).
-            let device = &line[..on_idx];
             let is_macfuse = MACFUSE_FS_TYPES.iter().any(|ft| *ft == fs_type);
             let is_remote = REMOTE_FS_TYPES.iter().any(|rt| *rt == fs_type)
                 || (fs_type.starts_with("fuse.") && !device.starts_with("/dev/"))
@@ -475,6 +481,19 @@ fn parse_mount_table() -> Vec<MountEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_off_mount_line_is_read_not_a_panic() {
+        assert_eq!(
+            split_mount_line("nas:/v on /Volumes/My NAS (nfs, nosuid)"),
+            Some(("nas:/v", "/Volumes/My NAS", "nfs"))
+        );
+        // Lines that end where the options should be, or inside a character.
+        assert_eq!(split_mount_line("a on /b ("), Some(("a", "/b", "")));
+        assert_eq!(split_mount_line("a on /b (né"), Some(("a", "/b", "né")));
+        assert_eq!(split_mount_line("a on  (nfs)"), None);
+        assert_eq!(split_mount_line("nothing here"), None);
+    }
 
     // ── Linux-only tests ──────────────────────────────────────────
 

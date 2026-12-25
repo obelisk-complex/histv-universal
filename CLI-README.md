@@ -204,7 +204,7 @@ When the output folder is inside a folder you named as an input, or contains one
 | `--local-tmp <DIR>` | | Folder for local copies of network files. Overrides `HISTV_TMP`. |
 | `--disk-limit <PCT>` | `off` | Pause when the output drive reaches this usage (50-99). Turns on `--delete-source`. |
 | `--disk-resume <PCT>` | start level | Resume when free space reaches this percentage of the drive |
-| `--post-command <CMD>` | | Run a shell command when the batch ends |
+| `--post-command <CMD>` | | Run a shell command when the batch ends, unless it was cancelled |
 | `--save-log` | | Write a log file to the `--output` folder (which must exist in `replace` and `beside` modes) |
 | `--log-level <LEVEL>` | `normal` | `quiet`, `normal`, `verbose` |
 

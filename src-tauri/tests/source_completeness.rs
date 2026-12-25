@@ -1341,3 +1341,391 @@ fn picture_subtitles_left_out_of_mp4_keep_the_original_and_the_text_lines() {
         }
     }
 }
+
+/// With `-e libsvtav1` alone the MP4 was tagged `hvc1`, on which ffmpeg 6.1
+/// never exits.
+#[test]
+fn a_forced_av1_encoder_writes_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.mp4");
+    plain(&src);
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = settings("folder", &out, ENCODE);
+    s.video_encoder = "libsvtav1".to_string();
+    s.codec_family = "auto".to_string();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(video_codec(&out.join("f.mp4")).trim(), "av1", "{log}");
+}
+
+/// An MPEG-TS whose picture changes size halfway, as broadcasts do. ffmpeg
+/// scales or crops the second half to the first size and exits 0.
+#[test]
+fn a_picture_that_changes_size_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for sizes in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let parts: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|size| {
+                let part = dir.path().join(format!("{size}.ts"));
+                let video = format!("testsrc2=s={size}:r=24:d=6");
+                make(&part, &video, &["-c:v", "libx264", "-c:a", "aac"]);
+                let bytes = std::fs::read(&part).unwrap();
+                std::fs::remove_file(part).unwrap();
+                bytes
+            })
+            .collect();
+        let src = dir.path().join("r.ts");
+        std::fs::write(&src, parts.concat()).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("changes picture size"), "{log}");
+    }
+}
+
+/// Which of `path`'s subtitle tracks are marked default.
+fn subtitle_defaults(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "stream_disposition=default"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().replace('\n', " ")
+}
+
+#[test]
+fn mp4_marks_only_the_sources_default_subtitle_tracks() {
+    if !setup() {
+        return;
+    }
+    for (first, second, wanted) in [
+        ("0", "0", "0 0 "),
+        ("0", "default", "0 1 "),
+        ("default", "0", "1 0 "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir.path().join("t.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nline\n").unwrap();
+        let srt = srt.to_string_lossy().into_owned();
+        let src = dir.path().join("d.mkv");
+        let args = [
+            "-i",
+            &srt,
+            "-i",
+            &srt,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "copy",
+            "-disposition:s:0",
+            first,
+            "-disposition:s:1",
+            second,
+        ];
+        make(&src, VIDEO, &args);
+        assert_eq!(subtitle_defaults(&src), wanted);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert_eq!(
+            subtitle_defaults(&dir.path().join("d.mp4")),
+            wanted,
+            "{log}"
+        );
+    }
+}
+
+/// An MP4 that starts ten seconds in, with a text track. The track holds an
+/// empty sample from zero up to its first line.
+fn make_late_with_text(path: &Path) {
+    let plain_part = path.with_file_name("plain.mp4");
+    plain(&plain_part);
+    let srt = path.with_file_name("late.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,000\nline\n").unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&plain_part)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"])
+        .args(["-output_ts_offset", "10", "-movflags", "+faststart"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(plain_part).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn a_late_mp4_with_a_text_track_is_replaced_and_a_damaged_one_is_not() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("late.mp4");
+        make_late_with_text(&src);
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+
+        for damage in [truncate, hole] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("late.mp4");
+            make_late_with_text(&src);
+            damage(&src);
+            let before = std::fs::read(&src).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+            assert_ne!(item.status, QueueItemStatus::Done, "{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        }
+    }
+}
+
+/// An MPEG-TS of `parts` end to end, each the arguments that make it. The
+/// second number is how many video packets are dropped from a part's start.
+fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
+    let mut whole = Vec::new();
+    for (video, args, drop) in parts {
+        let part = path.with_file_name("part.ts");
+        make(&part, video, args);
+        if *drop > 0 {
+            let cut = path.with_file_name("cut.ts");
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&part)
+                .args(["-c", "copy", "-bsf:v"])
+                .arg(format!("noise=drop=lt(n\\,{drop})"))
+                .arg(&cut)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::rename(cut, &part).unwrap();
+        }
+        whole.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(part).unwrap();
+    }
+    std::fs::write(path, whole).unwrap();
+}
+
+fn assert_original_kept(src: &Path, s: &BatchSettings, why: &str) {
+    let before = std::fs::read(src).unwrap();
+    let (item, log) = run(src, s, false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(src).unwrap() == before, "{log}");
+    assert!(log.contains(why), "{log}");
+}
+
+/// Intra refresh writes no keyframe after the first, so the new size starts on
+/// a frame that is not one.
+#[test]
+fn a_picture_that_changes_size_between_keyframes_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let args = [
+        "-c:v",
+        "libx264",
+        "-x264-params",
+        "intra-refresh=1:repeat-headers=1:keyint=12:bframes=0",
+        "-c:a",
+        "aac",
+    ];
+    for [a, b] in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let video = |size| format!("testsrc2=s={size}:r=24:d=4");
+        // Twelve dropped: the second part starts on a refresh boundary and
+        // decodes without an error.
+        spliced(&src, &[(&video(a), &args, 0), (&video(b), &args, 12)]);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "changes picture size");
+    }
+}
+
+#[test]
+fn a_pixel_aspect_that_changes_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for [a, b] in [["16/15", "64/45"], ["64/45", "16/15"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let video = "testsrc2=s=720x576:r=25:d=4";
+        let (a, b) = (format!("setsar={a}"), format!("setsar={b}"));
+        let args = |sar| ["-vf", sar, "-c:v", "mpeg2video", "-c:a", "aac"];
+        spliced(&src, &[(video, &args(&a), 0), (video, &args(&b), 0)]);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "pixel aspect");
+    }
+}
+
+/// Six seconds of AC-3 in each of `channels` in turn.
+fn changing_audio(path: &Path, channels: &[&str]) {
+    let args: Vec<[&str; 6]> = channels
+        .iter()
+        .map(|n| ["-c:v", "libx264", "-c:a", "ac3", "-ac", n])
+        .collect();
+    let parts: Vec<(&str, &[&str], u32)> = args.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+    spliced(path, &parts);
+}
+
+#[test]
+fn audio_that_changes_to_more_channels_partway_keeps_the_original_when_transcoded() {
+    if !setup() {
+        return;
+    }
+    for channels in [&["2", "6", "2"][..], &["2", "6"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_audio(&src, channels);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.audio_encoder = "aac".into();
+        assert_original_kept(&src, &s, "audio channels");
+    }
+}
+
+/// A copy keeps every change, and a transcode that starts with the most
+/// channels loses none.
+#[test]
+fn a_source_that_changes_partway_and_loses_nothing_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for (channels, encoder) in [(["2", "6", "2"], "auto"), (["6", "2", "6"], "aac")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_audio(&src, &channels);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.audio_encoder = encoder.into();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{encoder} {log}");
+    }
+}
+
+/// Six seconds of film starting at `offset`, with text subtitles timed from
+/// zero.
+fn late_start(path: &Path, offset: &str, cues: &str) {
+    let film = path.with_file_name("film.mp4");
+    plain(&film);
+    let srt = path.with_file_name("cues.srt");
+    std::fs::write(&srt, cues).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-itsoffset", offset, "-i"])
+        .arg(&film)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s"])
+        .arg(if path.extension().unwrap() == "mp4" {
+            "mov_text"
+        } else {
+            "srt"
+        })
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(film).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+/// ffmpeg writes such a cue at a negative time and stretches the lines after
+/// it.
+#[test]
+fn a_cue_before_a_late_starting_mp4_film_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let later = "2\n00:00:05,000 --> 00:00:06,000\nINFILM\n\n";
+    for (offset, first) in [
+        ("10", "1\n00:00:03,000 --> 00:00:04,000\nEARLY\n\n"),
+        ("2", "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n"),
+        ("2", "1\n00:00:01,000 --> 00:00:04,000\nSTRADDLE\n\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("l.mp4");
+        let cues = if offset == "10" {
+            format!("{first}2\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n")
+        } else {
+            format!("{first}{later}")
+        };
+        late_start(&src, offset, &cues);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "Original kept: ");
+    }
+}
+
+#[test]
+fn a_late_starting_film_whose_cues_survive_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    let early = "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n";
+    let inside = "1\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n";
+    for (name, offset, cues) in [("in.mp4", "10", inside), ("early.mkv", "2", early)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        late_start(&src, offset, cues);
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+    }
+}
+
+/// MP4 and MKV state one aspect over the bitstream's.
+#[test]
+fn a_pixel_aspect_that_changes_inside_mp4_or_mkv_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let video = "testsrc2=s=720x576:r=25:d=4";
+    let args = |sar| ["-vf", sar, "-c:v", "libx264", "-c:a", "aac"];
+    for name in ["r.mp4", "r.mkv"] {
+        let dir = tempfile::tempdir().unwrap();
+        let ts = dir.path().join("joined.ts");
+        let (a, b) = (args("setsar=16/15"), args("setsar=64/45"));
+        spliced(&ts, &[(video, &a, 0), (video, &b, 0)]);
+        let src = dir.path().join(name);
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&ts)
+            .args(["-c", "copy"])
+            .arg(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_file(ts).unwrap();
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "pixel aspect");
+        // A copy keeps the change.
+        for out in video_files(dir.path()) {
+            if out.contains("unverified") {
+                std::fs::remove_file(dir.path().join(out)).unwrap();
+            }
+        }
+        let s = settings("replace", dir.path(), COPY);
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+    }
+}

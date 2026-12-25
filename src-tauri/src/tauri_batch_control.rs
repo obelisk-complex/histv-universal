@@ -64,6 +64,13 @@ impl BatchControl for GuiBatchControl {
         });
     }
 
+    fn delete_source_allowed(&self) -> bool {
+        self.block_on(async {
+            let b = self.state.batch.lock().await;
+            !b.delete_source_unticked
+        })
+    }
+
     fn overwrite_always(&self) -> bool {
         self.block_on(async {
             let b = self.state.batch.lock().await;

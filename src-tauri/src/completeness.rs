@@ -8,7 +8,9 @@
 //! - the whole source decodes without an error, copied streams included;
 //! - its packets reach the length its container declares;
 //! - the output has as many video, audio and subtitle tracks;
-//! - each video and audio track of the output is as long as the source's.
+//! - each video and audio track of the output is as long as the source's;
+//! - what changes partway (picture size, pixel shape, channel count) changes
+//!   in the output too.
 //!
 //! Anything that cannot be read or measured keeps the source.
 
@@ -19,6 +21,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
 use crate::events::{BatchControl, EventSink};
+use crate::stall;
 
 /// Seconds a length may fall short before it counts.
 const TOLERANCE_SECS: f64 = 0.5;
@@ -47,7 +50,7 @@ pub async fn verify(
     }
     if let Some((wanted, size)) = check.webp {
         let mut output = scan(check.output, control).await?;
-        measure(&mut output, check.output).await?;
+        measure(&mut output, check.output, control).await?;
         if let Some(has) = output.kind("video").next().and_then(|s| s.picture) {
             same_picture(size, has)?;
         }
@@ -74,9 +77,11 @@ pub async fn verify(
     source.reaches_declared_length()?;
     let mut output = scan(check.output, control).await?;
     decode(check, &source, &output, control, sink).await?;
-    measure(&mut source, check.source).await?;
-    measure(&mut output, check.output).await?;
+    measure(&mut source, check.source, control).await?;
+    measure(&mut output, check.output, control).await?;
     compare(&source, &output, check.compat)?;
+    same_shape_changes(check, &source, &output, control).await?;
+    same_channel_changes(check, &source, &output, control).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -172,6 +177,9 @@ struct Stream {
     /// Where the header says the track starts.
     start_time: Option<f64>,
     first: Option<f64>,
+    /// `first` of the packets that hold something, not before zero. MP4 puts
+    /// two empty bytes before a text track's first line.
+    first_line: Option<f64>,
     end: f64,
 }
 
@@ -230,8 +238,13 @@ impl Scan {
                     return;
                 };
                 let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
+                let holds_a_line = index("size").is_some_and(|size| size > 2);
                 let stream = self.stream(i);
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
+                if holds_a_line {
+                    let at = at.max(0.0);
+                    stream.first_line = Some(stream.first_line.map_or(at, |f| f.min(at)));
+                }
                 stream.end = stream.end.max(end);
             }
             "stream" => {
@@ -311,10 +324,15 @@ impl Scan {
         first.unwrap_or(0.0)
     }
 
-    /// From the start of the file to the end of `stream`.
+    /// From the first picture, sound or subtitle line to the end of `stream`.
+    /// The empty sample MP4 puts before a text track's first line is left out:
+    /// it starts at zero, however late the film starts.
     fn length(&self, stream: &Stream) -> f64 {
+        let firsts = self.kind("video").chain(self.kind("audio"));
+        let lines = self.kind("subtitle").filter_map(|s| s.first_line);
+        let start = firsts.filter_map(|s| s.first).chain(lines).reduce(f64::min);
         match stream.first {
-            Some(_) => stream.end - self.start(),
+            Some(_) => stream.end - start.unwrap_or(0.0),
             None => 0.0,
         }
     }
@@ -455,14 +473,253 @@ fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
     Ok(())
 }
 
+/// How long reading a first picture may take.
+const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
+
+/// `work`, given up on after `limit` or on a cancel. Time the batch is paused
+/// does not count: `work`'s process is suspended for it.
+async fn within_unpaused<T>(
+    limit: Duration,
+    control: &dyn BatchControl,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    const TICK: Duration = crate::stall::TICK;
+    tokio::pin!(work);
+    let mut left = limit;
+    while !left.is_zero() && !control.should_cancel_current() && !control.should_cancel_all() {
+        tokio::select! {
+            output = &mut work => return Some(output),
+            _ = tokio::time::sleep(TICK) => {
+                if !control.is_paused() {
+                    left = left.saturating_sub(TICK);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Each size and pixel aspect video track `n` of `path` decodes to, once.
+/// Every frame is read: a new size need not start on a keyframe.
+async fn shapes(
+    check: &Check<'_>,
+    path: &Path,
+    n: usize,
+    control: &dyn BatchControl,
+) -> Result<Vec<Shape>, String> {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
+        .args(["-threads", &check.threads.to_string()])
+        .args(["-show_entries", "frame=width,height,sample_aspect_ratio"])
+        .args(["-of", "compact"])
+        .arg(path);
+    below_normal(&mut cmd, check.low_priority);
+    let mut found = Vec::new();
+    run(cmd, check.low_priority, control, |line| {
+        if let Some(shape) = shape(line).filter(|s| !found.contains(s)) {
+            found.push(shape);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+/// Each pixel aspect the bitstream of video track `n` states at a keyframe.
+/// ffprobe gives an MP4's or MKV's own aspect for every frame, so the track is
+/// read as a transport stream, which has none. HEVC does not show a change
+/// this way: its conversion restates the first aspect.
+async fn coded_aspects(
+    check: &Check<'_>,
+    path: &Path,
+    n: usize,
+    control: &dyn BatchControl,
+) -> Result<Vec<(u64, u64)>, String> {
+    let mut demux = crate::ffmpeg::ffmpeg_command();
+    demux
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args([
+            "-map",
+            &format!("0:V:{n}"),
+            "-c",
+            "copy",
+            "-f",
+            "mpegts",
+            "-",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    below_normal(&mut demux, check.low_priority);
+    let mut demux = demux.spawn().map_err(could_not_run)?;
+    let stream = demux
+        .stdout
+        .take()
+        .ok_or("the check could not run: no output pipe")?;
+    let stream: Stdio = stream.try_into().map_err(could_not_run)?;
+
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-skip_frame", "nokey", "-f", "mpegts"])
+        .args(["-show_entries", "frame=width,height,sample_aspect_ratio"])
+        .args(["-of", "compact", "-i", "-"]);
+    below_normal(&mut cmd, check.low_priority);
+    let mut found = Vec::new();
+    run_fed(cmd, stream, check.low_priority, control, |line| {
+        if let Some((_, _, x, y)) = shape(line) {
+            if !found.contains(&(x, y)) {
+                found.push((x, y));
+            }
+        }
+    })
+    .await?;
+    if !demux.wait().await.map_err(could_not_run)?.success() {
+        return Err("the check could not run: the picture could not be read".into());
+    }
+    Ok(found)
+}
+
+/// A decoded picture: width, height and pixel aspect in lowest terms.
+type Shape = (u64, u64, u64, u64);
+
+/// Width, height and pixel shape, in lowest terms, on a line of ffprobe's
+/// output. An unstated shape is square.
+fn shape(line: &str) -> Option<Shape> {
+    let field = |key: &str| {
+        line.split('|')
+            .filter_map(|f| f.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+    };
+    let width = field("width")?.parse().ok()?;
+    let height = field("height")?.parse().ok()?;
+    let (num, den) = field("sample_aspect_ratio")
+        .and_then(|r| r.split_once(':'))
+        .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+        .filter(|&(a, b)| a > 0 && b > 0)
+        .unwrap_or((1, 1));
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Some((width, height, num / a, den / a))
+}
+
+/// `Err` when the source's picture changes size or pixel aspect partway and the
+/// output's does not: ffmpeg fits the later pictures to the first and exits 0.
+async fn same_shape_changes(
+    check: &Check<'_>,
+    source: &Scan,
+    output: &Scan,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    let lost = |what: &str| {
+        Err(format!(
+            "the original changes {what} partway and the output does not"
+        ))
+    };
+    // These containers state one aspect over whatever the bitstream says.
+    let overrides = ["mp4", "matroska"]
+        .iter()
+        .any(|f| source.format.contains(f));
+    for (n, (a, _)) in source.kind("video").zip(output.kind("video")).enumerate() {
+        let had = shapes(check, check.source, n, control).await?;
+        if had.len() > 1 {
+            let has = shapes(check, check.output, n, control).await?;
+            if had
+                .iter()
+                .any(|a| !has.iter().any(|b| (a.0, a.1) == (b.0, b.1)))
+            {
+                return lost("picture size");
+            }
+            if had.iter().any(|a| !has.contains(a)) {
+                return lost("pixel aspect");
+            }
+        }
+        if overrides && matches!(a.codec.as_str(), "h264" | "mpeg2video") {
+            let had = coded_aspects(check, check.source, n, control).await?;
+            if had.len() > 1 {
+                let has = coded_aspects(check, check.output, n, control).await?;
+                if had.iter().any(|a| !has.contains(a)) {
+                    return lost("pixel aspect");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The most channels any frame of each audio track of `path` decodes to, by
+/// stream index.
+async fn most_channels(
+    check: &Check<'_>,
+    path: &Path,
+    control: &dyn BatchControl,
+) -> Result<std::collections::HashMap<u64, u64>, String> {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "a", "-of", "compact"])
+        .args(["-show_entries", "frame=stream_index,channels"])
+        .arg(path);
+    below_normal(&mut cmd, check.low_priority);
+    let mut most = std::collections::HashMap::new();
+    run(cmd, check.low_priority, control, |line| {
+        let field = |key: &str| {
+            line.split('|')
+                .filter_map(|f| f.split_once('='))
+                .find_map(|(k, v)| (k == key).then(|| v.parse::<u64>().ok())?)
+        };
+        if let (Some(index), Some(channels)) = (field("stream_index"), field("channels")) {
+            let seen = most.entry(index).or_insert(0);
+            *seen = channels.max(*seen);
+        }
+    })
+    .await?;
+    Ok(most)
+}
+
+/// `Err` when a track of the source has more channels partway than its header
+/// says, and the output has fewer: ffmpeg mixes them down to the first layout.
+async fn same_channel_changes(
+    check: &Check<'_>,
+    source: &Scan,
+    output: &Scan,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    if source.kind("audio").next().is_none() {
+        return Ok(());
+    }
+    let had = most_channels(check, check.source, control).await?;
+    let mut has = None;
+    for (a, b) in source.kind("audio").zip(output.kind("audio")) {
+        let most = had.get(&a.index).copied().unwrap_or(0);
+        if most <= b.channels {
+            continue;
+        }
+        // A copied track declares its first layout too.
+        if has.is_none() {
+            has = Some(most_channels(check, check.output, control).await?);
+        }
+        let out = has.as_ref().and_then(|h| h.get(&b.index).copied());
+        let out = out.unwrap_or(b.channels);
+        if out < most {
+            return Err(format!(
+                "the original changes audio channels partway and the output keeps {out} of {most}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Decode the first frame of each video track of `path` for its size.
-async fn measure(scan: &mut Scan, path: &Path) -> Result<(), String> {
+async fn measure(scan: &mut Scan, path: &Path, control: &dyn BatchControl) -> Result<(), String> {
     let videos = scan
         .streams
         .iter_mut()
         .filter(|s| s.kind == "video" && !s.cover_art);
     for (n, stream) in videos.enumerate() {
-        stream.picture = crate::probe::decoded_picture(path, n).await;
+        let read = crate::suspend::scope(control, crate::probe::decoded_picture(path, n));
+        stream.picture = within_unpaused(FIRST_PICTURE_LIMIT, control, read)
+            .await
+            .flatten();
         if stream.picture.is_none() {
             return Err(format!(
                 "the check could not run: no picture decoded from {}",
@@ -493,7 +750,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
         .arg(
             "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,codec_tag_string,channels,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time\
+             :packet=stream_index,pts_time,dts_time,duration_time,size\
              :format_tags=timecode:chapter=id",
         )
         .arg(path);
@@ -547,11 +804,7 @@ async fn decode(
         cmd.args([format!("-c:s:{n}"), "ass".to_string()]);
     }
     cmd.args(["-f", "null", "-"]);
-    #[cfg(windows)]
-    if check.low_priority {
-        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
-        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
-    }
+    below_normal(&mut cmd, check.low_priority);
     let total = source.declared().unwrap_or(0.0);
     let error = run(cmd, check.low_priority, control, |line| {
         let done = line
@@ -569,6 +822,17 @@ async fn decode(
     }
 }
 
+/// Lower `cmd`'s priority on Windows. `run` does it elsewhere.
+fn below_normal(cmd: &mut tokio::process::Command, low_priority: bool) {
+    #[cfg(windows)]
+    if low_priority {
+        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = (cmd, low_priority);
+}
+
 /// An error line without ffmpeg's "[component @ 0x...]" prefix. `None` for
 /// lines that say nothing about the input.
 fn input_error(line: &str) -> Option<String> {
@@ -584,16 +848,56 @@ fn input_error(line: &str) -> Option<String> {
     Some(text.to_string())
 }
 
+/// Where ffmpeg's `-progress` report says it is. It goes on reporting while
+/// stuck, so only a change of picture or time counts.
+#[derive(Default)]
+struct Position {
+    frame: String,
+    time: String,
+}
+
+impl Position {
+    /// Whether `line` of a tool's output shows that it is getting somewhere.
+    fn moves(&mut self, line: &str) -> bool {
+        // ffprobe's lines name their section: "packet|..."
+        let Some((key, value)) = line.split_once('=').filter(|_| !line.contains('|')) else {
+            return true;
+        };
+        let seen = match key {
+            "frame" => &mut self.frame,
+            "out_time_us" => &mut self.time,
+            _ => return false,
+        };
+        let changed = seen != value;
+        value.clone_into(seen);
+        changed
+    }
+}
+
 /// Run `cmd`, handing each line of stdout to `each`. Returns the first error
-/// it reports, or an `Err` when it could not finish.
+/// it reports, or an `Err` when it could not finish. A tool that stops getting
+/// anywhere, and changes none of the files it was given, is killed.
 pub(crate) async fn run(
+    cmd: tokio::process::Command,
+    low_priority: bool,
+    control: &dyn BatchControl,
+    each: impl FnMut(&str),
+) -> Result<Option<String>, String> {
+    run_fed(cmd, Stdio::null(), low_priority, control, each).await
+}
+
+/// `run`, with `input` as the tool's stdin.
+async fn run_fed(
     mut cmd: tokio::process::Command,
+    input: Stdio,
     low_priority: bool,
     control: &dyn BatchControl,
     mut each: impl FnMut(&str),
 ) -> Result<Option<String>, String> {
+    let mut written = stall::files(cmd.as_std().get_args());
     let mut child = cmd
-        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .stdin(input)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -621,18 +925,40 @@ pub(crate) async fn run(
         first
     });
     let mut lines = BufReader::new(stdout).split(b'\n');
+    let mut watch = stall::Watch::new(stall::helper_limit());
+    let process = stall::Process::of(&child);
+    let mut tick = tokio::time::interval(stall::TICK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut position = Position::default();
+    let mut moved = false;
     loop {
         if control.should_cancel_current() || control.should_cancel_all() {
             let _ = child.kill().await;
             return Err("the check was cancelled".into());
         }
-        crate::suspend::while_paused(child.id(), control).await;
+        if crate::suspend::while_paused(child.id(), control).await {
+            watch.restart();
+        }
         tokio::select! {
             line = lines.next_segment() => match line.map_err(could_not_run)? {
-                Some(line) => each(String::from_utf8_lossy(&line).trim_end()),
+                Some(line) => {
+                    let line = String::from_utf8_lossy(&line);
+                    let line = line.trim_end();
+                    moved |= position.moves(line);
+                    each(line);
+                }
                 None => break,
             },
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            _ = tick.tick() => {
+                if watch.stuck(written() || moved, process) {
+                    let _ = child.kill().await;
+                    return Err(format!(
+                        "the check could not run: no progress for {} seconds",
+                        watch.limit().as_secs()
+                    ));
+                }
+                moved = false;
+            }
         }
     }
     let status = child.wait().await.map_err(could_not_run)?;
@@ -718,6 +1044,45 @@ mod tests {
         // Without its cover the output has every video track, but not every file.
         let lost = compare(&source, &scan(&["stream|index=0|codec_type=video"]), false);
         assert_eq!(lost.unwrap_err(), "the output has 0 of 1 attached files");
+    }
+
+    #[test]
+    fn a_text_tracks_filler_does_not_lengthen_the_picture_but_its_lines_do() {
+        // Film from 10 to 16 s. MP4's two empty bytes lead the text track.
+        let file = |film_at: f64, line_at: f64, secs: f64| {
+            scan(&[
+                "packet|stream_index=1|pts_time=0.0|duration_time=1.0|size=2",
+                &format!("packet|stream_index=1|pts_time={line_at}|duration_time=1.0|size=12"),
+                &format!("packet|stream_index=0|pts_time={film_at}|duration_time={secs}|size=900"),
+                "stream|index=0|codec_type=video",
+                "stream|index=1|codec_type=subtitle",
+            ])
+        };
+        let source = file(10.0, 12.0, 6.0);
+        assert!(compare(&source, &file(0.0, 2.0, 6.0), false).is_ok());
+        assert!(compare(&source, &file(0.0, 2.0, 4.0), false).is_err());
+        // A line before the film: an output that stretches it over the film's
+        // start is longer in the lines and shorter in all.
+        let early = file(10.0, 3.0, 6.0);
+        assert!(compare(&early, &file(0.0, 2.0, 6.0), false).is_err());
+    }
+
+    #[test]
+    fn a_progress_report_moves_only_with_the_picture_or_time() {
+        let mut position = Position::default();
+        assert!(position.moves("frame=12"));
+        assert!(position.moves("out_time_us=500000"));
+        for line in [
+            "frame=12",
+            "out_time_us=500000",
+            "speed=0.1x",
+            "progress=continue",
+        ] {
+            assert!(!position.moves(line), "{line}");
+        }
+        assert!(position.moves("frame=13"));
+        assert!(position.moves("packet|stream_index=0|pts_time=1.0"));
+        assert!(position.moves("packet|stream_index=0|pts_time=1.0"));
     }
 
     #[test]

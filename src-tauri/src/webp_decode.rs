@@ -634,6 +634,10 @@ async fn run_pipeline(
     let mut canvas = Canvas::new(padded_w, padded_h)?;
     canvas.clear(); // WebP spec: canvas starts as transparent black
 
+    let enc_args: Vec<_> = enc_cmd.as_std().get_args().collect();
+    let limit = crate::stall::encode_limit();
+    let mut written = crate::stall::files(enc_args.last().copied().into_iter());
+
     enc_cmd
         .kill_on_drop(true)
         .stdin(std::process::Stdio::piped())
@@ -643,6 +647,7 @@ async fn run_pipeline(
     let mut encoder = enc_cmd
         .spawn()
         .map_err(|e| format!("Failed to launch encoder ffmpeg: {e}"))?;
+    let process = crate::stall::Process::of(&encoder);
 
     #[cfg(unix)]
     if low_priority {
@@ -747,19 +752,20 @@ async fn run_pipeline(
         // process. Each frame arrives padded to the full canvas, with the
         // frame's own pixels in its top-left corner.
         let mut padded_rgba = vec![0u8; frame_byte_size];
-        match until_cancelled(read_full(&mut dec_stdout, &mut padded_rgba), batch_control).await {
-            None => {
-                stop = Some(Stop::Cancelled);
+        let read = read_full(&mut dec_stdout, &mut padded_rgba);
+        match until_stopped(read, batch_control, limit, &mut written, process).await {
+            Err(why) => {
+                stop = Some(why);
                 break;
             }
-            Some(Err(e)) => {
+            Ok(Err(e)) => {
                 stop = Some(Stop::Failed(format!(
                     "Frame {} decode read failed: {e}",
                     i + 1
                 )));
                 break;
             }
-            Some(Ok(n)) if n < frame_byte_size => {
+            Ok(Ok(n)) if n < frame_byte_size => {
                 stop = Some(Stop::Failed(format!(
                     "Could not decode frame {} of {}: the decoder stopped early",
                     i + 1,
@@ -767,7 +773,7 @@ async fn run_pipeline(
                 )));
                 break;
             }
-            Some(Ok(_)) => {}
+            Ok(Ok(_)) => {}
         }
         let decoded_rgba = crop_top_left(&padded_rgba, padded_w, frame.width, frame.height);
 
@@ -797,12 +803,13 @@ async fn run_pipeline(
             &canvas_bytes[..canvas_bytes.len().min(frame_byte_size)]
         };
         for _ in 0..repeat_count {
-            match until_cancelled(enc_stdin.write_all(write_bytes), batch_control).await {
-                None => {
-                    stop = Some(Stop::Cancelled);
+            let write = enc_stdin.write_all(write_bytes);
+            match until_stopped(write, batch_control, limit, &mut written, process).await {
+                Err(why) => {
+                    stop = Some(why);
                     break 'frames;
                 }
-                Some(Err(e)) => {
+                Ok(Err(e)) => {
                     sink.log(&format!(
                         "  WARNING: Encoder pipe closed at frame {}: {e}",
                         i + 1
@@ -810,7 +817,7 @@ async fn run_pipeline(
                     stop = Some(Stop::EncoderClosed);
                     break 'frames;
                 }
-                Some(Ok(())) => {}
+                Ok(Ok(())) => {}
             }
         }
 
@@ -845,33 +852,37 @@ async fn run_pipeline(
     }
     drop(dec_stdout);
 
-    // Each wait below gives way to a cancel; the kill then lets it finish.
-    if until_cancelled(&mut writer_handle, batch_control)
-        .await
-        .is_none()
-    {
-        stop = Some(Stop::Cancelled);
+    // Each wait below gives way to a cancel or a stall; the kill then lets it
+    // finish.
+    let fed = until_stopped(
+        &mut writer_handle,
+        batch_control,
+        limit,
+        &mut written,
+        process,
+    )
+    .await;
+    if let Err(why) = fed {
+        stop = Some(why);
         let _ = decoder.start_kill();
         let _ = encoder.start_kill();
         let _ = writer_handle.await;
     }
 
-    if until_cancelled(decoder.wait(), batch_control)
-        .await
-        .is_none()
+    if let Err(why) =
+        until_stopped(decoder.wait(), batch_control, limit, &mut written, process).await
     {
-        stop = Some(Stop::Cancelled);
+        stop = Some(why);
         let _ = decoder.start_kill();
         let _ = encoder.start_kill();
     }
     let dec_status = decoder.wait().await;
 
     // Wait for encoder to finish
-    if until_cancelled(encoder.wait(), batch_control)
-        .await
-        .is_none()
+    if let Err(why) =
+        until_stopped(encoder.wait(), batch_control, limit, &mut written, process).await
     {
-        stop = Some(Stop::Cancelled);
+        stop = Some(why);
         let _ = encoder.start_kill();
     }
     let enc_status = encoder
@@ -965,20 +976,33 @@ fn cancel_requested(control: &dyn BatchControl) -> bool {
     control.should_cancel_current() || control.should_cancel_all()
 }
 
-/// Await `fut`, checking for a cancel every 100 ms. Returns `None` if the
-/// user cancels first, so a stalled child cannot make cancel wait.
-async fn until_cancelled<F: std::future::Future>(
+/// Await `fut`, checking for a cancel every 100 ms, so a stalled child cannot
+/// make cancel wait. Gives up as stuck when neither `fut` ends nor `written`
+/// says a file changed for `limit`.
+async fn until_stopped<F: std::future::Future>(
     fut: F,
     control: &dyn BatchControl,
-) -> Option<F::Output> {
+    limit: std::time::Duration,
+    written: &mut impl FnMut() -> bool,
+    process: Option<crate::stall::Process>,
+) -> Result<F::Output, Stop> {
     tokio::pin!(fut);
+    let mut watch = crate::stall::Watch::new(limit);
     loop {
         if cancel_requested(control) {
-            return None;
+            return Err(Stop::Cancelled);
         }
         tokio::select! {
-            out = &mut fut => return Some(out),
+            out = &mut fut => return Ok(out),
             _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+        if control.is_paused() {
+            watch.restart();
+        } else if watch.stuck(written(), process) {
+            return Err(Stop::Failed(format!(
+                "No progress for {} seconds, so ffmpeg was stopped",
+                limit.as_secs()
+            )));
         }
     }
 }

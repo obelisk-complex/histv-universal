@@ -114,13 +114,16 @@ exec sleep 60
     histv_lib::ffmpeg::init(Some(&bin), None, &Sink);
 
     // The second source encodes larger than it is, so the next ffmpeg is the
-    // remux of the source. A cancel does not reach that one.
-    for (name, remux) in [("STUBSRC.mkv", false), ("STUBSRC-REMUX.mkv", true)] {
-        pause_and_resume(&media.join(name), &pid_file, remux).await;
+    // remux of the source.
+    for name in ["STUBSRC.mkv", "STUBSRC-REMUX.mkv"] {
+        pause_and_cancel(&media.join(name), &pid_file).await;
     }
+    let mut left = names(&media);
+    left.sort();
+    assert_eq!(left, vec!["STUBSRC-REMUX.mkv", "STUBSRC.mkv"]);
 }
 
-async fn pause_and_resume(source: &Path, pid_file: &Path, remux: bool) {
+async fn pause_and_cancel(source: &Path, pid_file: &Path) {
     let media = source.parent().unwrap();
     let _ = std::fs::remove_file(pid_file);
     PAUSED.store(false, SeqCst);
@@ -186,16 +189,6 @@ async fn pause_and_resume(source: &Path, pid_file: &Path, remux: bool) {
     PAUSED.store(false, SeqCst);
     wait_for(pid, "resume did not continue ffmpeg", |s| s == Some('S')).await;
 
-    if remux {
-        let _ = std::process::Command::new("kill")
-            .args(["-9", &pid.to_string()])
-            .status();
-        tokio::time::timeout(Duration::from_secs(20), task)
-            .await
-            .expect("the batch did not end")
-            .unwrap();
-        return;
-    }
     PAUSED.store(true, SeqCst);
     wait_for(pid, "second pause", |s| s == Some('T')).await;
     CANCELLED.store(true, SeqCst);
@@ -207,5 +200,4 @@ async fn pause_and_resume(source: &Path, pid_file: &Path, remux: bool) {
         matches!(s, None | Some('Z'))
     })
     .await;
-    assert_eq!(names(media), vec!["STUBSRC.mkv"]);
 }

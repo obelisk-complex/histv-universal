@@ -19,6 +19,7 @@ pub mod queue;
 pub mod remote;
 pub mod sidecars;
 pub mod staging;
+pub mod stall;
 pub mod subtitles;
 pub mod suspend;
 pub mod webp_decode;
@@ -647,17 +648,7 @@ mod gui_commands {
         }
 
         // Reset batch state and set running
-        {
-            let mut b = state_arc.batch.lock().await;
-            b.running = true;
-            b.cancel_current = false;
-            b.cancel_all = false;
-            b.paused = false;
-            b.overwrite_always = overwrite;
-            b.hw_fallback_offered = false;
-            b.overwrite_response = None;
-            b.fallback_response = None;
-        }
+        state_arc.batch.lock().await.start(overwrite)?;
 
         // Clone only the pending items for the encoding loop.
         // Previously the entire queue was cloned; now we build a compact
@@ -725,6 +716,15 @@ mod gui_commands {
         });
 
         let task = tokio::spawn(async move {
+            // A panic must not leave the app unable to start a batch again.
+            let _release = queue::ReleaseOnPanic {
+                owner: state_for_task.clone(),
+                batch: |s: &AppState| &s.batch,
+                then: || {
+                    mapping_sink.batch_finished(0, 0, 0, "");
+                    let _ = app_for_task.emit("queue-sync-complete", true);
+                },
+            };
             let (done, failed, skipped, was_stopped) = encoder::run_encode_loop(
                 mapping_sink.as_ref(),
                 batch_ctrl.as_ref(),
@@ -748,6 +748,11 @@ mod gui_commands {
                     }
                 }
             }
+            // Read before `running` is released: the next batch resets it.
+            let stopped = was_stopped || batch_ctrl.should_cancel_all();
+            // Released before the event that makes the frontend start a batch
+            // for files added during this one.
+            state_for_task.batch.lock().await.running = false;
             // The payload tells the frontend the batch was cancelled or
             // stopped by an encoder failure, so it must not auto-continue.
             let _ = app_for_task.emit("queue-sync-complete", was_stopped);
@@ -762,15 +767,8 @@ mod gui_commands {
             }
 
             // A cancelled or stopped batch did not finish: no shutdown/sleep.
-            let stopped = was_stopped || batch_ctrl.should_cancel_all();
             if encoder::post_batch_wanted(&post_action, stopped) {
                 mapping_sink.post_batch(&post_action, post_countdown);
-            }
-
-            // Mark batch as finished
-            {
-                let mut b = state_for_task.batch.lock().await;
-                b.running = false;
             }
         });
         if let Ok(mut slot) = state_arc.batch_task.lock() {
@@ -799,6 +797,17 @@ mod gui_commands {
         let mut b = state.batch.lock().await;
         b.paused = !b.paused;
         Ok(b.paused)
+    }
+
+    /// The "Delete source" box, so that unticking it mid-batch counts.
+    #[tauri::command]
+    pub async fn set_delete_source(
+        state: tauri::State<'_, Arc<AppState>>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut b = state.batch.lock().await;
+        b.delete_source_unticked = !enabled;
+        Ok(())
     }
 
     #[tauri::command]
@@ -1015,6 +1024,7 @@ pub fn run() {
             cancel_current,
             cancel_all,
             toggle_pause,
+            set_delete_source,
             is_batch_running,
             respond_overwrite,
             respond_fallback,

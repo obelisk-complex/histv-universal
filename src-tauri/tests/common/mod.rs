@@ -75,6 +75,7 @@ pub fn write_stub_ffprobe(bin: &std::path::Path) {
         r#"#!/bin/sh
 case "$*" in
   *frame=width,height*STUBSRC*) echo '{{"frames":[{{"width":2,"height":2}}]}}'; exit 0 ;;
+  *frame=stream_index,channels*STUBSRC*) exit 0 ;;
   *format=format_name,duration*STUBSRC*) ;;
   *) exec "{}" "$@" ;;
 esac

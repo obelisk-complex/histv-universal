@@ -325,3 +325,87 @@ fn an_existing_output_is_skipped_even_in_a_folder_that_cannot_be_written() {
     assert!(err.contains("Skipped"), "{err}");
     assert!(!err.contains("cannot write"), "{err}");
 }
+
+#[test]
+fn a_read_only_output_folder_does_not_stop_skipping() {
+    use std::os::unix::fs::PermissionsExt;
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let src = dir.path().join("done.mkv");
+    stale_tag_mkv(&src);
+    std::fs::write(out.join("done.mkv"), b"earlier encode").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let run = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .args([
+            "--overwrite",
+            "skip",
+            "-e",
+            "libx264",
+            "--codec",
+            "h264",
+            "-o",
+        ])
+        .arg(&out)
+        .arg(&src)
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = String::from_utf8_lossy(&run.stderr);
+    // 3: nothing was encoded.
+    assert_eq!(run.status.code(), Some(3), "{err}");
+    assert_eq!(
+        std::fs::read(out.join("done.mkv")).unwrap(),
+        b"earlier encode"
+    );
+}
+
+/// The CLI always forces an encoder, HEVC by default. An H.264 file just over
+/// the target is still copied, as the plan says, not re-encoded.
+#[test]
+fn an_h264_file_just_over_the_target_is_copied() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("a.mkv");
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=d=4:r=25:s=320x240,noise=alls=60:allf=t"])
+        .args(["-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-b:v", "2M", "-minrate", "2M", "-maxrate", "2M"])
+        .args(["-bufsize", "500k", "-x264-params", "nal-hrd=cbr"])
+        .arg(&src)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "could not make the fixture");
+
+    let err = cli(home.path(), &["--bitrate", "1.75"], &src);
+
+    let out = home.path().join("output/a.mkv");
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&probe.stdout).trim(),
+        "h264",
+        "{err}"
+    );
+}
