@@ -31,6 +31,8 @@ fn setup() -> bool {
 #[derive(Default)]
 struct Sink {
     logs: Mutex<Vec<String>>,
+    /// Cancel the current file as soon as its output is being checked.
+    cancel_at_check: bool,
 }
 
 impl EventSink for Sink {
@@ -51,11 +53,12 @@ impl EventSink for Sink {
     fn post_batch(&self, _: &str, _: u32) {}
 }
 
-struct Control;
+struct Control<'a>(&'a Sink);
 
-impl BatchControl for Control {
+impl BatchControl for Control<'_> {
     fn should_cancel_current(&self) -> bool {
-        false
+        let logs = self.0.logs.lock().unwrap();
+        self.0.cancel_at_check && logs.iter().any(|l| l.contains("Checking the output"))
     }
     fn should_cancel_all(&self) -> bool {
         false
@@ -179,19 +182,29 @@ fn run(path: &Path, s: &BatchSettings, staged: bool) -> (QueueItem, String) {
 
 /// `run`, with the probe saying the source has `mbps` of video.
 fn run_as(path: &Path, s: &BatchSettings, staged: bool, mbps: Option<f64>) -> (QueueItem, String) {
+    run_into(&Sink::default(), path, s, staged, mbps)
+}
+
+/// `run_as`, reporting to `sink`.
+fn run_into(
+    sink: &Sink,
+    path: &Path,
+    s: &BatchSettings,
+    staged: bool,
+    mbps: Option<f64>,
+) -> (QueueItem, String) {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let sink = Sink::default();
     let mut queue = Vec::new();
     add_paths_to_queue(&mut queue, &[path.to_string_lossy().into_owned()]);
     // The probe cannot time a file that declares no duration; give such a
     // fixture the figures of the same encode that does.
     queue[0].probe = rt
-        .block_on(histv_lib::probe::probe_file(&queue[0].full_path, &sink))
+        .block_on(histv_lib::probe::probe_file(&queue[0].full_path, sink))
         .unwrap_or_else(|_| {
             let twin = path.with_file_name("twin.mp4");
             plain(&twin);
             let probe = rt
-                .block_on(histv_lib::probe::probe_file(&twin.to_string_lossy(), &sink))
+                .block_on(histv_lib::probe::probe_file(&twin.to_string_lossy(), sink))
                 .unwrap();
             std::fs::remove_file(twin).unwrap();
             probe
@@ -212,7 +225,13 @@ fn run_as(path: &Path, s: &BatchSettings, staged: bool, mbps: Option<f64>) -> (Q
         }]
     });
     rt.block_on(run_encode_loop(
-        &sink, &Control, &mut queue, s, &encoders, plan, None,
+        sink,
+        &Control(sink),
+        &mut queue,
+        s,
+        &encoders,
+        plan,
+        None,
     ));
     let log = sink.logs.lock().unwrap().join("\n");
     (queue.remove(0), log)
@@ -1106,5 +1125,33 @@ fn compatibility_mode_output_is_8_bit_420_however_small_the_source() {
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{format}\n{log}");
         assert_eq!(pixel_format(&src), "yuv420p", "{format}\n{log}");
+    }
+}
+
+#[test]
+fn a_cancelled_check_leaves_only_the_original() {
+    if !setup() {
+        return;
+    }
+    for (mode, staged) in [("replace", false), ("replace", true), ("folder", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("h.mp4");
+        plain(&src);
+        let before = std::fs::read(&src).unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let sink = Sink {
+            cancel_at_check: true,
+            ..Sink::default()
+        };
+        let (item, log) = run_into(&sink, &src, &settings(mode, &out, ENCODE), staged, None);
+        let tag = format!("{mode} staged {staged}\n{log}");
+        assert_eq!(item.status, QueueItemStatus::Cancelled, "{tag}");
+        assert!(std::fs::read(&src).unwrap() == before, "{tag}");
+        let files = |d: &Path| {
+            let entries = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path());
+            entries.filter(|p| p.is_file()).count()
+        };
+        assert_eq!((files(dir.path()), files(&out)), (1, 0), "{tag}");
     }
 }
