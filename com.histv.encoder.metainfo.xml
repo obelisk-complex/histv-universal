@@ -103,6 +103,7 @@
       <description>
         <p>"Delete source after encode" now asks before it starts. From 2.3.5 to 2.6.1, pressing Start deleted originals after each successful encode without asking. Cancel now starts nothing and keeps your files.</p>
         <p>If you tick the box while a batch is running, you are asked before any files added during that batch are encoded.</p>
+        <p>Start is now greyed out while a batch is starting, so pressing it again no longer starts a second batch over the same files.</p>
         <p>The queue now shows sizes and bitrates in full at the default window size.</p>
       </description>
     </release>

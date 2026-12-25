@@ -29,7 +29,9 @@ function element(id, doc) {
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
     removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter(f => f !== fn); },
     dispatch(type, event = {}) { for (const fn of [...(listeners[type] || [])]) fn({ type, preventDefault() {}, target: el, ...event }); },
-    click() { el.dispatch('click'); },
+    // As in a browser, a disabled button gets no click.
+    click() { if (!el.disabled) el.dispatch('click'); },
+    appendChild() {},
     focus() { doc.activeElement = el; },
     setAttribute() {},
     querySelector: () => null,
@@ -41,7 +43,8 @@ function element(id, doc) {
 // The delete dialog's buttons, in page order.
 const DIALOG_BUTTONS = { 'modal-delete-confirm': ['#dc-yes', '#dc-no'] };
 
-function loadApp() {
+// `replies` overrides what a backend command answers.
+function loadApp({ replies = {}, codec = 'h264' } = {}) {
   const elements = new Map();
   const calls = [];
   const events = {};
@@ -59,8 +62,9 @@ function loadApp() {
     ? [...elements.values()].filter(e => e.id.startsWith('modal-') && e.classList.contains('visible'))
     : [];
   doc.title = '';
+  doc.createElement = () => element('', doc);
 
-  const queue = [{ fileName: 'holiday.mkv', status: 'Pending', videoCodec: 'h264' }];
+  const queue = [{ fileName: 'holiday.mkv', status: 'Pending', videoCodec: codec }];
   const context = vm.createContext({
     console,
     document: doc,
@@ -70,6 +74,7 @@ function loadApp() {
         core: {
           invoke: async (command, args) => {
             calls.push({ command, args });
+            if (replies[command]) return replies[command]();
             if (command === 'get_queue') return queue.map(item => ({ ...item }));
             if (command === 'preflight_check') return [];
             return null;
@@ -84,9 +89,9 @@ function loadApp() {
   });
   vm.runInContext(source, context);
   vm.runInContext('setupModalButtons(); setupBottomButtons(); listenTauriEvents();', context);
-  // The queue table is not under test.
-  context.renderQueue = () => {};
-  vm.runInContext(`queueData = ${JSON.stringify(queue)};`, context);
+  // The queue table is not under test; the button states it refreshes are.
+  context.renderQueue = () => context.updateBatchButtons();
+  vm.runInContext(`encoderDetectionDone = true; queueData = ${JSON.stringify(queue)}; updateBatchButtons();`, context);
 
   const settle = () => new Promise(resolve => setImmediate(resolve));
   return {
@@ -97,7 +102,12 @@ function loadApp() {
     startCalls: () => calls.filter(c => c.command === 'start_batch'),
     dialogOpen: () => get('#modal-delete-confirm').classList.contains('visible'),
     async click(selector) { get(selector).click(); await settle(); },
-    async emit(name) { await events[name]({}); await settle(); },
+    async emit(name, payload) { await events[name]({ payload }); await settle(); },
+    // The events a batch sends, in order.
+    async finishBatch() {
+      for (const name of ['batch-started', 'batch-finished', 'queue-sync-complete']) await this.emit(name, {});
+    },
+    async escape() { doc.dispatch('keydown', { key: 'Escape' }); await settle(); },
   };
 }
 
@@ -160,7 +170,7 @@ describe('Delete source after encode', () => {
     const app = loadApp();
     await app.click('#btn-start');
     app.$('#chk-delete-source').checked = true;
-    await app.emit('queue-sync-complete');
+    await app.finishBatch();
     assert.equal(app.dialogOpen(), true);
     assert.equal(app.startCalls().length, 1);
   });
@@ -178,8 +188,111 @@ describe('Delete source after encode', () => {
     app.$('#chk-delete-source').checked = true;
     await app.click('#btn-start');
     await app.click('#dc-yes');
-    await app.emit('queue-sync-complete');
+    await app.finishBatch();
     assert.equal(app.dialogOpen(), false);
     assert.equal(app.startCalls().length, 2);
+  });
+});
+
+describe('One start at a time', () => {
+  const warnings = () => [{ fileName: 'holiday.mkv', missingTool: 'MP4Box' }];
+  const fail = () => Promise.reject(new Error('refused'));
+  const startDisabled = app => app.$('#btn-start').disabled;
+
+  it('holds Start from the click until the batch has started', async () => {
+    const app = loadApp();
+    await app.click('#btn-start');
+    assert.equal(startDisabled(app), true);
+    await app.click('#btn-start');
+    assert.equal(app.startCalls().length, 1);
+    await app.emit('batch-started');
+    await app.emit('batch-finished', {});
+    assert.equal(startDisabled(app), false);
+  });
+
+  it('ignores a second click during the pre-flight check', async () => {
+    const held = [];
+    const app = loadApp({ replies: { preflight_check: () => new Promise(r => held.push(r)) } });
+    await app.click('#btn-start');
+    await app.click('#btn-start');
+    held.forEach(release => release([]));
+    await app.settle();
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  it('keeps a second attempt from confirming deletion for the batch that is starting', async () => {
+    let release;
+    let checks = 0;
+    const app = loadApp({ replies: {
+      preflight_check: () => ++checks === 1 ? new Promise(r => { release = r; }) : warnings(),
+    } });
+    await app.click('#btn-start');
+    app.$('#chk-delete-source').checked = true;
+    await app.click('#btn-start');
+    if (app.dialogOpen()) {
+      await app.click('#dc-yes');
+      await app.click('#pf-cancel');
+    }
+    release([]);
+    await app.settle();
+    await app.finishBatch();
+    assert.equal(app.dialogOpen(), true);
+    assert.deepEqual(app.startCalls().map(c => c.args.settings.deleteSource), [false]);
+  });
+
+  const exits = {
+    'the delete dialog is cancelled': [{}, async app => {
+      app.$('#chk-delete-source').checked = true;
+      await app.click('#btn-start');
+      await app.click('#dc-no');
+    }],
+    'the delete dialog is dismissed with Escape': [{}, async app => {
+      app.$('#chk-delete-source').checked = true;
+      await app.click('#btn-start');
+      await app.escape();
+    }],
+    'the pre-flight dialog is cancelled': [{ replies: { preflight_check: warnings } }, async app => {
+      await app.click('#btn-start');
+      await app.click('#pf-cancel');
+    }],
+    'the pre-flight dialog is dismissed with Escape': [{ replies: { preflight_check: warnings } }, async app => {
+      await app.click('#btn-start');
+      await app.escape();
+    }],
+    'the MP4Box download fails': [{ replies: { preflight_check: warnings, download_mp4box: fail } }, async app => {
+      await app.click('#btn-start');
+      await app.click('#pf-download');
+    }],
+    'the unknown codec dialog is cancelled': [{ codec: 'odd' }, async app => {
+      await app.click('#btn-start');
+      await app.click('#uc-cancel');
+    }],
+    'the unknown codec dialog is dismissed with Escape': [{ codec: 'odd' }, async app => {
+      await app.click('#btn-start');
+      await app.escape();
+    }],
+    'the backend refuses the batch': [{ replies: { start_batch: fail } }, async app => {
+      await app.click('#btn-start');
+    }],
+  };
+  for (const [name, [options, leave]] of Object.entries(exits)) {
+    it(`gives Start back when ${name}`, async () => {
+      const app = loadApp(options);
+      await leave(app);
+      assert.equal(startDisabled(app), false);
+      const before = app.commands().length;
+      app.$('#chk-delete-source').checked = false;
+      await app.click('#btn-start');
+      assert.ok(app.commands().length > before);
+    });
+  }
+
+  it('keeps Start held while the unknown codec dialog is open and after Continue', async () => {
+    const app = loadApp({ codec: 'odd' });
+    await app.click('#btn-start');
+    assert.equal(startDisabled(app), true);
+    await app.click('#uc-continue');
+    assert.equal(startDisabled(app), true);
+    assert.equal(app.startCalls().length, 1);
   });
 });
