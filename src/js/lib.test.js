@@ -100,6 +100,33 @@ describe('formatEta', () => {
 
 // ── computeTargetBitrateLabel ──────────────────────────────────
 
+describe('Compatibility mode rows', () => {
+  const settings = {
+    compat: true, target: 4, peakMultiplier: 1.5, targetCodecFamily: 'h264',
+    rcMode: 'QP', qpI: 20, qpP: 22, crf: 20,
+  };
+  const row = (videoCodec, pixFmt, isHdr = false) => ({
+    videoCodec, pixFmt, isHdr, videoBitrateMbps: 3, sourceBytes: 1000, durationSecs: 8,
+  });
+
+  it('says what will be re-encoded', () => {
+    for (const item of [
+      row('hevc', 'yuv420p'), row('av1', 'yuv420p'), row('mpeg4', 'yuv420p'),
+      row('h264', 'yuv420p10le'), row('h264', 'yuv422p'), row('h264', 'yuv420p', true),
+    ]) {
+      const what = `${item.videoCodec} ${item.pixFmt} hdr ${item.isHdr}`;
+      assert.equal(computeTargetBitrateLabel(item, settings), 'CQP (20/22)', what);
+      assert.equal(computeEstimatedSize(item, settings).approx, true, what);
+    }
+  });
+
+  it('says Copy for 8-bit 4:2:0 H.264', () => {
+    for (const pixFmt of ['yuv420p', 'yuvj420p']) {
+      assert.equal(computeTargetBitrateLabel(row('h264', pixFmt), settings), 'Copy');
+    }
+  });
+});
+
 describe('computeTargetBitrateLabel', () => {
   const baseSettings = {
     target: 4,

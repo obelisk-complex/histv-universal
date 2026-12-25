@@ -230,6 +230,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
         source_bytes: 1000,
         probe: ProbeResult {
             video_codec: "hevc".into(),
+            pix_fmt: "yuv420p".into(),
             video_width: 320,
             video_height: 240,
             video_bitrate_bps: 40_000_000.0,

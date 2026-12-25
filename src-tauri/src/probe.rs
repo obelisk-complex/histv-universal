@@ -135,6 +135,8 @@ pub async fn decoded_size(path: &std::path::Path) -> Option<(u32, u32)> {
 #[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
     pub video_codec: String,
+    #[serde(default)]
+    pub pix_fmt: String,
     pub video_width: u32,
     pub video_height: u32,
     pub video_bitrate_bps: f64,
@@ -269,6 +271,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
             };
             return Ok(ProbeResult {
                 video_codec: "webp".to_string(),
+                pix_fmt: String::new(),
                 video_width: info.width,
                 video_height: info.height,
                 video_bitrate_bps: bitrate_bps,
@@ -315,6 +318,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     // ── Single-pass stream extraction (#9) ──
     // Extract both video and audio stream info in one iteration.
     let mut video_codec = String::new();
+    let mut pix_fmt = String::new();
     let mut video_width: u32 = 0;
     let mut video_height: u32 = 0;
     let mut stream_bitrate: Option<f64> = None;
@@ -362,6 +366,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                 }
                 orientation = Orientation::from_stream(s);
                 video_codec = s["codec_name"].as_str().unwrap_or("").to_string();
+                pix_fmt = s["pix_fmt"].as_str().unwrap_or("").to_string();
                 video_width = s["width"].as_u64().unwrap_or(0) as u32;
                 video_height = s["height"].as_u64().unwrap_or(0) as u32;
 
@@ -595,6 +600,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 
     Ok(ProbeResult {
         video_codec,
+        pix_fmt,
         video_width,
         video_height,
         video_bitrate_bps,

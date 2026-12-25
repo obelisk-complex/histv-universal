@@ -1339,6 +1339,7 @@ mod tests {
     ) -> histv_lib::probe::ProbeResult {
         histv_lib::probe::ProbeResult {
             video_codec: codec.to_string(),
+            pix_fmt: "yuv420p".into(),
             video_bitrate_bps: bitrate_mbps * 1_000_000.0,
             video_bitrate_mbps: bitrate_mbps,
             duration_secs: duration,
