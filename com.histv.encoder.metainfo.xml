@@ -108,6 +108,7 @@
         <p>Start is now greyed out while a batch is starting, so pressing it again no longer starts a second batch over the same files.</p>
         <p>A download of ffmpeg or MP4Box that stops responding now ends with an error after about a minute, instead of waiting for ever. A slow download that is still moving is not cut off.</p>
         <p>The queue now shows sizes and bitrates in full at the default window size. The last VBR peak button is no longer cut off in a narrow window, and long file paths in the overwrite question wrap so that you can read the file name.</p>
+        <p>On AMD graphics cards, AV1 hardware encoding padded the picture of many sizes, 1920x1080 among them, and Replace mode or "Delete source after encode" could then remove the original. Those sizes are now encoded in software, and an original is kept unless the output decodes at its picture size. Check files converted to AV1 with such a card before deleting any backup.</p>
         <p>Pasting file paths into the queue with Ctrl+V now works on Linux.</p>
         <p>Closing the window now stops a Custom Command that is still running.</p>
         <p>Command line: a long file name or warning with accented or other non-English characters no longer crashes the program.</p>

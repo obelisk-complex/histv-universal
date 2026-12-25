@@ -12,11 +12,13 @@ fn sw_encoders() -> Vec<EncoderInfo> {
             name: "libx265".to_string(),
             codec_family: "hevc".to_string(),
             is_hardware: false,
+            pads_sizes: false,
         },
         EncoderInfo {
             name: "libx264".to_string(),
             codec_family: "h264".to_string(),
             is_hardware: false,
+            pads_sizes: false,
         },
     ]
 }
@@ -246,6 +248,7 @@ fn precision_mode_forces_software() {
             name: "hevc_nvenc".to_string(),
             codec_family: "hevc".to_string(),
             is_hardware: true,
+            pads_sizes: false,
         },
     );
 

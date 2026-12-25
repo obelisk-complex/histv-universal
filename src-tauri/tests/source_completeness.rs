@@ -217,6 +217,7 @@ fn run_into(
         name: "libx264".into(),
         codec_family: "h264".into(),
         is_hardware: false,
+        pads_sizes: false,
     }];
     let plan = staged.then(|| {
         vec![WaveItem::Wave {

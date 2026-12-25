@@ -347,6 +347,16 @@ describe('Ctrl+V in the queue', () => {
     assert.deepEqual(Array.from(add.args.paths), ['/media/a.mkv', '/media/b c.mp4']);
   });
 
+  it('adds files copied in a file manager, which offers them as URIs', async () => {
+    const uris = 'file:///media/my%20clip%20%C3%A9.mkv\nfile://localhost/media/100%25.mp4';
+    for (const text of [uris, 'x-special/nautilus-clipboard\ncopy\n' + uris + '\n']) {
+      const app = loadApp({ replies: clipboard(text) });
+      await paste(app);
+      const add = app.calls.find(c => c.command === 'add_files_to_queue');
+      assert.deepEqual(Array.from(add.args.paths), ['/media/my clip é.mkv', '/media/100%.mp4'], text);
+    }
+  });
+
   it('still adds them while a checkbox or radio button has focus', async () => {
     for (const type of ['checkbox', 'radio']) {
       const app = loadApp({ replies: clipboard('/media/a.mkv') });

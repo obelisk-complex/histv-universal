@@ -134,6 +134,7 @@ exec sleep 60
             name: "libx264".into(),
             codec_family: "h264".into(),
             is_hardware: false,
+            pads_sizes: false,
         }];
         run_encode_loop(
             &Sink, &Control, &mut queue, &settings, &encoders, None, None,

@@ -275,6 +275,7 @@ fn encoder(name: &str, family: &str, is_hardware: bool) -> EncoderInfo {
         name: name.into(),
         codec_family: family.into(),
         is_hardware,
+        pads_sizes: false,
     }
 }
 

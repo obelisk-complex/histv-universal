@@ -294,6 +294,7 @@ impl Job {
                 name: name.into(),
                 codec_family: family.into(),
                 is_hardware: !name.starts_with("lib"),
+                pads_sizes: false,
             })
             .collect();
         let plan = if wave {
