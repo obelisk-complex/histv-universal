@@ -11,6 +11,7 @@
 mod batch_control;
 mod cli;
 mod cli_sink;
+mod cli_term;
 
 use clap::Parser;
 use std::path::PathBuf;
