@@ -231,7 +231,7 @@ The bitstream is read from disk in a stream, so memory use grows with the number
 
 #### When metadata is lost, the original stays
 
-A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, an encoder or codec that cannot carry the metadata, and conversion to SDR. A stream copy keeps the metadata and is not affected.
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, an encoder or codec that cannot carry the metadata, and conversion to SDR. A Dolby Vision or HDR10+ step also fails if the packaged output changes the picture or sound timing or lacks an audio or subtitle track, or if the picture count does not match the HDR10+ metadata. A variable frame rate source cannot be kept by HDR10+ injection or MP4Box packaging for this reason. A Dolby Vision or HDR10+ step also fails if the packaged output changes the picture or sound timing or lacks an audio or subtitle track, or if the picture count does not match the HDR10+ metadata. A variable frame rate source cannot be kept by HDR10+ injection or MP4Box packaging for this reason. A stream copy keeps the metadata and is not affected.
 
 | Output mode | Result | Row status |
 |-------------|--------|------------|

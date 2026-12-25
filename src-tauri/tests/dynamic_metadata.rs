@@ -58,7 +58,24 @@ case "$name" in *BIG*) head -c 20000 /dev/zero >> "$last" ;; esac
         );
         let mp4box = "#!/bin/sh\n[ \"$1\" = -version ] && { echo 'MP4Box - GPAC version 2.4' >&2; exit 0; }\ncase \"$*\" in *BIG*) for a; do out=$a; done; head -c 20000 /dev/zero > \"$out\"; exit 0 ;; esac\nexit 1\n";
         use std::os::unix::fs::PermissionsExt;
-        for (name, body) in [("ffmpeg", ffmpeg.as_str()), ("MP4Box", mp4box)] {
+        // The stub outputs cannot be probed, so answer the remux check for the
+        // clips whose packaging "succeeds".
+        let real_probe = Path::new(&real).with_file_name("ffprobe");
+        let ffprobe = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *packet=pts_time*BIG*) echo 0.000000 ;;
+  *"stream=codec_type -of"*BIG*) ;;
+  *) exec "{}" "$@" ;;
+esac
+"#,
+            real_probe.display()
+        );
+        for (name, body) in [
+            ("ffmpeg", ffmpeg.as_str()),
+            ("ffprobe", ffprobe.as_str()),
+            ("MP4Box", mp4box),
+        ] {
             let path = bin.join(name);
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
