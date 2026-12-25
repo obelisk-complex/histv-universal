@@ -1378,3 +1378,68 @@ fn a_picture_that_changes_size_partway_keeps_the_original() {
         assert!(log.contains("changes picture size"), "{log}");
     }
 }
+
+/// Which of `path`'s subtitle tracks are marked default.
+fn subtitle_defaults(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "stream_disposition=default"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().replace('\n', " ")
+}
+
+#[test]
+fn mp4_marks_only_the_sources_default_subtitle_tracks() {
+    if !setup() {
+        return;
+    }
+    for (first, second, wanted) in [
+        ("0", "0", "0 0 "),
+        ("0", "default", "0 1 "),
+        ("default", "0", "1 0 "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir.path().join("t.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nline\n").unwrap();
+        let srt = srt.to_string_lossy().into_owned();
+        let src = dir.path().join("d.mkv");
+        let args = [
+            "-i",
+            &srt,
+            "-i",
+            &srt,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "copy",
+            "-disposition:s:0",
+            first,
+            "-disposition:s:1",
+            second,
+        ];
+        make(&src, VIDEO, &args);
+        assert_eq!(subtitle_defaults(&src), wanted);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert_eq!(
+            subtitle_defaults(&dir.path().join("d.mp4")),
+            wanted,
+            "{log}"
+        );
+    }
+}

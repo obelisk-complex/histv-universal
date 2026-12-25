@@ -1810,6 +1810,21 @@ async fn handle_post_encode(
                 write_log(log_writer, &msg);
             }
         }
+        // ffmpeg marks the first subtitle track of an MP4 as default when
+        // none is. Undone last, as any later pass would set it again.
+        if ext == "mp4" && !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+            if let Err(e) = crate::subtitles::keep_defaults(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not clear the default subtitle flag: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
         let dst_size = std::fs::metadata(temp_output_file)
             .map(|m| m.len())
             .unwrap_or(0);
