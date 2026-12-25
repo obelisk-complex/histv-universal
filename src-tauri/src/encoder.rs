@@ -443,6 +443,25 @@ pub fn decide_encode_strategy(
     }
 }
 
+/// A quality-based encode where the decision was to copy. Not VBR: the source
+/// is already at or below the threshold, and that would risk inflating it.
+pub fn encode_instead_of_copy(decision: EncodeDecision, rc: &RateControlParams) -> EncodeDecision {
+    if !matches!(decision, EncodeDecision::Copy) {
+        decision
+    } else if rc.mode.eq_ignore_ascii_case("CRF") {
+        EncodeDecision::Crf {
+            crf: rc.crf_val,
+            qi_fallback: rc.qp_i,
+            qp_fallback: rc.qp_p,
+        }
+    } else {
+        EncodeDecision::Cqp {
+            qi: rc.qp_i,
+            qp: rc.qp_p,
+        }
+    }
+}
+
 // ── Encoder detection (§8) ──────────────────────────────────────
 
 /// Detect available encoders by running `ffmpeg -encoders`, then verifying
@@ -1556,7 +1575,15 @@ async fn handle_post_encode(
         let audio_overhead = item_duration_secs * 500.0 * num_audio;
         let deadband = ((video_overhead + audio_overhead + 10_240.0) * 1.2) as u64;
 
-        if dst_size > src_size + deadband && src_size > 0 && !is_image_source && !is_copy {
+        // Compatibility mode never puts back video that is not H.264.
+        let keeps_source_video =
+            !settings.compatibility_mode || queue[idx].probe.video_codec == "h264";
+        if dst_size > src_size + deadband
+            && src_size > 0
+            && !is_image_source
+            && !is_copy
+            && keeps_source_video
+        {
             sink.log(&format!(
                 "  WARNING: Output ({:.1}MB) larger than source ({:.1}MB) - remuxing source instead",
                 dst_size as f64 / 1_000_000.0, src_size as f64 / 1_000_000.0,
@@ -2321,6 +2348,9 @@ async fn encode_single_file(
         settings.peak_multiplier,
     );
 
+    // Compatibility mode output is H.264, however small the source already is.
+    let not_h264 = settings.compatibility_mode && item_video_codec != "h264";
+
     // Tonemapping requires re-encoding — a stream copy can't apply a
     // `-vf` filter. If the decision is Copy but we've committed to an
     // HDR→SDR tonemap, ffmpeg will reject `-c:v copy -vf zscale=...`
@@ -2328,19 +2358,17 @@ async fn encode_single_file(
     // the user's SDR request is actually honoured. We use CRF/CQP
     // (not VBR) because the source is already at/below the bitrate
     // threshold — VBR would risk inflating the file.
-    let decision = if tonemap_filter.is_some() && matches!(decision, EncodeDecision::Copy) {
-        if settings.rate_control_mode.eq_ignore_ascii_case("CRF") {
-            EncodeDecision::Crf {
-                crf: settings.crf_val,
-                qi_fallback: settings.qp_i,
-                qp_fallback: settings.qp_p,
-            }
-        } else {
-            EncodeDecision::Cqp {
-                qi: settings.qp_i,
-                qp: settings.qp_p,
-            }
-        }
+    let must_encode = tonemap_filter.is_some() || not_h264;
+    let decision = if must_encode {
+        encode_instead_of_copy(
+            decision,
+            &RateControlParams {
+                mode: &settings.rate_control_mode,
+                qp_i: settings.qp_i,
+                qp_p: settings.qp_p,
+                crf_val: settings.crf_val,
+            },
+        )
     } else {
         decision
     };

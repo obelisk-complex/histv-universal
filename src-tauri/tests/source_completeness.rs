@@ -932,3 +932,38 @@ fn a_timecode_that_survives_does_not_keep_the_original() {
         assert_eq!(item.status, QueueItemStatus::Done, "{container}\n{log}");
     }
 }
+
+fn video_codec(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=codec_name", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn compatibility_mode_output_is_h264_however_small_the_source() {
+    if !setup() {
+        return;
+    }
+    // At the second quantiser the H.264 encode comes out larger than the
+    // source, which must not bring the source's video back.
+    for quantiser in [30, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("low.mp4");
+        make(
+            &src,
+            VIDEO,
+            &["-c:v", "libx265", "-crf", "45", "-c:a", "aac"],
+        );
+        let mut s = settings("replace", dir.path(), COPY);
+        s.compatibility_mode = true;
+        (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert_eq!(video_codec(&src), "h264", "{log}");
+        assert!(!log.contains("Already H.264"), "{log}");
+    }
+}
