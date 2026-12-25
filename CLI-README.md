@@ -83,7 +83,7 @@ Then the bitrate decides:
 | Unknown bitrate | **Encoded** at constant quality (QP or CRF) |
 | GIF, APNG or animated WebP | **Encoded** at constant quality, or to the target bitrate if above it |
 
-With `--compat`, a source that is not 8-bit 4:2:0 H.264 is always re-encoded. Converting HDR to SDR also re-encodes. Without `--compat`, 10-bit sources are written as 10-bit; hardware H.264 encoders cannot, so libx264 is used. If an output still comes out 8-bit, the original is kept.
+With `--compat`, a source that is not 8-bit 4:2:0 H.264 is always re-encoded. Converting HDR to SDR also re-encodes. Without `--compat`, sources with more than 8 bits are written as 10-bit; hardware H.264 encoders cannot, so libx264 is used. If an output still comes out 8-bit, the original is kept.
 
 If an encode is larger than its source by more than the expected container overhead, the CLI discards it and remuxes the source into the new container.
 

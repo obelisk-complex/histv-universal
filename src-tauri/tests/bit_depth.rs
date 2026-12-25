@@ -1,12 +1,18 @@
-//! A 10-bit source stays 10-bit, except in Compatibility mode. Where the
-//! encoder cannot write 10-bit, the original is kept. Real ffmpeg encodes.
+//! A source with more than 8 bits per sample keeps them, except in
+//! compatibility mode. Where the output comes out 8-bit the source is kept.
+//!
+//! The software tests need ffmpeg with 10-bit libx264 and libx265. The VAAPI
+//! tests skip when no `hevc_vaapi` device answers.
 
 #![cfg(unix)]
 
-use histv_lib::encoder::{run_encode_loop, BatchSettings, EncoderInfo};
+mod common;
+
+use histv_lib::encoder::{detect_encoders, run_encode_loop, BatchSettings, EncoderInfo};
 use histv_lib::events::{BatchControl, EventSink};
+use histv_lib::probe::probe_file;
 use histv_lib::queue::{QueueItem, QueueItemStatus};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
 
@@ -47,261 +53,319 @@ impl BatchControl for Control {
     }
     fn clear_cancel_current(&self) {}
     fn overwrite_always(&self) -> bool {
-        true
+        false
     }
     fn set_overwrite_always(&self) {}
     fn overwrite_prompt(&self, _: &str) -> String {
-        "yes".into()
+        "yes".to_string()
     }
     fn hw_fallback_offered(&self) -> bool {
-        true
+        false
     }
     fn set_hw_fallback_offered(&self) {}
     fn fallback_prompt(&self, _: &str) -> String {
-        "no".into()
+        "yes".to_string()
     }
 }
 
-fn dir(name: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("bit-depth")
-        .join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
+#[derive(Clone, Copy, Debug)]
+struct Source {
+    file: &'static str,
+    codec: &'static [&'static str],
+    pix_fmt: &'static str,
+    hdr: bool,
 }
 
-/// A one-second 10-bit HEVC sample, SDR or PQ; a 16-bit APNG for `.apng`.
-fn sample(path: &Path, hdr: bool) {
-    if path.extension().is_some_and(|e| e == "apng") {
-        let status = Command::new("ffmpeg")
-            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=size=320x240:rate=25:duration=1,format=rgb48be")
-            .args(["-c:v", "apng", "-plays", "0"])
-            .arg(path)
-            .status()
-            .unwrap();
-        assert!(status.success(), "could not make {path:?}");
-        return;
-    }
-    let mut params = "log-level=error".to_string();
-    if hdr {
-        params.push_str(":colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc");
-    }
-    let status = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-        .arg("testsrc2=size=320x240:rate=25:duration=1")
-        .args(["-c:v", "libx265", "-preset", "ultrafast", "-qp", "4"])
-        .args(["-pix_fmt", "yuv420p10le", "-x265-params", &params])
-        .arg(path)
-        .status()
-        .unwrap();
-    assert!(status.success(), "could not make {path:?}");
+const HEVC: Source = Source {
+    file: "clip.mkv",
+    codec: &["libx265", "-x265-params", "log-level=error"],
+    pix_fmt: "yuv420p10le",
+    hdr: false,
+};
+const H264: Source = Source {
+    codec: &["libx264"],
+    ..HEVC
+};
+/// 4:2:2, which no VAAPI decoder here takes.
+const FFV1: Source = Source {
+    codec: &["ffv1"],
+    pix_fmt: "yuv422p10le",
+    ..HEVC
+};
+const HDR10: Source = Source {
+    codec: &[
+        "libx265",
+        "-x265-params",
+        "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+    ],
+    hdr: true,
+    ..HEVC
+};
+
+#[derive(Clone, Copy)]
+struct Options {
+    preserve_hdr: bool,
+    compat: bool,
+    delete_source: bool,
 }
 
-fn pix_fmt(path: &Path) -> String {
-    let o = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "V:0", "-show_entries"])
-        .args(["stream=pix_fmt", "-of", "default=nw=1:nk=1"])
-        .arg(path)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&o.stdout).trim().to_string()
-}
+const REPLACE: Options = Options {
+    preserve_hdr: true,
+    compat: false,
+    delete_source: false,
+};
 
-struct Run {
-    src: PathBuf,
-    original: Vec<u8>,
+struct Outcome {
     status: QueueItemStatus,
+    source_untouched: bool,
+    /// `codec,pix_fmt` of what was written in the source's place.
+    output: Option<String>,
+    /// Picture likeness to the source in dB, for an output that replaced it.
+    psnr: f64,
     log: String,
 }
 
-struct Case {
-    name: &'static str,
-    encoder: &'static str,
-    family: &'static str,
-    mode: &'static str,
-    delete_source: bool,
-    compat: bool,
-    hdr: bool,
-    file: &'static str,
+fn run(args: &[&str]) -> std::process::Output {
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin"])
+        .args(args)
+        .output()
+        .expect("ffmpeg");
+    assert!(
+        out.status.success(),
+        "ffmpeg {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
 }
 
-const BASE: Case = Case {
-    name: "",
-    encoder: "libx265",
-    family: "hevc",
-    mode: "folder",
-    delete_source: false,
-    compat: false,
-    hdr: false,
-    file: "clip.mkv",
-};
+fn stream(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["stream=codec_name,pix_fmt", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("ffprobe");
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_end_matches(',')
+        .to_string()
+}
 
-fn encode(case: Case) -> Run {
-    let dir = dir(case.name);
-    let src = dir.join(case.file);
-    sample(&src, case.hdr);
-    let original = std::fs::read(&src).unwrap();
-    let out = dir.join("out");
-    std::fs::create_dir_all(&out).unwrap();
+fn psnr(a: &Path, b: &Path) -> f64 {
+    let out = run(&[
+        "-i",
+        a.to_str().unwrap(),
+        "-i",
+        b.to_str().unwrap(),
+        "-lavfi",
+        "[0:v]format=yuv420p[a];[1:v]format=yuv420p[b];[a][b]psnr",
+        "-f",
+        "null",
+        "-",
+    ]);
+    let log = String::from_utf8_lossy(&out.stderr).into_owned();
+    let value = log
+        .split("average:")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .unwrap_or_else(|| panic!("no PSNR in {log}"));
+    value.parse().unwrap_or(f64::INFINITY)
+}
+
+async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> Outcome {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join(source.file);
+    let mut args = vec!["-v", "error", "-f", "lavfi", "-i"];
+    args.extend(["testsrc2=s=1280x720:r=25:d=2", "-pix_fmt", source.pix_fmt]);
+    args.push("-c:v");
+    args.extend(source.codec);
+    // Well above the target bitrate, so that it is re-encoded.
+    args.extend(["-crf", "8"]);
+    args.push(src.to_str().unwrap());
+    run(&args);
+    let copy = dir.path().join("untouched");
+    std::fs::copy(&src, &copy).unwrap();
+
     let sink = Sink::default();
-    histv_lib::ffmpeg::init(None, None, &sink);
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let probe = rt
-        .block_on(histv_lib::probe::probe_file(src.to_str().unwrap(), &sink))
-        .unwrap();
+    let probe = probe_file(src.to_str().unwrap(), &sink)
+        .await
+        .expect("probe");
+    assert_eq!(probe.is_hdr, source.hdr, "source tags");
     let mut queue = vec![QueueItem {
         full_path: src.to_string_lossy().into_owned(),
-        file_name: case.file.into(),
+        file_name: source.file.into(),
         base_name: "clip".into(),
         status: QueueItemStatus::Pending,
-        source_bytes: original.len() as u64,
+        source_bytes: std::fs::metadata(&src).unwrap().len(),
         probe,
     }];
+    let out_dir = dir.path().join("out");
+    std::fs::create_dir(&out_dir).unwrap();
     let settings = BatchSettings {
-        compatibility_mode: case.compat,
-        preserve_av1: false,
-        precision_mode: false,
-        output_folder: out.to_string_lossy().into_owned(),
-        output_mode: case.mode.into(),
-        // Below the source, so it is re-encoded.
-        threshold: 0.3,
-        qp_i: 30,
-        qp_p: 32,
-        crf_val: 30,
+        output_folder: out_dir.to_string_lossy().into_owned(),
+        output_mode: if options.delete_source {
+            "folder"
+        } else {
+            "replace"
+        }
+        .into(),
+        threshold: 1.0,
+        qp_i: 20,
+        qp_p: 22,
+        crf_val: 20,
         rate_control_mode: "QP".into(),
-        // HDR is not preserved, so a PQ source is tone-mapped to SDR.
-        pix_fmt: "yuv420p".into(),
-        delete_source: case.delete_source,
+        // "p010le" is the Preserve HDR setting.
+        pix_fmt: if options.preserve_hdr {
+            "p010le"
+        } else {
+            "yuv420p"
+        }
+        .into(),
+        delete_source: options.delete_source,
         save_log: false,
         post_command: None,
         peak_multiplier: 1.5,
         threads: 0,
         low_priority: false,
+        precision_mode: false,
+        compatibility_mode: options.compat,
+        preserve_av1: false,
         force_local: false,
         local_tmp: None,
-        video_encoder: case.encoder.into(),
-        codec_family: case.family.into(),
+        video_encoder: "auto".into(),
+        codec_family: "auto".into(),
         audio_encoder: "auto".into(),
         audio_cap: 640,
-        output_container: "mkv".into(),
+        output_container: "auto".into(),
     };
-    let encoders = vec![EncoderInfo {
-        name: case.encoder.into(),
-        codec_family: case.family.into(),
-        is_hardware: !case.encoder.starts_with("lib"),
-    }];
-    rt.block_on(run_encode_loop(
-        &sink, &Control, &mut queue, &settings, &encoders, None, None,
-    ));
+    run_encode_loop(&sink, &Control, &mut queue, &settings, encoders, None, None).await;
+
+    let source_untouched =
+        std::fs::read(&src).ok() == Some(std::fs::read(&copy).expect("saved copy"));
+    let written = if options.delete_source {
+        out_dir.join("clip.mkv")
+    } else if options.compat {
+        dir.path().join("clip.mp4")
+    } else {
+        dir.path().join("clip.mkv")
+    };
+    let done = queue[0].status == QueueItemStatus::Done;
     let log = sink.logs.lock().unwrap().join("\n");
-    Run {
-        src,
-        original,
+    Outcome {
         status: queue[0].status.clone(),
+        source_untouched,
+        output: done.then(|| stream(&written)),
+        psnr: if done { psnr(&written, &copy) } else { 0.0 },
         log,
     }
 }
 
-fn output_of(run: &Run) -> PathBuf {
-    let out = run.src.parent().unwrap().join("out");
-    let mkv = out.join("clip.mkv");
-    if mkv.exists() {
-        mkv
-    } else {
-        out.join("clip.mp4")
+async fn converts(source: Source, options: Options, encoders: &[EncoderInfo], want: &str) {
+    let got = convert(source, options, encoders).await;
+    assert_eq!(got.output.as_deref(), Some(want), "{source:?}\n{}", got.log);
+    // Tone mapping changes the picture by intent.
+    let same_range = !source.hdr || (options.preserve_hdr && !options.compat);
+    if same_range {
+        assert!(got.psnr > 30.0, "{source:?}: {} dB\n{}", got.psnr, got.log);
     }
 }
 
-#[test]
-fn software_encoders_keep_a_ten_bit_source_ten_bit() {
-    for (name, encoder, family) in [
-        ("x265", "libx265", "hevc"),
-        ("x264", "libx264", "h264"),
-        ("svtav1", "libsvtav1", "av1"),
-    ] {
-        let run = encode(Case {
-            name,
-            encoder,
-            family,
-            ..BASE
-        });
-        assert_eq!(run.status, QueueItemStatus::Done, "{}", run.log);
-        assert_eq!(pix_fmt(&output_of(&run)), "yuv420p10le", "{}", run.log);
+fn encoder(name: &str, family: &str, is_hardware: bool) -> EncoderInfo {
+    EncoderInfo {
+        name: name.into(),
+        codec_family: family.into(),
+        is_hardware,
     }
 }
 
-#[test]
-fn tone_mapping_a_ten_bit_source_stays_ten_bit() {
-    let run = encode(Case {
-        name: "tonemap",
-        hdr: true,
-        ..BASE
-    });
-    assert_eq!(run.status, QueueItemStatus::Done, "{}", run.log);
-    assert_eq!(pix_fmt(&output_of(&run)), "yuv420p10le", "{}", run.log);
+fn software() -> Vec<EncoderInfo> {
+    vec![
+        encoder("libx264", "h264", false),
+        encoder("libx265", "hevc", false),
+    ]
 }
 
-#[test]
-fn compatibility_mode_writes_eight_bit() {
-    let run = encode(Case {
-        name: "compat",
-        encoder: "libx264",
-        family: "h264",
+#[tokio::test]
+async fn ten_bit_sdr_stays_ten_bit() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    converts(HEVC, REPLACE, &software(), "hevc,yuv420p10le").await;
+    converts(H264, REPLACE, &software(), "h264,yuv420p10le").await;
+    converts(FFV1, REPLACE, &software(), "hevc,yuv420p10le").await;
+}
+
+#[tokio::test]
+async fn hdr_converted_to_sdr_stays_ten_bit() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    let options = Options {
+        preserve_hdr: false,
+        ..REPLACE
+    };
+    converts(HDR10, options, &software(), "hevc,yuv420p10le").await;
+}
+
+#[tokio::test]
+async fn compatibility_mode_writes_eight_bit() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    let options = Options {
         compat: true,
-        ..BASE
-    });
-    assert_eq!(run.status, QueueItemStatus::Done, "{}", run.log);
-    assert_eq!(pix_fmt(&output_of(&run)), "yuv420p", "{}", run.log);
-}
-
-/// The hardware H.264 encoders cannot write 10-bit, so libx264 takes over,
-/// without the hardware being touched.
-#[test]
-fn a_hardware_h264_choice_hands_a_ten_bit_source_to_libx264() {
-    for (name, mode) in [("h264-hw-folder", "folder"), ("h264-hw-replace", "replace")] {
-        let run = encode(Case {
-            name,
-            encoder: "h264_vaapi",
-            family: "h264",
-            mode,
-            ..BASE
-        });
-        assert_eq!(run.status, QueueItemStatus::Done, "{}", run.log);
-        let output = if mode == "replace" {
-            run.src.clone()
-        } else {
-            output_of(&run)
-        };
-        assert_eq!(pix_fmt(&output), "yuv420p10le", "{}", run.log);
-        assert!(run.log.contains("libx264"), "{}", run.log);
+        ..REPLACE
+    };
+    for source in [HEVC, H264, HDR10] {
+        converts(source, options, &software(), "h264,yuv420p").await;
     }
 }
 
-/// The encoder can write 10-bit and still did not: image sources are converted
-/// to 8-bit 4:2:0.
-#[test]
-fn an_eight_bit_output_does_not_replace_a_deeper_original() {
-    let run = encode(Case {
-        name: "replace-image",
-        mode: "replace",
-        file: "clip.apng",
-        ..BASE
-    });
-    assert_eq!(run.status, QueueItemStatus::NotConverted, "{}", run.log);
-    assert_eq!(std::fs::read(&run.src).unwrap(), run.original);
-    assert!(run.log.contains("the output is not 10-bit"), "{}", run.log);
+#[tokio::test]
+async fn an_eight_bit_output_never_takes_a_ten_bit_original_away() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    // MPEG-4 Part 2 stands in for a hardware encoder that writes 8-bit only.
+    let eight_bit = [encoder("mpeg4", "hevc", true)];
+    for delete_source in [false, true] {
+        let options = Options {
+            delete_source,
+            ..REPLACE
+        };
+        let got = convert(HEVC, options, &eight_bit).await;
+        assert!(got.source_untouched, "{}", got.log);
+        assert_eq!(got.status, QueueItemStatus::OriginalKept, "{}", got.log);
+        assert!(got.log.contains("8-bit"), "{}", got.log);
+    }
 }
 
-#[test]
-fn an_eight_bit_output_does_not_delete_a_deeper_original() {
-    let run = encode(Case {
-        name: "delete-image",
-        delete_source: true,
-        file: "clip.apng",
-        ..BASE
-    });
-    assert_eq!(run.status, QueueItemStatus::MetadataLost, "{}", run.log);
-    assert_eq!(std::fs::read(&run.src).unwrap(), run.original);
+async fn vaapi() -> Option<Vec<EncoderInfo>> {
+    if !common::require_ffmpeg() {
+        return None;
+    }
+    let (encoders, _) = detect_encoders(&Sink::default()).await;
+    if encoders.iter().any(|e| e.name == "hevc_vaapi") {
+        Some(encoders)
+    } else {
+        eprintln!("skipped: no hevc_vaapi device");
+        None
+    }
+}
+
+#[tokio::test]
+async fn vaapi_keeps_ten_bit() {
+    let Some(encoders) = vaapi().await else {
+        return;
+    };
+    converts(HEVC, REPLACE, &encoders, "hevc,yuv420p10le").await;
+    // H.264 hardware encoders write 8-bit only.
+    converts(H264, REPLACE, &encoders, "h264,yuv420p10le").await;
+    converts(FFV1, REPLACE, &encoders, "hevc,yuv420p10le").await;
+    let tonemapped = Options {
+        preserve_hdr: false,
+        ..REPLACE
+    };
+    converts(HDR10, tonemapped, &encoders, "hevc,yuv420p10le").await;
 }

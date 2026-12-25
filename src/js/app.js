@@ -1504,14 +1504,12 @@
     function setupClipboardPaste() {
       document.addEventListener('keydown', async (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
-          // Only paste into the queue area: a text field keeps its own paste.
+          // Only paste into the queue area
           const active = document.activeElement;
-          const typing = active && (active.tagName === 'TEXTAREA'
-            || (active.tagName === 'INPUT' && active.type !== 'checkbox' && active.type !== 'radio'));
-          if (typing) return;
+          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
           e.preventDefault();
           try {
-            // Not `navigator.clipboard`: WebKitGTK refuses it.
+            // WebKitGTK refuses navigator.clipboard here.
             const text = await invoke('plugin:clipboard-manager|read_text');
             if (text) {
               const paths = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
@@ -2060,7 +2058,7 @@
     let lastEncoderFamiliesKey = '';
     function refreshEncoderDisplay() {
       if (!encoderDetectionDone) return;
-      const key = resolveEncoderFamilies().join(',');
+      const key = encoderSummaryText();
       if (key === lastEncoderFamiliesKey) return;
       lastEncoderFamiliesKey = key;
       updateEncoderSummary();
@@ -2101,13 +2099,29 @@
     // ═══════════════════════════════════════════════════════════════
     // ── Encoder summary line (§2.4.0) ──
     function updateEncoderSummary() {
-      lastEncoderFamiliesKey = resolveEncoderFamilies().join(',');
-      const parts = resolveActiveEncoders().map(({ family, encoder }) => {
+      lastEncoderFamiliesKey = encoderSummaryText();
+      encoderSummary.textContent = lastEncoderFamiliesKey;
+    }
+
+    function encoderSummaryText() {
+      // More than 8 bits is kept outside compatibility mode, and no hardware
+      // H.264 encoder writes it (mirrors encode_single_file in encoder.rs).
+      const h264 = chkCompat.checked ? [] : queueData.filter(it =>
+        ['pending', 'probing', 'encoding'].includes((it.status || '').toLowerCase())
+        && (it.videoCodec || '').toLowerCase() === 'h264');
+      const isDeep = it => /p(9|10|12|14|16)(le|be)$/.test(it.pixFmt || '');
+      const uses = resolveActiveEncoders().flatMap(use => {
+        if (use.family !== 'h264' || !h264.some(isDeep)) return [use];
+        const software = { family: 'h264', encoder: 'libx264' };
+        const others = !h264.every(isDeep) && use.encoder !== software.encoder;
+        return others ? [software, use] : [software];
+      });
+      const parts = uses.map(({ family, encoder }) => {
         const isHw = !encoder.startsWith('lib');
         const familyLabel = family === 'h264' ? 'H.264' : family === 'av1' ? 'AV1' : 'HEVC';
         return `${encoder} (${isHw ? 'HW' : 'SW'}), ${familyLabel}`;
       });
-      encoderSummary.textContent = `Encoder: ${parts.join('; ')}`;
+      return `Encoder: ${parts.join('; ')}`;
     }
 
     // ═══════════════════════════════════════════════════════════════

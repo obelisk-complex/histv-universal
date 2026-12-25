@@ -107,15 +107,9 @@ const AUDIO_ENCODERS: &[&str] = &["ac3", "eac3", "aac"];
 /// Defined as a static str to avoid per-file heap allocation.
 const TONEMAP_HABLE: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p";
-/// The same curve for a 10-bit source, outside Compatibility mode.
-const TONEMAP_HABLE_10: &str =
+/// The same conversion for a source whose output stays above 8 bits.
+const TONEMAP_HABLE_10BIT: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
-
-/// Whether `encoder` can write 10-bit. The hardware H.264 encoders cannot; an
-/// encoder that writes 8-bit anyway is caught by reading its output.
-fn writes_ten_bit(encoder: &str) -> bool {
-    !encoder.starts_with("h264_")
-}
 
 /// Files within this fraction above the threshold that are already in the
 /// target codec are stream-copied rather than re-encoded. Avoids wasting
@@ -2435,8 +2429,6 @@ pub struct BatchSettings {
 struct MetadataLoss {
     dovi: bool,
     hdr10plus: bool,
-    /// A 10-bit source was written with fewer bits.
-    depth: bool,
     reasons: Vec<String>,
     /// The only reason is that the file could not be checked for HDR10+.
     unchecked: bool,
@@ -2449,12 +2441,6 @@ impl MetadataLoss {
     fn dovi(&mut self, reason: impl Into<String>) {
         self.unchecked = false;
         self.dovi = true;
-        self.reasons.push(reason.into());
-    }
-
-    fn bit_depth(&mut self, reason: impl Into<String>) {
-        self.unchecked = false;
-        self.depth = true;
         self.reasons.push(reason.into());
     }
 
@@ -2477,14 +2463,12 @@ impl MetadataLoss {
         self.reasons.is_empty()
     }
 
-    fn what(&self) -> String {
-        let named = [
-            (self.dovi, "Dolby Vision"),
-            (self.hdr10plus, "HDR10+"),
-            (self.depth, "10-bit colour"),
-        ];
-        let lost: Vec<&str> = named.iter().filter(|(l, _)| *l).map(|(_, n)| *n).collect();
-        lost.join(" and ")
+    fn what(&self) -> &'static str {
+        match (self.dovi, self.hdr10plus) {
+            (true, true) => "Dolby Vision and HDR10+",
+            (true, false) => "Dolby Vision",
+            _ => "HDR10+",
+        }
     }
 
     /// Replace mode: why the file was not converted.
@@ -3031,22 +3015,6 @@ async fn handle_post_encode(
             }
         }
 
-        // An encoder can accept 10-bit input and write 8-bit without failing,
-        // so the depth is read off the output.
-        if !copied
-            && !settings.compatibility_mode
-            && !loss.depth
-            && crate::probe::bit_depth(&queue[idx].probe.pix_fmt) > 8
-            && crate::probe::bit_depth(&crate::probe::video_pix_fmt(temp_output_file)) < 10
-        {
-            loss.bit_depth("the output is not 10-bit");
-            if is_replace_mode {
-                let _ = std::fs::remove_file(temp_output_file);
-                refuse_replace(idx, queue, loss, log_writer, write_log, sink);
-                return false;
-            }
-        }
-
         // Patch stale MKV stream statistics tags with the actual values.
         // Only needed for MKV encodes (not copies, not MP4). Source muxers
         // write BPS/NUMBER_OF_BYTES/DURATION tags that ffmpeg copies
@@ -3459,14 +3427,14 @@ async fn encode_single_file(
         _ => {}
     }
 
-    // A 10-bit source stays 10-bit, tone-mapped or not, except for
-    // Compatibility mode.
-    let deep_source = crate::probe::bit_depth(&queue[idx].probe.pix_fmt) > 8;
-    let ten_bit = deep_source && !settings.compatibility_mode;
-    let needs_ten_bit_encoder = ten_bit && !writes_ten_bit(&resolved.encoder_name);
-    let eight_bit_encoder = needs_ten_bit_encoder.then(|| resolved.encoder_name.clone());
-    if needs_ten_bit_encoder {
-        resolved.encoder_name = software_fallback(&resolved.codec_family).to_string();
+    let item_pix_fmt = queue[idx].probe.pix_fmt.clone();
+    // More than 8 bits per sample is kept, except in compatibility mode.
+    let keeps_depth = !settings.compatibility_mode
+        && !is_image_source
+        && crate::probe::is_high_bit_depth(&item_pix_fmt);
+    if keeps_depth && resolved.encoder_name.starts_with("h264_") {
+        sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
+        resolved.encoder_name = software_fallback("h264").to_string();
     }
 
     // Tier 2: HDR10+ source + crate available → full metadata preservation
@@ -3520,15 +3488,15 @@ async fn encode_single_file(
         ("p010le", None)
     } else if item_is_hdr && (!preserve_hdr || force_sdr) {
         // HDR source → SDR: tonemap via zscale + Hable curve
-        if ten_bit {
-            ("p010le", Some(TONEMAP_HABLE_10))
+        if keeps_depth {
+            ("p010le", Some(TONEMAP_HABLE_10BIT))
         } else {
             ("yuv420p", Some(TONEMAP_HABLE))
         }
     } else if item_is_hdr {
         // HDR source, preserve HDR
         ("p010le", None)
-    } else if ten_bit {
+    } else if keeps_depth {
         ("p010le", None)
     } else {
         // SDR source
@@ -3959,12 +3927,6 @@ async fn encode_single_file(
     #[cfg(not(feature = "dovi"))]
     let extracted_hdr10plus: Option<()> = None;
 
-    if let Some(chosen) = eight_bit_encoder.filter(|_| !is_copy) {
-        let msg = format!("  {chosen} cannot write 10-bit video - using {file_encoder}");
-        sink.log(&msg);
-        write_log(log_writer, &msg);
-    }
-
     // Nothing would be replaced, so do not spend the encode.
     if is_replace_mode && !loss.is_empty() {
         refuse_replace(idx, queue, loss, log_writer, write_log, sink);
@@ -4294,7 +4256,9 @@ async fn encode_single_file(
         // that was previously displayed without mapping.
         // ffmpeg neither turns frames decoded on the device nor keeps the
         // display matrix for them.
-        let software_decode = !orientation.is_upright();
+        // A source VAAPI cannot decode is decoded in software and uploaded.
+        let software_decode =
+            !orientation.is_upright() || !vaapi_decodes(&item_video_codec, &item_pix_fmt);
         let uses_vaapi_hwaccel_decode = is_vaapi_encoder(file_encoder)
             && !software_decode
             && file_pix_fmt == "p010le"
@@ -4366,9 +4330,7 @@ async fn encode_single_file(
             codec_family: output_codec,
             colour_metadata,
             vaapi_hevc_size: Some((out_w, out_h)),
-            // Only HDR and Dolby Vision sources are decoded on the device:
-            // it cannot decode every 10-bit SDR format (H.264, ProRes).
-            software_decode: software_decode || !(item_is_hdr || keeps_dovi),
+            software_decode,
             mp4_drops_parameter_sets: ffmpeg_caps().ffmpeg_major.is_none_or(|m| m >= 8),
             bsf_has_size: ffmpeg_caps().hevc_metadata_size,
             dovi_in_output,
@@ -6366,6 +6328,13 @@ struct ColourMetadata {
     range: &'static str,
 }
 
+/// Whether VAAPI can be trusted to decode a source on the device, for a 10-bit
+/// encode. An unknown format is left to the device.
+fn vaapi_decodes(codec: &str, pix_fmt: &str) -> bool {
+    !crate::probe::is_high_bit_depth(pix_fmt)
+        || (matches!(codec, "hevc" | "vp9" | "av1") && pix_fmt == "yuv420p10le")
+}
+
 /// Assemble the full ffmpeg argument list from its component parts.
 /// Used by both the primary encode and the software-fallback path
 /// to avoid duplicating the invocation pattern.
@@ -7030,6 +6999,31 @@ pub async fn run_custom_command(command: &str, sink: &dyn EventSink, cancel: &to
         .unwrap_or_default();
     if !text.is_empty() {
         sink.log(&format!("[post-batch] Error output:\n{text}"));
+    }
+}
+
+/// The app's post-batch commands, so that they can be cancelled or stopped.
+#[derive(Default)]
+pub struct PostCommand {
+    cancel: tokio::sync::Notify,
+    /// Read-held by each running command.
+    running: tokio::sync::RwLock<()>,
+}
+
+impl PostCommand {
+    pub async fn run(&self, command: &str, sink: &dyn EventSink) {
+        let _running = self.running.read().await;
+        run_custom_command(command, sink, &self.cancel).await;
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.notify_waiters();
+    }
+
+    /// Cancel, and return once the commands are dead, as when the app closes.
+    pub async fn stop(&self) {
+        self.cancel();
+        drop(self.running.write().await);
     }
 }
 
