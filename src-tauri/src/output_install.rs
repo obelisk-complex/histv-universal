@@ -84,6 +84,21 @@ pub fn unverified_path(output: &Path) -> PathBuf {
     }
 }
 
+/// Delete an unfinished output, waiting briefly on Windows for a process that
+/// was just killed to let go of it.
+pub fn remove_unfinished(path: &Path) {
+    let _ = retry_transient(
+        &RENAME_DELAYS,
+        |e| cfg!(windows) && held_open_error(e.raw_os_error()),
+        || std::fs::remove_file(path),
+    );
+}
+
+/// Whether `name` is an unfinished output of this or an earlier version.
+pub fn is_staged_name(name: &str) -> bool {
+    name.contains(".histv-tmp-") || name.contains(".histv-tmp.")
+}
+
 /// Errors when `dest` was absent when the overwrite question was settled and a
 /// file has appeared there since.
 pub fn check_still_absent(dest: &Path, dest_existed: bool) -> std::io::Result<()> {
