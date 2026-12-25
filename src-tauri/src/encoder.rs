@@ -2246,6 +2246,21 @@ async fn encode_single_file(
         return EncodeFileResult::Failed;
     }
 
+    // An earlier encode of this file is still waiting to be looked at. Encoding
+    // again would only add another beside it.
+    if let Some(earlier) = crate::output_install::existing_unverified(&destination) {
+        let msg = format!(
+            "  WARNING: {item_file_name}: Not re-encoded: an unverified output already exists: {}. \
+             Check it, then delete or rename it to encode this file again.",
+            earlier.display()
+        );
+        sink.log(&msg);
+        write_log(log_writer, &msg);
+        queue[idx].status = QueueItemStatus::UnverifiedExists;
+        sink.queue_item_updated(idx, "UnverifiedExists");
+        return EncodeFileResult::Skipped;
+    }
+
     // Overwrite check. Replace mode replacing its own source needs no prompt;
     // any other file at the destination does.
     let dest_existed = destination.exists();

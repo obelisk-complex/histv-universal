@@ -313,7 +313,7 @@ fn an_output_missing_a_track_does_not_replace_its_source() {
 }
 
 #[test]
-fn an_earlier_unverified_output_is_not_overwritten() {
+fn an_original_with_an_unverified_output_beside_it_is_not_encoded_again() {
     if !setup() {
         return;
     }
@@ -325,9 +325,36 @@ fn an_earlier_unverified_output_is_not_overwritten() {
     run(&src, &s, false);
     let first = dir.path().join("t.unverified.mkv");
     std::fs::write(&first, b"mine").unwrap();
-    run(&src, &s, false);
+    // Also when the next run would write another container.
+    for s in [s.clone(), mp4_settings("replace", dir.path(), ENCODE)] {
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status.to_string(), "UnverifiedExists", "{log}");
+        assert!(log.contains("Not re-encoded"), "{log}");
+        assert!(log.contains("t.unverified.mkv"), "{log}");
+        assert!(!log.contains("CMD:"), "{log}");
+    }
     assert_eq!(std::fs::read(&first).unwrap(), b"mine");
-    assert!(dir.path().join("t.unverified-2.mkv").exists());
+    assert_eq!(video_files(dir.path()), ["t.mkv", "t.unverified.mkv"]);
+
+    // Adding the folder does not queue the unverified output.
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[dir.path().to_string_lossy().into_owned()]);
+    let names: Vec<_> = queue.iter().map(|i| i.file_name.as_str()).collect();
+    assert_eq!(names, ["t.mkv"]);
+    let numbered = dir.path().join("t.unverified-2.mkv");
+    std::fs::write(&numbered, b"mine").unwrap();
+    add_paths_to_queue(&mut queue, &[numbered.to_string_lossy().into_owned()]);
+    assert_eq!(queue.len(), 1);
+}
+
+fn video_files(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".mkv") || n.ends_with(".mp4"))
+        .collect();
+    names.sort();
+    names
 }
 
 fn assert_replaced(label: &str, name: &str, video: &str, args: &[&str], staged: bool) {
@@ -495,6 +522,8 @@ fn assert_survives_mp4(src: &Path) {
         assert!(src.exists(), "source removed: {log}");
         assert!(std::fs::read(src).unwrap() == before, "{log}");
         assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        // Left there, it would stop the next run before it encoded.
+        std::fs::remove_file(src.with_extension("unverified.mp4")).unwrap();
     }
 }
 

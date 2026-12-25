@@ -226,6 +226,7 @@ describe('statusLabel', () => {
     assert.equal(statusLabel('NotConverted'), 'Not converted');
     assert.equal(statusLabel('MetadataLost'), 'Metadata lost');
     assert.equal(statusLabel('OriginalKept'), 'Original kept');
+    assert.equal(statusLabel('UnverifiedExists'), 'Not re-encoded');
   });
 
   it('leaves other statuses as they are', () => {
