@@ -8,6 +8,7 @@ const {
   computeEstimatedSize,
   formatEstimatedSize,
   statusLabel,
+  encoderSummaryText,
 } = require('./lib.js');
 
 // ── formatBytes ────────────────────────────────────────────────
@@ -310,5 +311,39 @@ describe('rows that start hidden', () => {
       const name = app.match(new RegExp(`const (\\w+)\\s*=\\s*\\$\\('#${id}'\\)`))?.[1];
       if (name) assert.doesNotMatch(app, new RegExp(`\\b${name}\\.style\\.display`), id);
     }
+  });
+});
+
+// ── encoderSummaryText ─────────────────────────────────────────
+
+describe('encoderSummaryText', () => {
+  const encoders = [
+    { name: 'h264_vaapi', codecFamily: 'h264', isHardware: true },
+    { name: 'libx264', codecFamily: 'h264', isHardware: false },
+    { name: 'hevc_vaapi', codecFamily: 'hevc', isHardware: true },
+    { name: 'libsvtav1', codecFamily: 'av1', isHardware: false },
+  ];
+  const files = (...codecs) => codecs.map(videoCodec => ({ videoCodec }));
+  const preserve = { compat: false, preserveAv1: true, precision: false };
+
+  it('names no AV1 encoder when no queued file is AV1', () => {
+    assert.equal(encoderSummaryText(files('h264'), preserve, encoders),
+      'Encoder: h264_vaapi (HW) - H.264');
+    assert.equal(encoderSummaryText(files('mpeg2video'), preserve, encoders),
+      'Encoder: hevc_vaapi (HW) - HEVC');
+    assert.equal(encoderSummaryText([], preserve, encoders),
+      'Encoder: hevc_vaapi (HW) - HEVC');
+  });
+
+  it('names every encoder the queue will use', () => {
+    assert.equal(encoderSummaryText(files('hevc', 'h264', 'av1', 'h264'), preserve, encoders),
+      'Encoder: h264_vaapi (HW) - H.264, hevc_vaapi (HW) - HEVC, libsvtav1 (SW) - AV1');
+  });
+
+  it('names H.264 alone in compatibility mode, and software with precision', () => {
+    assert.equal(encoderSummaryText(files('av1', 'hevc'), { compat: true }, encoders),
+      'Encoder: h264_vaapi (HW) - H.264');
+    assert.equal(encoderSummaryText(files('h264'), { precision: true }, encoders),
+      'Encoder: libx264 (SW) - H.264');
   });
 });
