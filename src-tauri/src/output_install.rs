@@ -84,6 +84,27 @@ pub fn unverified_path(output: &Path) -> PathBuf {
     }
 }
 
+/// Copy `from` to `to`, a piece at a time, so that dropping the future stops
+/// the copy. `tokio::fs::copy` carries on by itself after it is dropped.
+pub async fn copy_cancellable(from: &Path, to: &Path) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut source = tokio::fs::File::open(from).await?;
+    let permissions = source.metadata().await?.permissions();
+    // Created here, not on another thread: once this is dropped, the file
+    // cannot appear after its guard has removed it.
+    let mut copy = tokio::fs::File::from_std(std::fs::File::create(to)?);
+    let mut piece = vec![0; 4 << 20];
+    loop {
+        let read = source.read(&mut piece).await?;
+        if read == 0 {
+            break;
+        }
+        copy.write_all(&piece[..read]).await?;
+    }
+    copy.flush().await?;
+    copy.set_permissions(permissions).await
+}
+
 /// Delete an unfinished output, waiting briefly on Windows for a process that
 /// was just killed to let go of it.
 pub fn remove_unfinished(path: &Path) {

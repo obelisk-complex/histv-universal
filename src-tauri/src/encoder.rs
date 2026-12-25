@@ -3249,7 +3249,7 @@ async fn deliver_staged_output(
         if let Some(dir) = dest.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
-        tokio::fs::copy(local_output, &partial).await?;
+        crate::output_install::copy_cancellable(local_output, &partial).await?;
         crate::output_install::check_still_absent(dest, dest_existed)?;
         let backup = crate::output_install::backup_path(source);
         let backed_up = is_replace && crate::output_install::install(source, &backup).is_ok();
