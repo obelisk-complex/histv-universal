@@ -217,7 +217,7 @@
         chkForceLocal.checked = cfg.forceLocal || false;
         selPostAction.value = cfg.postAction || 'None';
         toggleCustomCommand();
-        txtCustomCmd.value = cfg.customCommand || '';
+        txtCustomCmd.value = cfg.postCommand || '';
         numCountdown.value = cfg.postCountdown || 0;
         if (cfg.logDrawerOpen) {
           bottomPanelBody.classList.add('open');
@@ -252,7 +252,7 @@
               forceLocal: chkForceLocal.checked,
               postAction: selPostAction.value,
               postCountdown: parseInt(numCountdown.value, 10) || 0,
-              customCommand: txtCustomCmd.value,
+              postCommand: txtCustomCmd.value,
               targetBitrate: parseInt(numBitrate.value, 10) || 4,
               peakMultiplier: getCurrentPeakMultiplier(),
               qpI: parseInt(numQpI.value, 10) || 20,
