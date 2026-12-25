@@ -2064,6 +2064,7 @@ async fn encode_single_file(
     sole_copies: &[std::path::PathBuf],
     input_staged: bool,
     // Filled with the DV and HDR10+ metadata the output does not keep.
+    fallback_accepted: &mut bool,
     loss: &mut MetadataLoss,
 ) -> EncodeFileResult {
     // Extract read-only data from the queue item. Cloning individual
@@ -3067,11 +3068,14 @@ async fn encode_single_file(
             && proc_duration.as_secs() < 30
             && !matches!(decision, EncodeDecision::Copy)
             && *file_encoder != sw_fallback
-            && !batch_control.hw_fallback_offered()
+            && (!batch_control.hw_fallback_offered() || *fallback_accepted)
         {
-            batch_control.set_hw_fallback_offered();
             sink.log(&format!("  HW encoder failed for {}", item_file_name));
-            let response = batch_control.fallback_prompt(&item_file_name);
+            // Asked once, and the answer holds for the rest of the batch.
+            if !batch_control.hw_fallback_offered() {
+                batch_control.set_hw_fallback_offered();
+                *fallback_accepted = batch_control.fallback_prompt(&item_file_name) == "yes";
+            }
             if batch_control.should_cancel_all() {
                 if temp_output_file.exists() {
                     let _ = std::fs::remove_file(&temp_output_file);
@@ -3081,7 +3085,7 @@ async fn encode_single_file(
                 return EncodeFileResult::CancelledAll;
             }
 
-            if response == "yes" {
+            if *fallback_accepted {
                 sink.log(&format!(
                     "  Falling back to software encoder ({})...",
                     sw_fallback
@@ -3199,8 +3203,8 @@ async fn encode_single_file(
             }
         } else if exit_code != 0 {
             if batch_control.hw_fallback_offered() && *file_encoder != sw_fallback {
-                sink.log("  HW encoder failed (fallback already offered for this batch)");
-                write_log(log_writer, "  HW encoder failed (fallback already offered)");
+                sink.log("  HW encoder failed (no software fallback for this failure)");
+                write_log(log_writer, "  HW encoder failed (no software fallback)");
             }
             let err_msg = format!("  ERROR: ffmpeg exited with code {}", exit_code);
             sink.log(&err_msg);
@@ -3608,6 +3612,9 @@ async fn run_encode_loop_impl(
     // Declared outside the loop so cleanup runs even if `break 'outer` exits early.
     let mut wave_staging_contexts: Vec<(usize, StagingContext, String)> = Vec::new();
 
+    // The answer to the offer of a software encoder.
+    let mut fallback_accepted = false;
+
     'outer: for work in &work_units {
         // ── Wave staging: stage all files before encoding ──────
         wave_staging_contexts.clear();
@@ -3739,6 +3746,7 @@ async fn run_encode_loop_impl(
                 &sources,
                 &sole_copies,
                 input_staged,
+                &mut fallback_accepted,
                 &mut loss,
             )
             .await;
