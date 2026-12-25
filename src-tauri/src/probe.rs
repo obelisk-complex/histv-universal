@@ -103,19 +103,44 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// Bits per sample of ffmpeg's pixel format `pix_fmt`, counting 8 for
+/// anything shallower or unknown.
+pub fn bit_depth(pix_fmt: &str) -> u32 {
+    let name = pix_fmt.trim_end_matches("le").trim_end_matches("be");
+    let name = name.trim_end_matches("msb");
+    // Names that do not end in their depth.
+    match name {
+        "nv20" | "x2rgb10" | "x2bgr10" | "xv30" | "v30x" => return 10,
+        "xyz12" | "xv36" => return 12,
+        "xv48" | "ya16" | "ayuv64" | "rgb48" | "bgr48" | "rgba64" | "bgra64" => return 16,
+        "rgb96" | "rgba128" => return 32,
+        _ => {}
+    }
+    // Semi-planar p010, p216 and packed y210: the last two digits.
+    let packed = ["p0", "p2", "p4", "y2"]
+        .iter()
+        .any(|start| name.len() == 4 && name.starts_with(start));
+    if packed {
+        return name[2..].parse().unwrap_or(8);
+    }
+    // Planar, grey and float formats: yuv420p10, gray12, gbrpf32, rgbaf16.
+    let planar = ["p9", "p10", "p12", "p14", "p16", "p32"];
+    let other = [
+        "gray", "ya", "grayf", "yaf", "rgbf", "rgbaf", "gbrpf", "gbrapf",
+    ];
+    let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (stem, depth) = name.split_at(name.len() - digits);
+    let depth = depth.parse().unwrap_or(8);
+    if planar.iter().any(|end| name.ends_with(end)) || other.contains(&stem) {
+        depth.max(8)
+    } else {
+        8
+    }
+}
+
 /// Whether ffmpeg's pixel format `pix_fmt` holds more than 8 bits per sample.
 pub fn is_high_bit_depth(pix_fmt: &str) -> bool {
-    let name = pix_fmt.trim_end_matches("le").trim_end_matches("be");
-    // Planar formats end in their depth: yuv420p10, gbrp12.
-    ["p9", "p10", "p12", "p14", "p16"]
-        .iter()
-        .any(|depth| name.ends_with(depth))
-        || [
-            "gray9", "gray1", "p010", "p012", "p016", "p21", "p41", "y21", "xv3", "x2rgb10",
-            "x2bgr10", "rgb48", "bgr48", "rgba64", "bgra64", "gbrpf32", "gbrapf32",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    bit_depth(pix_fmt) > 8
 }
 
 /// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
@@ -1009,27 +1034,59 @@ mod compat_tests {
 
     #[test]
     fn bit_depth_is_read_from_the_pixel_format() {
-        use super::is_high_bit_depth;
-        for deep in [
-            "yuv420p10le",
-            "yuv422p10le",
-            "yuv444p12le",
-            "yuva420p10le",
-            "p010le",
-            "p210le",
-            "gbrp10be",
-            "gray10le",
-            "rgb48be",
-            "x2rgb10le",
-            "y210le",
+        use super::bit_depth;
+        for (name, depth) in [
+            ("yuv420p", 8),
+            ("yuvj420p", 8),
+            ("yuv410p", 8),
+            ("nv12", 8),
+            ("rgb565le", 8),
+            ("pal8", 8),
+            ("", 8),
+            ("yuv420p9le", 9),
+            ("yuv422p10le", 10),
+            ("p010le", 10),
+            ("nv20le", 10),
+            ("y210le", 10),
+            ("x2rgb10le", 10),
+            ("yuv444p12le", 12),
+            ("p012le", 12),
+            ("xyz12le", 12),
+            ("gray14le", 14),
+            ("ya16be", 16),
+            ("ayuv64le", 16),
+            ("p416le", 16),
+            ("rgbaf16le", 16),
+            ("grayf32le", 32),
+            ("rgbf32be", 32),
         ] {
-            assert!(is_high_bit_depth(deep), "{deep}");
+            assert_eq!(bit_depth(name), depth, "{name}");
         }
-        for eight in [
-            "yuv420p", "yuvj420p", "yuv410p", "yuv411p", "nv12", "nv21", "gbrp", "gray", "rgb24",
-            "pal8", "yuyv422", "rgb565le", "",
-        ] {
-            assert!(!is_high_bit_depth(eight), "{eight}");
-        }
+    }
+
+    /// Every format the installed ffprobe knows, against its own description.
+    #[test]
+    fn bit_depth_agrees_with_ffprobe() {
+        let Ok(out) = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_pixel_formats", "-of", "json"])
+            .output()
+        else {
+            return eprintln!("skipped: no ffprobe");
+        };
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        let formats = json["pixel_formats"].as_array().expect("pixel_formats");
+        let wrong: Vec<String> = formats
+            .iter()
+            .filter(|f| f["flags"]["hwaccel"] != 1)
+            .filter_map(|f| {
+                let name = f["name"].as_str()?;
+                let parts = f["components"].as_array()?;
+                let real = parts.iter().filter_map(|c| c["bit_depth"].as_u64()).max()?;
+                let real = real.max(8) as u32;
+                let ours = super::bit_depth(name);
+                (ours != real).then(|| format!("{name}: {ours}, not {real}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

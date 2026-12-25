@@ -1256,7 +1256,10 @@
         if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
           // Only paste into the queue area
           const active = document.activeElement;
-          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+          // A checkbox or radio button is an input with nothing to paste into.
+          const typing = active && (active.tagName === 'TEXTAREA'
+            || (active.tagName === 'INPUT' && active.type !== 'checkbox' && active.type !== 'radio'));
+          if (typing) return;
           e.preventDefault();
           try {
             // WebKitGTK refuses navigator.clipboard here.

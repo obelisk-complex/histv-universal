@@ -347,6 +347,15 @@ describe('Ctrl+V in the queue', () => {
     assert.deepEqual(Array.from(add.args.paths), ['/media/a.mkv', '/media/b c.mp4']);
   });
 
+  it('still adds them while a checkbox or radio button has focus', async () => {
+    for (const type of ['checkbox', 'radio']) {
+      const app = loadApp({ replies: clipboard('/media/a.mkv') });
+      app.doc.activeElement = { tagName: 'INPUT', type };
+      await paste(app);
+      assert.ok(app.commands().includes('add_files_to_queue'), type);
+    }
+  });
+
   it('leaves a text field its own paste', async () => {
     const app = loadApp({ replies: clipboard('/media/a.mkv') });
     app.doc.activeElement = { tagName: 'INPUT' };
