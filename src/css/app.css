@@ -357,14 +357,16 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 .col-check input[type="checkbox"] { margin: 0; }
 
 /* Columns with short, known contents get the width that shows them whole; the
-   filename takes what is left. */
+   filename takes what is left. A longer size or bitrate wraps between words. */
 #queue-table th, #queue-table td { padding-left: 6px; padding-right: 6px; }
-#queue-table th:nth-child(3) { width: 66px; }
-#queue-table th:nth-child(4) { width: 104px; }
-#queue-table th:nth-child(5) { width: 92px; }
+#queue-table th:nth-child(3) { width: 76px; }
+#queue-table th:nth-child(4) { width: 84px; }
+#queue-table th:nth-child(5) { width: 88px; }
 #queue-table th:nth-child(6) { width: 60px; }
-#queue-table th:nth-child(7) { width: 84px; }
-#queue-table th:nth-child(8) { width: 110px; }
+#queue-table th:nth-child(7) { width: 96px; }
+#queue-table th:nth-child(8) { width: 118px; }
+#queue-table td:nth-child(3), #queue-table td:nth-child(4),
+#queue-table td:nth-child(7), #queue-table td:nth-child(8) { white-space: normal; }
 .status-badge { display: inline-flex; align-items: center; gap: var(--s2); font-size: 11px; font-weight: 600; }
 .status-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
 tr.status-done .status-badge::before { background: var(--icon-done); }
@@ -499,9 +501,11 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
    RESPONSIVE
    ═══════════════════════════════════════════════════════════════════════════ */
 
+/* The narrower rail leaves the queue room for its "Filename" header. */
+@media (max-width: 1079px) { :root { --rail-w: 280px; } }
+
 /* Medium: tighten rail, drop the two bitrate columns, let the strip breathe */
 @media (max-width: 1040px) {
-  :root { --rail-w: 280px; }
   #queue-table th:nth-child(7), #queue-table td:nth-child(7),
   #queue-table th:nth-child(8), #queue-table td:nth-child(8) { display: none; }
   #status-strip-bars { width: 168px; }
