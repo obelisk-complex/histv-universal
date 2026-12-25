@@ -107,6 +107,15 @@ const AUDIO_ENCODERS: &[&str] = &["ac3", "eac3", "aac"];
 /// Defined as a static str to avoid per-file heap allocation.
 const TONEMAP_HABLE: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p";
+/// The same curve for a 10-bit source, outside Compatibility mode.
+const TONEMAP_HABLE_10: &str =
+    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
+
+/// Whether `encoder` can write 10-bit. The hardware H.264 encoders cannot; an
+/// encoder that silently writes 8-bit anyway is caught by reading its output.
+fn writes_ten_bit(encoder: &str) -> bool {
+    !encoder.starts_with("h264_")
+}
 
 /// Files within this fraction above the threshold that are already in the
 /// target codec are stream-copied rather than re-encoded. Avoids wasting
@@ -442,7 +451,7 @@ pub fn hw_device_args_with(
             }
             Some(node) => {
                 hw.pre_input = s(&["-vaapi_device", node]);
-                hw.upload_filter = Some(if ten_bit && !has_tonemap {
+                hw.upload_filter = Some(if ten_bit {
                     "format=p010,hwupload".into()
                 } else {
                     "format=nv12,hwupload".into()
@@ -2426,6 +2435,8 @@ pub struct BatchSettings {
 struct MetadataLoss {
     dovi: bool,
     hdr10plus: bool,
+    /// A 10-bit source was written with fewer bits.
+    depth: bool,
     reasons: Vec<String>,
     /// The only reason is that the file could not be checked for HDR10+.
     unchecked: bool,
@@ -2438,6 +2449,12 @@ impl MetadataLoss {
     fn dovi(&mut self, reason: impl Into<String>) {
         self.unchecked = false;
         self.dovi = true;
+        self.reasons.push(reason.into());
+    }
+
+    fn bit_depth(&mut self, reason: impl Into<String>) {
+        self.unchecked = false;
+        self.depth = true;
         self.reasons.push(reason.into());
     }
 
@@ -2460,12 +2477,14 @@ impl MetadataLoss {
         self.reasons.is_empty()
     }
 
-    fn what(&self) -> &'static str {
-        match (self.dovi, self.hdr10plus) {
-            (true, true) => "Dolby Vision and HDR10+",
-            (true, false) => "Dolby Vision",
-            _ => "HDR10+",
-        }
+    fn what(&self) -> String {
+        let named = [
+            (self.dovi, "Dolby Vision"),
+            (self.hdr10plus, "HDR10+"),
+            (self.depth, "10-bit colour"),
+        ];
+        let lost: Vec<&str> = named.iter().filter(|(l, _)| *l).map(|(_, n)| *n).collect();
+        lost.join(" and ")
     }
 
     /// Replace mode: why the file was not converted.
@@ -3012,6 +3031,22 @@ async fn handle_post_encode(
             }
         }
 
+        // An encoder can accept 10-bit input and write 8-bit without failing,
+        // so the depth is read off the output.
+        if !copied
+            && !settings.compatibility_mode
+            && !loss.depth
+            && crate::probe::bit_depth(&queue[idx].probe.pix_fmt) > 8
+            && crate::probe::bit_depth(&crate::probe::video_pix_fmt(temp_output_file)) < 10
+        {
+            loss.bit_depth("the output is not 10-bit");
+            if is_replace_mode {
+                let _ = std::fs::remove_file(temp_output_file);
+                refuse_replace(idx, queue, loss, log_writer, write_log, sink);
+                return false;
+            }
+        }
+
         // Patch stale MKV stream statistics tags with the actual values.
         // Only needed for MKV encodes (not copies, not MP4). Source muxers
         // write BPS/NUMBER_OF_BYTES/DURATION tags that ffmpeg copies
@@ -3468,6 +3503,10 @@ async fn encode_single_file(
     // the probe's colour-transfer detection (some DV containers omit smpte2084
     // from container-level metadata).
     let force_sdr = settings.compatibility_mode;
+    // A 10-bit source stays 10-bit, tone-mapped or not, except for
+    // Compatibility mode.
+    let deep_source = crate::probe::bit_depth(&queue[idx].probe.pix_fmt) > 8;
+    let ten_bit = deep_source && !force_sdr && writes_ten_bit(file_encoder);
     let (file_pix_fmt, tonemap_filter): (&str, Option<&'static str>) = if keeps_dovi {
         if !item_is_hdr {
             sink.log("  Dolby Vision requires 10-bit output - forcing p010le (source container omitted HDR colour metadata)");
@@ -3475,9 +3514,15 @@ async fn encode_single_file(
         ("p010le", None)
     } else if item_is_hdr && (!preserve_hdr || force_sdr) {
         // HDR source → SDR: tonemap via zscale + Hable curve
-        ("yuv420p", Some(TONEMAP_HABLE))
+        if ten_bit {
+            ("p010le", Some(TONEMAP_HABLE_10))
+        } else {
+            ("yuv420p", Some(TONEMAP_HABLE))
+        }
     } else if item_is_hdr {
         // HDR source, preserve HDR
+        ("p010le", None)
+    } else if ten_bit {
         ("p010le", None)
     } else {
         // SDR source
@@ -3908,6 +3953,10 @@ async fn encode_single_file(
     #[cfg(not(feature = "dovi"))]
     let extracted_hdr10plus: Option<()> = None;
 
+    if !is_copy && deep_source && !force_sdr && file_pix_fmt != "p010le" {
+        loss.bit_depth(format!("{file_encoder} cannot write 10-bit video"));
+    }
+
     // Nothing would be replaced, so do not spend the encode.
     if is_replace_mode && !loss.is_empty() {
         refuse_replace(idx, queue, loss, log_writer, write_log, sink);
@@ -4309,7 +4358,9 @@ async fn encode_single_file(
             codec_family: output_codec,
             colour_metadata,
             vaapi_hevc_size: Some((out_w, out_h)),
-            software_decode,
+            // Only HDR and Dolby Vision sources are decoded on the device:
+            // it cannot decode every 10-bit SDR format (H.264, ProRes).
+            software_decode: software_decode || !(item_is_hdr || keeps_dovi),
             mp4_drops_parameter_sets: ffmpeg_caps().ffmpeg_major.is_none_or(|m| m >= 8),
             bsf_has_size: ffmpeg_caps().hevc_metadata_size,
             dovi_in_output,

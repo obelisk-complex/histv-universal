@@ -97,6 +97,43 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// Bits per sample of an ffmpeg pixel format name. 8 when the name states none.
+pub fn bit_depth(pix_fmt: &str) -> u8 {
+    let name = pix_fmt.trim_end_matches("le").trim_end_matches("be");
+    let number = |s: &str| s.parse::<u8>().ok();
+    let stated = match name {
+        "x2rgb10" | "x2bgr10" | "xv30" => Some(10),
+        "xv36" => Some(12),
+        "rgb48" | "bgr48" | "rgba64" | "bgra64" | "ya16" => Some(16),
+        // Semi-planar and packed: p010, p210, p416, y210, y212.
+        n if n.len() == 4 && n.starts_with(['p', 'y']) => number(&n[2..]),
+        n => n
+            .strip_prefix("gray")
+            .and_then(number)
+            .or_else(|| number(&n[n.rfind('p')? + 1..])),
+    };
+    stated.filter(|d| *d > 8).unwrap_or(8)
+}
+
+/// The pixel format of `path`'s video. Empty when that cannot be read.
+pub fn video_pix_fmt(path: &std::path::Path) -> String {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    let output = cmd
+        .as_std_mut()
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args(["-show_entries", "stream=pix_fmt", "-of", "csv=p=0"])
+        .arg(path)
+        .output();
+    let shown = output.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let shown = shown.unwrap_or_default();
+    let line = shown.lines().find(|l| !l.is_empty()).unwrap_or_default();
+    line.split(',')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
 /// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
 /// 4:2:0. `false` when that cannot be read.
 pub fn is_compat_video(path: &std::path::Path) -> bool {
@@ -1159,6 +1196,34 @@ mod tests {
         assert_eq!(stream(mirrored), Orientation([-1, 0, 0, 1]));
         assert!(stream(mirrored).is_mirrored());
         assert!(Orientation::from_stream(&serde_json::json!({})).is_upright());
+    }
+}
+
+#[cfg(test)]
+mod bit_depth_tests {
+    use super::bit_depth;
+
+    #[test]
+    fn a_pixel_format_states_its_depth() {
+        for eight in [
+            "", "yuv420p", "yuvj420p", "nv12", "nv16", "rgb24", "pal8", "gray",
+        ] {
+            assert_eq!(bit_depth(eight), 8, "{eight}");
+        }
+        for (name, depth) in [
+            ("yuv420p10le", 10),
+            ("yuv422p10be", 10),
+            ("yuv444p12le", 12),
+            ("gbrp10le", 10),
+            ("gray10le", 10),
+            ("p010le", 10),
+            ("p210le", 10),
+            ("y212le", 12),
+            ("x2rgb10le", 10),
+            ("rgb48be", 16),
+        ] {
+            assert_eq!(bit_depth(name), depth, "{name}");
+        }
     }
 }
 
