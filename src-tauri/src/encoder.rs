@@ -1121,15 +1121,28 @@ struct MetadataLoss {
     dovi: bool,
     hdr10plus: bool,
     reasons: Vec<String>,
+    /// The only reason is that the file could not be checked for HDR10+.
+    unchecked: bool,
 }
 
 impl MetadataLoss {
     fn dovi(&mut self, reason: impl Into<String>) {
+        self.unchecked = false;
         self.dovi = true;
         self.reasons.push(reason.into());
     }
 
+    /// The file could not be read through, so it may carry HDR10+.
+    fn hdr10plus_unchecked(&mut self, error: &std::io::Error) {
+        let first = self.reasons.is_empty();
+        self.hdr10plus(format!(
+            "HDR10+ check failed: could not read the whole file ({error})"
+        ));
+        self.unchecked = first;
+    }
+
     fn hdr10plus(&mut self, reason: impl Into<String>) {
+        self.unchecked = false;
         self.hdr10plus = true;
         self.reasons.push(reason.into());
     }
@@ -1148,6 +1161,12 @@ impl MetadataLoss {
 
     /// Replace mode: why the file was not converted.
     fn not_converted_message(&self, file_name: &str) -> String {
+        if self.unchecked {
+            return format!(
+                "  WARNING: {file_name}: Not converted, original kept: {} (for a converted copy, use output mode Folder or Beside)",
+                self.reasons.join("; "),
+            );
+        }
         format!(
             "  WARNING: {file_name}: Not converted, original kept: {} (for a copy without all of its {}, use output mode Folder or Beside)",
             self.reasons.join("; "),
@@ -1157,6 +1176,13 @@ impl MetadataLoss {
 
     /// The output was written elsewhere; `delete_source` was asked for.
     fn kept_message(&self, file_name: &str, output: &str, delete_source: bool) -> String {
+        if self.unchecked {
+            return format!(
+                "  WARNING: {file_name}: Original kept{}: {} (output may lack HDR10+: {output})",
+                if delete_source { ", not deleted" } else { "" },
+                self.reasons.join("; "),
+            );
+        }
         format!(
             "  WARNING: {file_name}: Original kept{}: {} (output without all of its {}: {output})",
             if delete_source { ", not deleted" } else { "" },
@@ -1756,6 +1782,31 @@ async fn encode_single_file(
     let is_animated_webp =
         item_video_codec == "webp" && item_full_path.to_lowercase().ends_with(".webp");
 
+    // HDR10+ can start anywhere, so a file the probe did not flag is read
+    // through before anything is decided about it.
+    if !is_image_source && !queue[idx].probe.has_hdr10plus {
+        sink.batch_status(&format!("[{}/{}] {}", file_counter, total, item_file_name));
+        sink.log(&format!("  Checking {item_file_name} for HDR10+"));
+        let found =
+            crate::probe::scan_for_hdr10plus(std::path::Path::new(&item_full_path), None, || {
+                batch_control.should_cancel_current() || batch_control.should_cancel_all()
+            })
+            .await;
+        match found {
+            Ok(Some(found)) => queue[idx].probe.has_hdr10plus = found,
+            Ok(None) => {
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                return if batch_control.should_cancel_all() {
+                    EncodeFileResult::CancelledAll
+                } else {
+                    EncodeFileResult::CancelledCurrent
+                };
+            }
+            Err(e) => loss.hdr10plus_unchecked(&e),
+        }
+    }
+
     // ── DV/HDR10+ tier determination (Phase DV) ──────────────
     let item_dovi_profile = queue[idx].probe.dovi_profile;
     let caps = crate::dovi_tools::capabilities();
@@ -2065,6 +2116,10 @@ async fn encode_single_file(
         } else {
             "HDR10+ cannot be kept (this build has no HDR10+ support)".to_string()
         });
+    }
+    // VP9 holds HDR10+ beside the pictures, where a copy can drop it.
+    if is_copy && item_video_codec == "vp9" && queue[idx].probe.has_hdr10plus {
+        loss.hdr10plus("HDR10+ cannot be kept (a VP9 copy can drop it)");
     }
     // A copy into MP4 keeps the RPUs and, with -strict unofficial, the
     // configuration record; a profile 5 sample entry comes out wrong.
