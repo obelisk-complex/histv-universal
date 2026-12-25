@@ -1328,3 +1328,23 @@ fn picture_subtitles_are_left_out_of_mp4_and_the_original_is_kept() {
         assert!(got.contains("stays up\nmeanwhile"), "{got}\n{log}");
     }
 }
+
+/// With `-e libsvtav1` alone the MP4 was tagged `hvc1`, on which ffmpeg 6.1
+/// never exits.
+#[test]
+fn a_forced_av1_encoder_writes_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.mp4");
+    plain(&src);
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = settings("folder", &out, ENCODE);
+    s.video_encoder = "libsvtav1".to_string();
+    s.codec_family = "auto".to_string();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(video_codec(&out.join("f.mp4")).trim(), "av1", "{log}");
+}

@@ -353,6 +353,19 @@ pub fn software_fallback(codec_family: &str) -> &'static str {
     }
 }
 
+/// The codec family `encoder` writes, from its ffmpeg name.
+fn encoder_family(encoder: &str) -> Option<&'static str> {
+    match encoder {
+        "libx265" => Some("hevc"),
+        "libx264" | "libx264rgb" | "libopenh264" => Some("h264"),
+        "libsvtav1" | "libaom-av1" | "librav1e" => Some("av1"),
+        e if e.starts_with("hevc_") => Some("hevc"),
+        e if e.starts_with("h264_") => Some("h264"),
+        e if e.starts_with("av1_") => Some("av1"),
+        _ => None,
+    }
+}
+
 /// Human-readable codec family name for log messages.
 pub fn display_codec_family(family: &str) -> &'static str {
     match family {
@@ -904,6 +917,10 @@ pub fn resolve_file_settings(
         }
         forced => forced.to_string(),
     };
+
+    // A forced encoder decides the codec, and so the MP4 tag: ffmpeg 6.1
+    // never exits when `hvc1` is asked of AV1, and fails when asked of H.264.
+    let codec_family = encoder_family(&encoder_name).unwrap_or(codec_family);
 
     // 3. Container - use the shared resolver
     let container_ext = if settings.compatibility_mode {
@@ -4120,6 +4137,15 @@ struct FfmpegRunContext<'a> {
     batch_control: &'a dyn BatchControl,
 }
 
+/// How long an encode may show no progress before it is taken to be stuck.
+/// `HISTV_STALL_SECS` shortens it for tests.
+fn stall_limit() -> std::time::Duration {
+    let secs = std::env::var("HISTV_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    std::time::Duration::from_secs(secs.unwrap_or(600))
+}
+
 /// Spawn ffmpeg with the given args, stream stderr for progress, handle
 /// pause/cancel, and return the result. Extracted to avoid duplicating the
 /// poll loop for two-pass encoding and software fallback.
@@ -4177,11 +4203,35 @@ async fn run_ffmpeg_with_progress(
 
     // Poll for cancellation/pause while waiting for ffmpeg, and emit progress
     let mut last_progress_emit = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    // A deadlocked ffmpeg can go on reporting the same position, so progress
+    // is the position, the frame count or the output file changing.
+    let stall = stall_limit();
+    let output = args.last().map(std::path::Path::new);
+    let written = || {
+        output
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let mut mark = (0.0, 0, written());
+    let mut moved_at = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {}
             Err(_) => break,
+        }
+        let now_mark = (progress.secs(), progress.frames(), written());
+        if now_mark != mark {
+            mark = now_mark;
+            moved_at = std::time::Instant::now();
+        } else if moved_at.elapsed() >= stall {
+            // SIGKILL: a stuck ffmpeg ignores "q" and SIGTERM.
+            let _ = child.kill().await;
+            ctx.sink.log(&format!(
+                "  ERROR: ffmpeg made no progress for {} seconds and was stopped",
+                stall.as_secs()
+            ));
+            break;
         }
         if ctx.batch_control.should_cancel_current() || ctx.batch_control.should_cancel_all() {
             if let Some(mut stdin) = child.stdin.take() {
@@ -4197,7 +4247,11 @@ async fn run_ffmpeg_with_progress(
             break;
         }
 
+        let paused = ctx.batch_control.is_paused();
         crate::suspend::while_paused(child.id(), ctx.batch_control).await;
+        if paused {
+            moved_at = std::time::Instant::now();
+        }
 
         if file_duration > 0.0 {
             let now = std::time::Instant::now();
