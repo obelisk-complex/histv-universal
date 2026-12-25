@@ -701,7 +701,7 @@ mod gui_commands {
         });
 
         let task = tokio::spawn(async move {
-            let (done, failed, skipped, _was_cancelled) = encoder::run_encode_loop(
+            let (done, failed, skipped, was_cancelled) = encoder::run_encode_loop(
                 mapping_sink.as_ref(),
                 batch_ctrl.as_ref(),
                 &mut pending_items,
@@ -735,7 +735,8 @@ mod gui_commands {
                 ));
             }
 
-            if post_action != "None" {
+            let cancelled = was_cancelled || batch_ctrl.should_cancel_all();
+            if encoder::post_batch_wanted(&post_action, cancelled) {
                 mapping_sink.post_batch(&post_action, post_countdown);
             }
 
@@ -802,6 +803,12 @@ mod gui_commands {
     #[tauri::command]
     pub async fn execute_post_batch_action(action: String) -> Result<(), String> {
         encoder::execute_post_action(&action).await
+    }
+
+    #[tauri::command]
+    pub async fn run_custom_command(app: tauri::AppHandle, command: String) {
+        let sink = tauri_sink::TauriSink::new(app);
+        encoder::run_custom_command(&command, &sink).await;
     }
 
     #[tauri::command]
@@ -947,6 +954,7 @@ pub fn run() {
             respond_overwrite,
             respond_fallback,
             execute_post_batch_action,
+            run_custom_command,
             check_ffmpeg_available,
             get_ffmpeg_dir,
             download_ffmpeg,

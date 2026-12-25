@@ -2687,9 +2687,7 @@
     async function executePostAction(action) {
       try {
         if (action === 'Custom Command') {
-          // Custom command is handled differently - just log it for now
-          appendLog(`[post-batch] Executing custom command: ${txtCustomCmd.value}`);
-          // The backend could handle this, but for custom we'd invoke a separate command
+          await invoke('run_custom_command', { command: txtCustomCmd.value });
         } else {
           await invoke('execute_post_batch_action', { action });
         }

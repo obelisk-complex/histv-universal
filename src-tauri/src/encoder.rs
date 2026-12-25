@@ -4833,6 +4833,78 @@ fn build_audio_args_from_probe(
     (map_args, codec_args)
 }
 
+/// Whether a finished batch is followed by its post-batch action. A custom
+/// command never follows a cancelled batch.
+pub fn post_batch_wanted(action: &str, cancelled: bool) -> bool {
+    action != "None" && !(cancelled && action == "Custom Command")
+}
+
+/// Run the command the user typed, through the system's shell, and log how it
+/// ended. `command` must be their text and nothing else: no file names or
+/// media metadata.
+pub async fn run_custom_command(command: &str, sink: &dyn EventSink) {
+    use tokio::io::AsyncReadExt;
+    const TAIL: usize = 4096;
+    if command.trim().is_empty() {
+        return;
+    }
+    sink.log(&format!("[post-batch] Running: {command}"));
+    #[cfg(unix)]
+    let mut proc = {
+        let mut proc = Command::new("sh");
+        proc.args(["-c", command]);
+        proc
+    };
+    // cmd does not read the quoting Rust would add to an argument.
+    #[cfg(windows)]
+    let mut proc = {
+        let mut proc = Command::new("cmd");
+        proc.raw_arg(format!("/S /C \"{command}\""));
+        ffbin::hide_window(&mut proc);
+        proc
+    };
+    proc.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match proc.spawn() {
+        Ok(child) => child,
+        Err(e) => return sink.log(&format!("[post-batch] Could not run the command: {e}")),
+    };
+    let tail = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = child.stderr.take().map(|mut stderr| {
+        let tail = tail.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; TAIL];
+            while let Ok(n @ 1..) = stderr.read(&mut buf).await {
+                if let Ok(mut tail) = tail.lock() {
+                    tail.extend_from_slice(&buf[..n]);
+                    let excess = tail.len().saturating_sub(TAIL);
+                    tail.drain(..excess);
+                }
+            }
+        })
+    });
+    let status = child.wait().await;
+    // A program the command left running keeps the pipe open: do not wait.
+    if let Some(reader) = reader {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), reader).await;
+    }
+    match status {
+        Ok(status) => match status.code() {
+            Some(code) => sink.log(&format!("[post-batch] Command ended with exit code {code}")),
+            None => sink.log(&format!("[post-batch] Command ended: {status}")),
+        },
+        Err(e) => sink.log(&format!("[post-batch] Could not wait for the command: {e}")),
+    }
+    let text = tail
+        .lock()
+        .map(|t| String::from_utf8_lossy(&t).trim_end().to_string())
+        .unwrap_or_default();
+    if !text.is_empty() {
+        sink.log(&format!("[post-batch] Error output:\n{text}"));
+    }
+}
+
 /// Execute a post-batch action (§7.6).
 pub async fn execute_post_action(action: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]

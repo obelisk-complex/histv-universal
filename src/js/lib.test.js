@@ -374,3 +374,22 @@ describe('encoderSummaryText', () => {
       'Encoder: libx264 (SW) - H.264');
   });
 });
+
+// ── Post-batch custom command ──────────────────────────────────
+
+describe('post-batch custom command', () => {
+  const app = require('node:fs').readFileSync(require('node:path').join(__dirname, 'app.js'), 'utf8');
+
+  it('sends the typed command, and nothing else, to the backend', async () => {
+    const from = app.indexOf('    async function executePostAction(');
+    const source = app.slice(from, app.indexOf('\n    }\n', from) + 6);
+    const calls = [];
+    const run = new Function('invoke', 'txtCustomCmd', 'appendLog', `${source}; return executePostAction;`)(
+      async (...args) => calls.push(args),
+      { value: 'notify-send "$(date)"' },
+      () => {},
+    );
+    await run('Custom Command');
+    assert.deepEqual(calls, [['run_custom_command', { command: 'notify-send "$(date)"' }]]);
+  });
+});
