@@ -499,29 +499,37 @@ async fn within_unpaused<T>(
     None
 }
 
-/// Each size and pixel aspect video track `n` of `path` decodes to, once.
-/// Every frame is read: a new size need not start on a keyframe.
+/// Each size and pixel aspect video track `n` of `path` decodes to, once, and
+/// the deepest bit depth. Every frame is read: a new size need not start on a
+/// keyframe.
 async fn shapes(
     check: &Check<'_>,
     path: &Path,
     n: usize,
     control: &dyn BatchControl,
-) -> Result<Vec<Shape>, String> {
+) -> Result<(Vec<Shape>, u8), String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
         .args(["-threads", &check.threads.to_string()])
-        .args(["-show_entries", "frame=width,height,sample_aspect_ratio"])
+        .args([
+            "-show_entries",
+            "frame=width,height,sample_aspect_ratio,pix_fmt",
+        ])
         .args(["-of", "compact"])
         .arg(path);
     below_normal(&mut cmd, check.low_priority);
     let mut found = Vec::new();
+    let mut deepest = 8;
     run(cmd, check.low_priority, control, |line| {
         if let Some(shape) = shape(line).filter(|s| !found.contains(s)) {
             found.push(shape);
         }
+        if let Some(pix_fmt) = line.split('|').find_map(|f| f.strip_prefix("pix_fmt=")) {
+            deepest = deepest.max(crate::probe::bit_depth(pix_fmt));
+        }
     })
     .await?;
-    Ok(found)
+    Ok((found, deepest))
 }
 
 /// Each pixel aspect the bitstream of video track `n` states at a keyframe.
@@ -604,8 +612,9 @@ fn shape(line: &str) -> Option<Shape> {
     Some((width, height, num / a, den / a))
 }
 
-/// `Err` when the source's picture changes size or pixel aspect partway and the
-/// output's does not: ffmpeg fits the later pictures to the first and exits 0.
+/// `Err` when the source's picture changes size, pixel aspect or bit depth
+/// partway and the output's does not: ffmpeg fits the later pictures to the
+/// first and exits 0.
 async fn same_shape_changes(
     check: &Check<'_>,
     source: &Scan,
@@ -621,10 +630,17 @@ async fn same_shape_changes(
     let overrides = ["mp4", "matroska"]
         .iter()
         .any(|f| source.format.contains(f));
-    for (n, (a, _)) in source.kind("video").zip(output.kind("video")).enumerate() {
-        let had = shapes(check, check.source, n, control).await?;
-        if had.len() > 1 {
-            let has = shapes(check, check.output, n, control).await?;
+    for (n, (a, b)) in source.kind("video").zip(output.kind("video")).enumerate() {
+        let (had, deepest) = shapes(check, check.source, n, control).await?;
+        // `compare` has only the depth the header states, the first part's.
+        let deeper = !check.compat && deepest > crate::probe::bit_depth(&b.pix_fmt);
+        if had.len() > 1 || deeper {
+            let (has, kept) = shapes(check, check.output, n, control).await?;
+            if deeper && kept < deepest {
+                return Err(format!(
+                    "the output is {kept}-bit and the original is {deepest}-bit"
+                ));
+            }
             if had
                 .iter()
                 .any(|a| !has.iter().any(|b| (a.0, a.1) == (b.0, b.1)))
