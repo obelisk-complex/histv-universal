@@ -3012,6 +3012,14 @@ async fn encode_single_file(
             batch_control.set_hw_fallback_offered();
             sink.log(&format!("  HW encoder failed for {}", item_file_name));
             let response = batch_control.fallback_prompt(&item_file_name);
+            if batch_control.should_cancel_all() {
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
+                }
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                return EncodeFileResult::CancelledAll;
+            }
 
             if response == "yes" {
                 sink.log(&format!(
@@ -3099,39 +3107,35 @@ async fn encode_single_file(
                         return EncodeFileResult::CancelledCurrent;
                     }
                     Ok(r) if r.exit_code != 0 => {
-                        sink.log("  ERROR: Software encoder also failed - stopping batch");
+                        sink.log("  ERROR: Software encoder also failed for this file");
                         write_log(log_writer, "  ERROR: Software encoder also failed");
                         if temp_output_file.exists() {
                             let _ = std::fs::remove_file(&temp_output_file);
                         }
                         queue[idx].status = QueueItemStatus::Failed;
                         sink.queue_item_updated(idx, "Failed");
-                        // Original code: break 'outer after SW fallback failure.
-                        // Return CancelledAll to trigger the same outer break.
-                        return EncodeFileResult::CancelledAll;
+                        return EncodeFileResult::Failed;
                     }
                     Err(e) => {
                         sink.log(&format!("  ERROR: Could not launch fallback: {e}"));
                         write_log(log_writer, &format!("  ERROR: Fallback launch failed: {e}"));
                         queue[idx].status = QueueItemStatus::Failed;
                         sink.queue_item_updated(idx, "Failed");
-                        // Original code: break 'outer after fallback launch failure.
-                        return EncodeFileResult::CancelledAll;
+                        return EncodeFileResult::Failed;
                     }
                     Ok(r) => {
                         final_frame_count = Some(r.frame_count);
                     } // fallback encode OK
                 }
             } else {
-                sink.log("  Stopping batch due to encoder failure");
-                write_log(log_writer, "  Batch stopped (encoder failure)");
+                sink.log("  ERROR: Encoder failed, and the software encoder was declined");
+                write_log(log_writer, "  Encoder failed; software encoder declined");
                 if temp_output_file.exists() {
                     let _ = std::fs::remove_file(&temp_output_file);
                 }
                 queue[idx].status = QueueItemStatus::Failed;
                 sink.queue_item_updated(idx, "Failed");
-                // Original code: break 'outer when user declines fallback.
-                return EncodeFileResult::CancelledAll;
+                return EncodeFileResult::Failed;
             }
         } else if exit_code != 0 {
             if batch_control.hw_fallback_offered() && *file_encoder != sw_fallback {
