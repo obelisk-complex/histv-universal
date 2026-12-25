@@ -101,8 +101,8 @@
   <releases>
     <release version="2.6.2" date="2026-12-25">
       <description>
-        <p>10-bit and 12-bit videos are no longer turned into 8-bit ones. Up to 2.6.1, a 10-bit source without HDR was written as 8-bit, and Replace mode or "Delete source after encode" then removed the original. HDR converted to SDR was also written as 8-bit. These files are now written as 10-bit (12-bit sources too). Compatibility mode still writes 8-bit H.264.</p>
-        <p>10-bit H.264 files are encoded with the software encoder, which is slower, because graphics cards write H.264 as 8-bit. If an output outside Compatibility mode still has only 8 bits, the original is kept and shows "Original kept".</p>
+        <p>10-bit and 12-bit videos are no longer turned into 8-bit ones. Up to 2.6.1, a 10-bit source without HDR was written as 8-bit, and Replace mode or "Delete source after encode" then removed the original. HDR converted to SDR was also written as 8-bit. These files are now written as 10-bit. 12-bit and 16-bit sources are written as 10-bit too, and because that holds less than they did, their originals are kept. Compatibility mode still writes 8-bit H.264.</p>
+        <p>10-bit H.264 files are encoded with the software encoder, which is slower, because graphics cards write H.264 as 8-bit. Outside Compatibility mode, an original is kept and shows "Original kept" whenever the output has fewer bits per colour than it does.</p>
         <p>"Delete source after encode" now asks before it starts. From 2.3.5 to 2.6.1, pressing Start deleted originals after each successful encode without asking. Cancel now starts nothing and keeps your files.</p>
         <p>If you tick the box while a batch is running, you are asked before any files added during that batch are encoded.</p>
         <p>Start is now greyed out while a batch is starting, so pressing it again no longer starts a second batch over the same files.</p>

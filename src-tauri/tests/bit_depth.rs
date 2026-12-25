@@ -340,6 +340,33 @@ async fn an_eight_bit_output_never_takes_a_ten_bit_original_away() {
     }
 }
 
+#[tokio::test]
+async fn a_ten_bit_output_never_takes_a_deeper_original_away() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    let twelve = Source {
+        pix_fmt: "yuv420p12le",
+        ..HEVC
+    };
+    let sixteen = Source {
+        pix_fmt: "yuv420p16le",
+        ..FFV1
+    };
+    for (source, depth) in [(twelve, "12-bit"), (sixteen, "16-bit")] {
+        for delete_source in [false, true] {
+            let options = Options {
+                delete_source,
+                ..REPLACE
+            };
+            let got = convert(source, options, &software()).await;
+            assert!(got.source_untouched, "{source:?}\n{}", got.log);
+            assert_eq!(got.status, QueueItemStatus::OriginalKept, "{}", got.log);
+            assert!(got.log.contains(depth), "{}", got.log);
+        }
+    }
+}
+
 async fn vaapi() -> Option<Vec<EncoderInfo>> {
     if !common::require_ffmpeg() {
         return None;
