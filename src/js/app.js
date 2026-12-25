@@ -24,6 +24,7 @@
     let selectedRows = new Set();      // indices of selected rows
     let customCommandRunning = false;
     let batchRunning = false;
+    let startPending = false;          // from a start attempt until it ends or the batch starts
     let encoderDetectionDone = false;
     let saveDebounce = null;
     let queueRefreshDebounce = null;   // coalesces rapid queue fetch+render cycles
@@ -2291,7 +2292,7 @@
         if (counts.hasOwnProperty(s)) counts[s]++;
       }
 
-      btnStart.disabled = !encoderDetectionDone || batchRunning || !hasPending;
+      btnStart.disabled = !encoderDetectionDone || batchRunning || startPending || !hasPending;
       btnCancelCur.disabled = !batchRunning;
       btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
@@ -2302,6 +2303,8 @@
           startTooltip.textContent = 'Waiting for encoder detection…';
         } else if (batchRunning) {
           startTooltip.textContent = 'Batch already running';
+        } else if (startPending) {
+          startTooltip.textContent = 'Batch is starting';
         } else if (!hasPending) {
           startTooltip.textContent = 'No pending items in the queue';
         } else {
@@ -2361,11 +2364,30 @@
     // Whether the user has agreed to delete sources for the batch being started.
     let deleteSourceConfirmed = false;
 
+    function setStartPending(pending) {
+      startPending = pending;
+      updateBatchButtons();
+    }
+
     // ── Start batch (§10.1) ──
+    // Only one start attempt runs at a time.
     async function startBatch(skipDeleteConfirm = false, skipPreflight = false) {
+      if (startPending || batchRunning) return;
+      setStartPending(true);
+      let handedOn = false;
+      try {
+        handedOn = await prepareBatch(skipDeleteConfirm, skipPreflight);
+      } finally {
+        if (!handedOn) setStartPending(false);
+      }
+    }
+
+    // True once the start belongs to `doStartBatch` or the unknown-codec dialog,
+    // which then has to end it.
+    async function prepareBatch(skipDeleteConfirm, skipPreflight) {
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
         const confirmed = await showDeleteConfirm();
-        if (!confirmed) return;
+        if (!confirmed) return false;
       }
       deleteSourceConfirmed = chkDeleteSource.checked;
 
@@ -2375,7 +2397,7 @@
           const warnings = await invoke('preflight_check', { settings: batchSettings() });
           if (warnings && warnings.length > 0) {
             const action = await showPreflightModal(warnings);
-            if (action === 'cancel') return;
+            if (action === 'cancel') return false;
             if (action === 'download') {
               try {
                 appendLog('[preflight] Downloading MP4Box...');
@@ -2388,7 +2410,7 @@
                 }
               } catch (e) {
                 appendLog('[preflight] MP4Box download failed: ' + e);
-                return;
+                return false;
               }
             }
             // action === 'continue': fall through
@@ -2419,10 +2441,11 @@
         const ucModal = $('#modal-unknown-codec');
         ucModal.classList.add('visible');
         trapFocusInModal(ucModal);
-        return;
+        return true;
       }
 
       doStartBatch();
+      return true;
     }
 
     async function doStartBatch() {
@@ -2435,6 +2458,7 @@
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
         jobStatus.textContent = 'Error: ' + errMsg;
+        setStartPending(false);
       }
     }
 
@@ -2522,6 +2546,7 @@
       $('#uc-cancel').addEventListener('click', () => {
         releaseFocusTrap($('#modal-unknown-codec'));
         $('#modal-unknown-codec').classList.remove('visible');
+        setStartPending(false);
       });
 
       // Fallback prompt (§10.6)
@@ -2921,6 +2946,7 @@
       // Batch started
       listen('batch-started', () => {
         batchRunning = true;
+        startPending = false;
         btnPause.textContent = 'Pause';
         jobStatus.textContent = 'Encoding...';
         announceStatus('Encoding started');
