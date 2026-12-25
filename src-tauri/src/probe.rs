@@ -401,8 +401,8 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
             "v:0",
             "-read_intervals",
             "%+#1",
-            "-show_entries",
-            "frame=pict_type:frame_side_data",
+            // Not -show_entries: ffprobe 4.4 has no frame_side_data section.
+            "-show_frames",
             "-of",
             "json",
             file_path,
@@ -445,7 +445,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 }
 
 /// HDR10+ profile of the first frame carrying HDR10+ (SMPTE ST 2094-40)
-/// side data in ffprobe `-show_entries frame_side_data -of json` output, or
+/// side data in ffprobe `-show_frames -of json` output, or
 /// `None` when no frame has any. Mirrors the hdr10plus crate: "A" has no
 /// target display luminance and no tone mapping, "B" has both a target and
 /// a Bezier curve, anything else is "N/A".

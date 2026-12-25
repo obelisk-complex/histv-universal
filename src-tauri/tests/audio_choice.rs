@@ -113,6 +113,8 @@ fn audio_of(path: &Path) -> Vec<(String, u32)> {
         .unwrap();
     String::from_utf8_lossy(&o.stdout)
         .lines()
+        // ffprobe 4.4 adds a blank line after a stream with side data.
+        .filter(|l| !l.is_empty())
         .map(|l| {
             let mut f = l.split(',');
             (
@@ -253,7 +255,8 @@ fn ac3_into_mp4_downmixes_a_71_track_mp4_cannot_hold() {
 #[test]
 fn copy_of_bluray_pcm_into_mkv_is_stored_losslessly() {
     let src = dir("bluray").join("in.m2ts");
-    sample(&src, &[("pcm_bluray", "stereo", 0)]);
+    // Checked in: ffmpeg 4.4 has no pcm_bluray encoder.
+    std::fs::write(&src, include_bytes!("fixtures/pcm_bluray.m2ts")).unwrap();
     let (got, log) = encode(&src, "copy", "mkv", false);
     assert_eq!(got, want(&[("flac", 2)]), "{log}");
 }
