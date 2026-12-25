@@ -112,6 +112,7 @@
         <p>HDR10+ files could be saved with pictures out of order and with damaged metadata, and Dolby Vision and HDR10+ metadata could land on the wrong pictures. HDR10+ is now encoded without B-frames. A Dolby Vision or HDR10+ step that changes the timing or loses an audio or subtitle track now counts as failed, so the original is kept. This includes Dolby Vision files with sound other than a single AAC track, or with subtitles. Check files converted with 2.6.0 or earlier before deleting any backup.</p>
         <p>HDR10+ is no longer added to VAAPI encodes with ffmpeg older than 7, where it could corrupt the picture; the original is kept.</p>
         <p>The check before encoding now says when an original will not be replaced or deleted.</p>
+        <p>ffmpeg in the -full builds, the Flatpak and the in-app download is now HISTV's own build of FFmpeg 8.1.3. It needs macOS 11 or later, or a Linux with glibc 2.35 or later. It cannot decode teletext or ARIB captions. A copy of ffmpeg downloaded by an earlier version stays in use.</p>
       </description>
     </release>
     <release version="2.6.0" date="2026-04-13">
