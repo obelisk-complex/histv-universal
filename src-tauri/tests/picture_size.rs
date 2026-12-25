@@ -155,9 +155,7 @@ async fn an_intended_turn_or_even_padding_passes() {
     let dir = tempfile::tempdir().unwrap();
     let flat = clip(dir.path(), "flat.mp4", "640x360", H264);
     let turned = dir.path().join("turned.mp4");
-    let mut args = vec!["-display_rotation", "90", "-i", flat.to_str().unwrap()];
-    args.extend(["-c", "copy", turned.to_str().unwrap()]);
-    ffmpeg(&args);
+    common::quarter_turn(&flat, &turned);
     // Re-encoding turns the pixels; copying keeps the matrix.
     for (name, extra, size) in [
         ("pixels.mp4", H264, "360x640"),
@@ -244,7 +242,7 @@ async fn replace(size: &str, encoders: &[EncoderInfo]) -> (QueueItemStatus, Stri
 
 #[tokio::test]
 async fn a_size_the_hardware_would_pad_goes_to_software() {
-    if !common::require_ffmpeg() {
+    if !common::require_ffmpeg() || !common::has_encoder("libsvtav1") {
         return;
     }
     let (status, size, log) = replace("854x480", &av1(true)).await;
