@@ -89,6 +89,23 @@ pub struct BatchState {
     pub delete_source_unticked: bool,
 }
 
+impl BatchState {
+    /// Mark a batch as running and reset what the last one left behind. A
+    /// second batch is refused, leaving the running one's flags alone.
+    pub fn start(&mut self, overwrite: bool) -> Result<(), String> {
+        if self.running {
+            return Err("A batch is already running.".into());
+        }
+        *self = BatchState {
+            running: true,
+            overwrite_always: overwrite,
+            delete_source_unticked: self.delete_source_unticked,
+            ..Default::default()
+        };
+        Ok(())
+    }
+}
+
 /// Result from add_paths_to_queue - includes the starting index so the
 /// frontend can probe by index range without O(N*M) path lookups (#2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +409,19 @@ mod tests {
             source_bytes: 0,
             probe: ProbeResult::default(),
         }
+    }
+
+    #[test]
+    fn a_second_batch_is_refused_until_the_first_ends() {
+        let mut b = BatchState::default();
+        b.start(false).unwrap();
+        b.cancel_all = true;
+        assert!(b.start(true).is_err());
+        assert!(b.cancel_all && !b.overwrite_always);
+
+        b.running = false;
+        b.start(true).unwrap();
+        assert!(b.running && b.overwrite_always && !b.cancel_all);
     }
 
     #[test]
