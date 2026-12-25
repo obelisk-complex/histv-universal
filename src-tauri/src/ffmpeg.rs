@@ -506,7 +506,7 @@ async fn download_file(
     ));
     let _archive_guard = RemoveOnDrop(tmp_path.clone());
 
-    let response = client
+    let mut response = client
         .get(url)
         .send()
         .await
@@ -524,12 +524,13 @@ async fn download_file(
         .await
         .map_err(|e| format!("Failed to create temp file: {e}"))?;
 
-    let mut stream = response.bytes_stream();
-    use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
 
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("Download interrupted: {e}"))?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?
+    {
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("Failed to write to temp file: {e}"))?;

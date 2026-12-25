@@ -1723,7 +1723,6 @@ dependencies = [
  "console",
  "ctrlc",
  "dolby_vision",
- "futures-util",
  "glib",
  "hdr10plus",
  "hevc_parser",
