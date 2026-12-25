@@ -356,6 +356,15 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 #queue-body tr.drag-source { opacity: 0.4; }
 .col-check input[type="checkbox"] { margin: 0; }
 
+/* Columns with short, known contents get the width that shows them whole; the
+   filename takes what is left. */
+#queue-table th, #queue-table td { padding-left: 6px; padding-right: 6px; }
+#queue-table th:nth-child(3) { width: 66px; }
+#queue-table th:nth-child(4) { width: 104px; }
+#queue-table th:nth-child(5) { width: 92px; }
+#queue-table th:nth-child(6) { width: 60px; }
+#queue-table th:nth-child(7) { width: 84px; }
+#queue-table th:nth-child(8) { width: 110px; }
 .status-badge { display: inline-flex; align-items: center; gap: var(--s2); font-size: 11px; font-weight: 600; }
 .status-badge::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--text-muted); flex-shrink: 0; }
 tr.status-done .status-badge::before { background: var(--icon-done); }
