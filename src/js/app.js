@@ -22,6 +22,7 @@
 	let batchWasCancelled = false;     // check if batch was user-cancelled
     let themes = [];                   // Theme[]
     let selectedRows = new Set();      // indices of selected rows
+    let customCommandRunning = false;
     let batchRunning = false;
     let encoderDetectionDone = false;
     let saveDebounce = null;
@@ -97,6 +98,8 @@
     function statusLabel(status) {
       if (status === 'NotConverted') return 'Not converted';
       if (status === 'MetadataLost') return 'Metadata lost';
+      if (status === 'OriginalKept') return 'Original kept';
+      if (status === 'UnverifiedExists') return 'Not re-encoded';
       return status || 'Pending';
     }
 
@@ -109,7 +112,9 @@
       skipped: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 5l14 7-14 7V5z"/><line x1="19" y1="5" x2="19" y2="19"/></svg>',
       cancelled: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="9"/><line x1="9" y1="9" x2="15" y2="15"/></svg>',
       notconverted: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 6l12 12M18 6L6 18"/></svg>',
-      metadatalost: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>'
+      metadatalost: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
+      originalkept: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',
+      unverifiedexists: '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>'
 	};
 	
 	// Flatpak mode restrictions removed — with --filesystem=host, all
@@ -224,7 +229,7 @@
         chkForceLocal.checked = cfg.forceLocal || false;
         selPostAction.value = cfg.postAction || 'None';
         toggleCustomCommand();
-        txtCustomCmd.value = cfg.customCommand || '';
+        txtCustomCmd.value = cfg.postCommand || '';
         numCountdown.value = cfg.postCountdown || 0;
         if (cfg.logDrawerOpen) {
           bottomPanelBody.classList.add('open');
@@ -261,7 +266,7 @@
               forceLocal: chkForceLocal.checked,
               postAction: selPostAction.value,
               postCountdown: parseInt(numCountdown.value, 10) || 0,
-              customCommand: txtCustomCmd.value,
+              postCommand: txtCustomCmd.value,
               targetBitrate: parseInt(numBitrate.value, 10) || 4,
               peakMultiplier: getCurrentPeakMultiplier(),
               qpI: parseInt(numQpI.value, 10) || 20,
@@ -1192,14 +1197,20 @@
       return (n / 1000000).toFixed(1) + ' MB';
     }
 
+    // Compatibility mode copies only what it would write: 8-bit 4:2:0 H.264 in SDR.
+    function compatReencodes(item, settings) {
+      if (!settings.compat) return false;
+      const codec = (item.videoCodec || '').toLowerCase();
+      return codec !== 'h264' || item.isHdr || !['yuv420p', 'yuvj420p'].includes(item.pixFmt);
+    }
+
     // ── Target bitrate label (§5.7) ──
     function computeTargetBitrateLabel(item, settings) {
       const mbps = item.videoBitrateMbps;
       const sourceCodec = (item.videoCodec || '').toLowerCase();
       // Codecs that cannot be stream-copied into MKV/MP4
       const isNonCopyable = ['gif', 'apng', 'mjpeg', 'webp'].includes(sourceCodec);
-      // Compatibility mode promises H.264: other codecs are never copied.
-      const mustEncode = isNonCopyable || (settings.compat && sourceCodec !== 'h264');
+      const mustEncode = isNonCopyable || compatReencodes(item, settings);
 
       if (!mbps || mbps <= 0) {
         if (settings.rcMode === 'CRF') {
@@ -1237,8 +1248,7 @@
       const mbps = item.videoBitrateMbps;
       const sourceCodec = (item.videoCodec || '').toLowerCase();
       const isNonCopyable = ['gif', 'apng', 'mjpeg', 'webp'].includes(sourceCodec);
-      // Compatibility mode promises H.264: other codecs are never copied.
-      const mustEncode = isNonCopyable || (settings.compat && sourceCodec !== 'h264');
+      const mustEncode = isNonCopyable || compatReencodes(item, settings);
 
       // Have file size but no probe data yet
       if (!mbps || mbps <= 0) {
@@ -1826,8 +1836,9 @@
 
     function toggleCustomCommand() {
       const isNone = selPostAction.value === 'None';
-      rowCustomCmd.style.display = selPostAction.value === 'Custom Command' ? 'flex' : 'none';
-      rowCountdown.style.display = isNone ? 'none' : 'flex';
+      // .hidden wins over an inline display, so the class is what changes.
+      rowCustomCmd.classList.toggle('hidden', selPostAction.value !== 'Custom Command');
+      rowCountdown.classList.toggle('hidden', isNone);
     }
 
     function getOutputMode() {
@@ -1863,13 +1874,8 @@
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-pressed', isActive);
       }
-      if (mode === 'CRF') {
-        rowQp.style.display = 'none';
-        rowCrf.style.display = 'flex';
-      } else {
-        rowQp.style.display = 'flex';
-        rowCrf.style.display = 'none';
-      }
+      rowQp.classList.toggle('hidden', mode === 'CRF');
+      rowCrf.classList.toggle('hidden', mode !== 'CRF');
     }
 
     function isSoftwareEncoder(name) {
@@ -2313,12 +2319,12 @@
         const hasSelection = selectedRows.size > 0;
         const hasTerminal = queueData.some(i => {
           const s = (i.status || '').toLowerCase();
-          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost'].includes(s);
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept', 'unverifiedexists'].includes(s);
         });
         const selectedHasTerminal = hasSelection && Array.from(selectedRows).some(idx => {
           if (idx >= queueData.length) return false;
           const s = (queueData[idx].status || '').toLowerCase();
-          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost'].includes(s);
+          return ['done', 'failed', 'skipped', 'cancelled', 'notconverted', 'metadatalost', 'originalkept', 'unverifiedexists'].includes(s);
         });
 
         const setCtxState = (id, disabled) => {
@@ -2518,7 +2524,10 @@
     function setupBottomButtons() {
       btnStart.addEventListener('click', startBatch);
       btnCancelCur.addEventListener('click', () => invoke('cancel_current'));
-      btnCancelAll.addEventListener('click', () => { batchWasCancelled = true; invoke('cancel_all'); });
+      btnCancelAll.addEventListener('click', () => {
+        if (customCommandRunning) invoke('cancel_custom_command');
+        if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
+      });
       btnPause.addEventListener('click', togglePause);
 
       // Browse output folder
@@ -2538,7 +2547,7 @@
     function updateBatchButtons() {
       // Single pass over queueData for both button state and summary (#10)
       let hasPending = false;
-      const counts = { pending: 0, done: 0, failed: 0, skipped: 0, cancelled: 0, encoding: 0, probing: 0 };
+      const counts = { pending: 0, done: 0, failed: 0, skipped: 0, cancelled: 0, encoding: 0, probing: 0, originalkept: 0, unverifiedexists: 0 };
       for (let i = 0; i < queueData.length; i++) {
         const s = (queueData[i].status || 'pending').toLowerCase();
         if (s === 'pending') hasPending = true;
@@ -2547,7 +2556,7 @@
 
       btnStart.disabled = !encoderDetectionDone || batchRunning || !hasPending;
       btnCancelCur.disabled = !batchRunning;
-      btnCancelAll.disabled = !batchRunning;
+      btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
 
       // Start button tooltip - explain why it's disabled
@@ -2575,6 +2584,8 @@
       if (counts.failed > 0)    parts.push(`${counts.failed} failed`);
       if (counts.skipped > 0)   parts.push(`${counts.skipped} skipped`);
       if (counts.cancelled > 0) parts.push(`${counts.cancelled} cancelled`);
+      if (counts.originalkept > 0) parts.push(`${counts.originalkept} original kept`);
+      if (counts.unverifiedexists > 0) parts.push(`${counts.unverifiedexists} not re-encoded`);
       queueSummary.textContent = `(${total} - ${parts.join(', ')})`;
     }
 
@@ -2943,9 +2954,14 @@
     async function executePostAction(action) {
       try {
         if (action === 'Custom Command') {
-          // Custom command is handled differently - just log it for now
-          appendLog(`[post-batch] Executing custom command: ${txtCustomCmd.value}`);
-          // The backend could handle this, but for custom we'd invoke a separate command
+          customCommandRunning = true;
+          updateBatchButtons();
+          try {
+            await invoke('run_custom_command', { command: txtCustomCmd.value });
+          } finally {
+            customCommandRunning = false;
+            updateBatchButtons();
+          }
         } else {
           await invoke('execute_post_batch_action', { action });
         }
