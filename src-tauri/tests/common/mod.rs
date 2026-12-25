@@ -17,6 +17,16 @@ pub fn require_ffmpeg() -> bool {
         .unwrap_or(false)
 }
 
+/// Say that a test, or part of one, did not run. Written to stderr directly:
+/// libtest shows what `eprintln!` writes only for a failed test.
+#[allow(dead_code)]
+pub fn skipped(why: &str) {
+    use std::io::Write;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap_or("?");
+    let _ = writeln!(std::io::stderr(), "skipped {test}: {why}");
+}
+
 /// Whether ffmpeg was built with `encoder`: 4.4 has no libsvtav1.
 #[allow(dead_code)]
 pub fn has_encoder(encoder: &str) -> bool {

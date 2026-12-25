@@ -205,7 +205,7 @@ async fn a_forced_software_encoder_takes_odd_sizes_and_mp4() {
         ("libsvtav1", "av1"),
     ] {
         if !common::has_encoder(encoder) {
-            eprintln!("skipped: no {encoder}");
+            common::skipped(&format!("no {encoder}"));
             continue;
         }
         let encoders = [EncoderInfo {
