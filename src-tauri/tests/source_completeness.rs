@@ -1443,3 +1443,50 @@ fn mp4_marks_only_the_sources_default_subtitle_tracks() {
         );
     }
 }
+
+/// An MP4 that starts ten seconds in, with a text track. The track holds an
+/// empty sample from zero up to its first line.
+fn make_late_with_text(path: &Path) {
+    let plain_part = path.with_file_name("plain.mp4");
+    plain(&plain_part);
+    let srt = path.with_file_name("late.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,000\nline\n").unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&plain_part)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"])
+        .args(["-output_ts_offset", "10", "-movflags", "+faststart"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(plain_part).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn a_late_mp4_with_a_text_track_is_replaced_and_a_damaged_one_is_not() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("late.mp4");
+        make_late_with_text(&src);
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+
+        for damage in [truncate, hole] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("late.mp4");
+            make_late_with_text(&src);
+            damage(&src);
+            let before = std::fs::read(&src).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+            assert_ne!(item.status, QueueItemStatus::Done, "{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        }
+    }
+}

@@ -313,10 +313,15 @@ impl Scan {
         first.unwrap_or(0.0)
     }
 
-    /// From the start of the file to the end of `stream`.
+    /// From the first picture or sound to the end of `stream`. Subtitles are
+    /// left out of the start: MP4 fills the time before a text track's first
+    /// line with an empty sample from zero, however late the film starts, and
+    /// the output has no such sample.
     fn length(&self, stream: &Stream) -> f64 {
+        let firsts = self.kind("video").chain(self.kind("audio"));
+        let start = firsts.filter_map(|s| s.first).reduce(f64::min);
         match stream.first {
-            Some(_) => stream.end - self.start(),
+            Some(_) => stream.end - start.unwrap_or(0.0),
             None => 0.0,
         }
     }
@@ -719,6 +724,27 @@ mod tests {
         let mut scan = Scan::default();
         lines.iter().for_each(|l| scan.read(l));
         scan
+    }
+
+    #[test]
+    fn a_text_tracks_filler_does_not_lengthen_the_picture() {
+        // Film from 10 to 16 s, subtitles from zero.
+        let source = scan(&[
+            "packet|stream_index=0|pts_time=10.0|duration_time=6.0",
+            "packet|stream_index=1|pts_time=0.0|duration_time=10.5",
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=subtitle",
+        ]);
+        let output = |secs: f64| {
+            scan(&[
+                &format!("packet|stream_index=0|pts_time=0.0|duration_time={secs}"),
+                "packet|stream_index=1|pts_time=0.5|duration_time=0.5",
+                "stream|index=0|codec_type=video",
+                "stream|index=1|codec_type=subtitle",
+            ])
+        };
+        assert!(compare(&source, &output(6.0), false).is_ok());
+        assert!(compare(&source, &output(4.0), false).is_err());
     }
 
     #[test]
