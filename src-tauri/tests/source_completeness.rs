@@ -1490,3 +1490,124 @@ fn a_late_mp4_with_a_text_track_is_replaced_and_a_damaged_one_is_not() {
         }
     }
 }
+
+/// An MPEG-TS of `parts` end to end, each the arguments that make it. The
+/// second number is how many video packets are dropped from a part's start.
+fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
+    let mut whole = Vec::new();
+    for (video, args, drop) in parts {
+        let part = path.with_file_name("part.ts");
+        make(&part, video, args);
+        if *drop > 0 {
+            let cut = path.with_file_name("cut.ts");
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&part)
+                .args(["-c", "copy", "-bsf:v"])
+                .arg(format!("noise=drop=lt(n\\,{drop})"))
+                .arg(&cut)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::rename(cut, &part).unwrap();
+        }
+        whole.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(part).unwrap();
+    }
+    std::fs::write(path, whole).unwrap();
+}
+
+fn assert_original_kept(src: &Path, s: &BatchSettings, why: &str) {
+    let before = std::fs::read(src).unwrap();
+    let (item, log) = run(src, s, false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(src).unwrap() == before, "{log}");
+    assert!(log.contains(why), "{log}");
+}
+
+/// Intra refresh writes no keyframe after the first, so the new size starts on
+/// a frame that is not one.
+#[test]
+fn a_picture_that_changes_size_between_keyframes_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let args = [
+        "-c:v",
+        "libx264",
+        "-x264-params",
+        "intra-refresh=1:repeat-headers=1:keyint=12:bframes=0",
+        "-c:a",
+        "aac",
+    ];
+    for [a, b] in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let video = |size| format!("testsrc2=s={size}:r=24:d=4");
+        // Twelve dropped: the second part starts on a refresh boundary and
+        // decodes without an error.
+        spliced(&src, &[(&video(a), &args, 0), (&video(b), &args, 12)]);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "changes picture size");
+    }
+}
+
+#[test]
+fn a_pixel_aspect_that_changes_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for [a, b] in [["16/15", "64/45"], ["64/45", "16/15"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let video = "testsrc2=s=720x576:r=25:d=4";
+        let (a, b) = (format!("setsar={a}"), format!("setsar={b}"));
+        let args = |sar| ["-vf", sar, "-c:v", "mpeg2video", "-c:a", "aac"];
+        spliced(&src, &[(video, &args(&a), 0), (video, &args(&b), 0)]);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "pixel aspect");
+    }
+}
+
+/// Six seconds of AC-3 in each of `channels` in turn.
+fn changing_audio(path: &Path, channels: &[&str]) {
+    let args: Vec<[&str; 6]> = channels
+        .iter()
+        .map(|n| ["-c:v", "libx264", "-c:a", "ac3", "-ac", n])
+        .collect();
+    let parts: Vec<(&str, &[&str], u32)> = args.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+    spliced(path, &parts);
+}
+
+#[test]
+fn audio_that_changes_to_more_channels_partway_keeps_the_original_when_transcoded() {
+    if !setup() {
+        return;
+    }
+    for channels in [&["2", "6", "2"][..], &["2", "6"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_audio(&src, channels);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.audio_encoder = "aac".into();
+        assert_original_kept(&src, &s, "audio channels");
+    }
+}
+
+/// A copy keeps every change, and a transcode that starts with the most
+/// channels loses none.
+#[test]
+fn a_source_that_changes_partway_and_loses_nothing_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for (channels, encoder) in [(["2", "6", "2"], "auto"), (["6", "2", "6"], "aac")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_audio(&src, &channels);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.audio_encoder = encoder.into();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{encoder} {log}");
+    }
+}
