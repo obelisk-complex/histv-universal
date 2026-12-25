@@ -1,5 +1,6 @@
-//! The answer to the offer of a software encoder holds for the whole batch, and
-//! a declined or failed fallback stops it. Real encode loop, stub ffmpeg.
+//! The answer to the offer of a software encoder holds for the whole batch. A
+//! declined fallback stops it; a failed one fails that file and the batch goes
+//! on. Real encode loop, stub ffmpeg.
 
 #![cfg(unix)]
 
@@ -70,7 +71,7 @@ impl BatchControl for Control {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_answer_to_the_software_fallback_covers_the_batch() {
+async fn a_failed_fallback_fails_that_file_and_the_batch_goes_on() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fallback");
     let _ = std::fs::remove_dir_all(&root);
     let (bin, media) = (root.join("bin"), root.join("media"));
@@ -92,13 +93,12 @@ printf encoded > "$last"
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&out).unwrap();
         let mut queue = Vec::new();
-        // LATE's hardware encode fails after half a minute, which is offered
-        // the software encoder like any other.
+        // BAD fails in software too. LATE's hardware encode fails after half a
+        // minute, which is offered the software encoder like any other.
         let late: &[&str] = if answer == "yes" { &["LATE.mkv"] } else { &[] };
-        for name in ["HW1.mkv", "HW2.mkv", "GOOD.mkv"]
+        for name in ["HW1.mkv", "BAD.mkv", "HW2.mkv", "GOOD.mkv"]
             .iter()
             .chain(late)
-            .chain(&["BAD.mkv"])
         {
             let source = from.join(name);
             std::fs::write(&source, b"source").unwrap();
@@ -152,11 +152,10 @@ printf encoded > "$last"
         )
         .await;
         let log = sink.0.lock().unwrap().join("\n");
-        // HW1 and HW2 fail on the hardware encoder only: the one "yes" covers
-        // both. BAD then fails in software too, which stops the batch.
+        // The one "yes" covers HW1, BAD and HW2.
         use QueueItemStatus::{Done, Failed, Pending};
         let (want, statuses) = match answer {
-            "yes" => ((4, 1), vec![Done, Done, Done, Done, Failed]),
+            "yes" => ((4, 1), vec![Done, Failed, Done, Done, Done]),
             _ => ((0, 1), vec![Failed, Pending, Pending, Pending]),
         };
         assert_eq!((counts.0, counts.1), want, "{answer}\n{log}");

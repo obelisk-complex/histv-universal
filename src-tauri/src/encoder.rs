@@ -2618,7 +2618,7 @@ enum EncodeFileResult {
     /// User cancelled the entire batch (cancel-all / break 'outer).
     CancelledAll,
     /// Encode failed and the batch must stop: the hardware encoder failed
-    /// and the software fallback was declined, failed or could not start.
+    /// and the user declined the software fallback.
     FailedStopBatch,
 }
 
@@ -4818,21 +4818,21 @@ async fn encode_single_file(
                         return EncodeFileResult::CancelledCurrent;
                     }
                     Ok(r) if r.exit_code != 0 => {
-                        sink.log("  ERROR: Software encoder also failed - stopping batch");
+                        sink.log("  ERROR: Software encoder also failed for this file");
                         write_log(log_writer, "  ERROR: Software encoder also failed");
                         if temp_output_file.exists() {
                             let _ = std::fs::remove_file(&temp_output_file);
                         }
                         queue[idx].status = QueueItemStatus::Failed;
                         sink.queue_item_updated(idx, "Failed");
-                        return EncodeFileResult::FailedStopBatch;
+                        return EncodeFileResult::Failed;
                     }
                     Err(e) => {
                         sink.log(&format!("  ERROR: Could not launch fallback: {e}"));
                         write_log(log_writer, &format!("  ERROR: Fallback launch failed: {e}"));
                         queue[idx].status = QueueItemStatus::Failed;
                         sink.queue_item_updated(idx, "Failed");
-                        return EncodeFileResult::FailedStopBatch;
+                        return EncodeFileResult::Failed;
                     }
                     Ok(r) => {
                         final_frame_count = Some(r.frame_count);
