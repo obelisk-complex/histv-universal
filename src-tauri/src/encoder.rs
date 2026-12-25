@@ -523,6 +523,17 @@ fn test_encode_args(
     os: TargetOs,
     out_path: &str,
 ) -> Option<Vec<String>> {
+    // 256x256 minimum - some HW encoders reject smaller resolutions
+    sized_test_encode_args(encoder_name, render_node, os, out_path, (256, 256))
+}
+
+fn sized_test_encode_args(
+    encoder_name: &str,
+    render_node: Option<&str>,
+    os: TargetOs,
+    out_path: &str,
+    (width, height): (u32, u32),
+) -> Option<Vec<String>> {
     if os == TargetOs::Linux
         && render_node.is_none()
         && (is_vaapi_encoder(encoder_name) || is_qsv_encoder(encoder_name))
@@ -531,19 +542,11 @@ fn test_encode_args(
     }
     let hw = hw_device_args(encoder_name, "nv12", false, render_node, os);
     let mut args = hw.pre_input;
-    // 256x256 minimum - some HW encoders reject smaller resolutions
+    let black = format!("color=black:s={width}x{height}:d=0.04:r=25");
     args.extend(
-        [
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=black:s=256x256:d=0.04:r=25",
-            "-frames:v",
-            "1",
-        ]
-        .iter()
-        .map(|s| s.to_string()),
+        ["-y", "-f", "lavfi", "-i", &black, "-frames:v", "1"]
+            .iter()
+            .map(|s| s.to_string()),
     );
     match hw.upload_filter {
         Some(f) => args.extend(["-vf".into(), f]),
@@ -1173,6 +1176,7 @@ pub fn encoder_family(encoder: &str) -> &'static str {
         "libsvtav1" => "av1",
         e if e.starts_with("hevc_") => "hevc",
         e if e.starts_with("h264_") => "h264",
+        "libaom-av1" => "av1",
         e if e.starts_with("av1_") => "av1",
         _ => "",
     }
@@ -1585,30 +1589,32 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
 /// Test a hardware encoder by encoding a single black frame to a temp file.
 /// Returns true if the encoder produced output successfully.
 async fn test_encode(encoder_name: &str) -> bool {
+    encoded_test_frame(encoder_name, None).await.is_some()
+}
+
+/// The file a one-frame test encode wrote, 256x256 unless `size` says.
+async fn encoded_test_frame(
+    encoder_name: &str,
+    size: Option<(u32, u32)>,
+) -> Option<tempfile::NamedTempFile> {
     // Use a temp file - some hardware encoders fail with -f null.
     // NamedTempFile auto-deletes on drop.
-    let tmp_file = match tempfile::Builder::new()
+    let tmp_file = tempfile::Builder::new()
         .prefix(&format!("histv_test_{}_", encoder_name))
         .suffix(".mp4")
         .tempfile()
-    {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
+        .ok()?;
     let tmp_str = tmp_file.path().to_string_lossy().to_string();
 
     #[cfg(target_os = "linux")]
     let render_node = find_dri_render_node_for(encoder_name);
     #[cfg(not(target_os = "linux"))]
     let render_node: Option<String> = None;
-    let Some(args) = test_encode_args(
-        encoder_name,
-        render_node.as_deref(),
-        TargetOs::current(),
-        &tmp_str,
-    ) else {
-        return false;
-    };
+    let (node, os) = (render_node.as_deref(), TargetOs::current());
+    let args = match size {
+        Some(size) => sized_test_encode_args(encoder_name, node, os, &tmp_str, size),
+        None => test_encode_args(encoder_name, node, os, &tmp_str),
+    }?;
 
     let mut cmd = ffbin::ffmpeg_command();
     cmd.args(&args)
@@ -1617,6 +1623,35 @@ async fn test_encode(encoder_name: &str) -> bool {
     output_with_timeout(cmd, DETECT_TIMEOUT)
         .await
         .is_some_and(|o| o.status.success())
+        .then_some(tmp_file)
+}
+
+/// Whether hardware AV1 encoder `encoder` writes a `width`x`height` picture at
+/// that size. AMD's VCN 4 pads to its block size. Every other encoder, and one
+/// whose test encode cannot be read, counts as exact; the completeness check
+/// still keeps the original of a padded output.
+pub async fn encoder_writes_size(encoder: &str, width: u32, height: u32) -> bool {
+    use std::sync::{Mutex, PoisonError};
+    type Answers = std::collections::HashMap<(String, u32, u32), bool>;
+    static ANSWERS: std::sync::LazyLock<Mutex<Answers>> = std::sync::LazyLock::new(Mutex::default);
+
+    if !encoder.starts_with("av1_") {
+        return true;
+    }
+    let key = (encoder.to_string(), width, height);
+    let lock = || ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&exact) = lock().get(&key) {
+        return exact;
+    }
+    let Some(file) = encoded_test_frame(encoder, Some((width, height))).await else {
+        return true;
+    };
+    let Some(decoded) = crate::probe::decoded_picture(file.path(), 0).await else {
+        return true;
+    };
+    let exact = decoded == (width, height);
+    lock().insert(key, exact);
+    exact
 }
 
 #[cfg(target_os = "linux")]
@@ -1976,6 +2011,12 @@ pub fn resolve_file_settings(
             }
         }
         forced => forced.to_string(),
+    };
+    // A forced encoder decides the codec, and so the MP4 tag: ffmpeg 6.1
+    // never exits when `hvc1` is asked of AV1, and fails when asked of H.264.
+    let codec_family = match encoder_family(&encoder_name) {
+        "" => codec_family,
+        family => family,
     };
 
     // 3. Container - use the shared resolver
@@ -3074,7 +3115,11 @@ async fn handle_post_encode(
                         threads: settings.threads,
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
-                        webp_secs: is_animated_webp.then_some(item_duration_secs),
+                        webp: is_animated_webp.then(|| {
+                            let probe = &queue[idx].probe;
+                            let size = (probe.video_width, probe.video_height);
+                            (item_duration_secs, size)
+                        }),
                     },
                     batch_control,
                     sink,
@@ -3436,6 +3481,23 @@ async fn encode_single_file(
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
         sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
         resolved.encoder_name = software_fallback("h264").to_string();
+    }
+
+    if resolved.encoder_name.starts_with("av1_") {
+        let (width, height) = crate::probe::displayed_size(
+            item_video_width,
+            item_video_height,
+            queue[idx].probe.video_rotation,
+        );
+        // The size the encoder is handed: odd sides are padded to even.
+        let (width, height) = ((width + 1) & !1, (height + 1) & !1);
+        if !encoder_writes_size(&resolved.encoder_name, width, height).await {
+            sink.log(&format!(
+                "  {} cannot write {width}x{height} exactly - using libsvtav1",
+                resolved.encoder_name
+            ));
+            resolved.encoder_name = software_fallback("av1").to_string();
+        }
     }
 
     // Tier 2: HDR10+ source + crate available → full metadata preservation
@@ -4632,7 +4694,8 @@ async fn encode_single_file(
                     tonemap_filter,
                     codec_family: target_codec,
                     colour_metadata: None, // SW encode propagates from input
-                    vaapi_hevc_size: None, // SW encode doesn't need VAAPI crop fix
+                    // For the odd-size pad; a software encoder has no size fix.
+                    vaapi_hevc_size: Some((out_w, out_h)),
                     software_decode: false,
                     mp4_drops_parameter_sets: false,
                     bsf_has_size: false,
@@ -5692,6 +5755,15 @@ struct FfmpegRunContext<'a> {
     batch_control: &'a dyn BatchControl,
 }
 
+/// How long an encode may show no progress before it is taken to be stuck.
+/// `HISTV_STALL_SECS` shortens it for tests.
+fn stall_limit() -> std::time::Duration {
+    let secs = std::env::var("HISTV_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    std::time::Duration::from_secs(secs.unwrap_or(600))
+}
+
 /// Spawn ffmpeg with the given args, stream stderr for progress, handle
 /// pause/cancel, and return the result. Extracted to avoid duplicating the
 /// poll loop for two-pass encoding and software fallback.
@@ -5749,11 +5821,35 @@ async fn run_ffmpeg_with_progress(
 
     // Poll for cancellation/pause while waiting for ffmpeg, and emit progress
     let mut last_progress_emit = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    // A deadlocked ffmpeg can go on reporting the same position, so progress
+    // is the position, the frame count and the output file changing.
+    let stall = stall_limit();
+    let output = args.last().map(std::path::Path::new);
+    let written = || {
+        output
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let mut mark = (0.0, 0, written());
+    let mut moved_at = std::time::Instant::now();
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {}
             Err(_) => break,
+        }
+        let now_mark = (progress.secs(), progress.frames(), written());
+        if now_mark != mark {
+            mark = now_mark;
+            moved_at = std::time::Instant::now();
+        } else if moved_at.elapsed() >= stall {
+            // SIGKILL: a stuck ffmpeg ignores "q" and SIGTERM.
+            let _ = child.kill().await;
+            ctx.sink.log(&format!(
+                "  ERROR: ffmpeg made no progress for {} seconds and was stopped. The original is kept.",
+                stall.as_secs()
+            ));
+            break;
         }
         if ctx.batch_control.should_cancel_current() || ctx.batch_control.should_cancel_all() {
             if let Some(mut stdin) = child.stdin.take() {
@@ -5769,7 +5865,11 @@ async fn run_ffmpeg_with_progress(
             break;
         }
 
+        let paused = ctx.batch_control.is_paused();
         crate::suspend::while_paused(child.id(), ctx.batch_control).await;
+        if paused {
+            moved_at = std::time::Instant::now();
+        }
 
         if file_duration > 0.0 {
             let now = std::time::Instant::now();
@@ -6475,14 +6575,18 @@ fn assemble_ffmpeg_args_for(
         // scale_vaapi filter forces P010 surface format between decoder and
         // encoder (AMD VAAPI produces green frames without it). -pix_fmt must
         // not be set (the encoder auto-negotiates from the VAAPI surface).
-        if let Some(filter) = parts.tonemap_filter {
-            if let Some(hw_filter) = &hw_upload_filter {
-                args.extend(vec!["-vf".into(), format!("{filter},{hw_filter}")]);
-            } else {
-                args.extend(vec!["-vf".into(), filter.to_string()]);
-            }
-        } else if let Some(hw_filter) = &hw_upload_filter {
-            args.extend(vec!["-vf".into(), hw_filter.clone()]);
+        // The software encoders take no odd side in 4:2:0.
+        let odd = parts
+            .vaapi_hevc_size
+            .is_some_and(|(w, h)| w % 2 == 1 || h % 2 == 1);
+        let pad = (odd && encoder_name.is_some_and(|e| e.starts_with("lib")))
+            .then_some("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+        let filters: Vec<&str> = [parts.tonemap_filter, pad, hw_upload_filter.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !filters.is_empty() {
+            args.extend(vec!["-vf".into(), filters.join(",")]);
         }
         if hw.emit_pix_fmt {
             // Not set for VAAPI hwaccel decode (the encoder receives VAAPI

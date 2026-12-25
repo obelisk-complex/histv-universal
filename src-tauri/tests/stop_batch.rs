@@ -87,6 +87,8 @@ async fn stopping_a_batch_kills_ffmpeg_and_removes_its_staging_file() {
 case "$*" in *STUBSRC*) ;; *) exit 0 ;; esac
 for last in "$@"; do :; done
 printf partial > "$last"
+# A deadlocked ffmpeg ignores these; only SIGKILL ends it.
+trap '' TERM INT
 echo $$ > "{pid}"
 exec sleep 60
 "#,

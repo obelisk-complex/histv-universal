@@ -97,6 +97,30 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// The size the first frame of video stream `n` of `path` decodes to, turned as
+/// it is shown. A header can declare another size: AMD's AV1 encoder pads the
+/// picture and the container still says the source's.
+pub async fn decoded_picture(path: &std::path::Path, n: usize) -> Option<(u32, u32)> {
+    let mut cmd = ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
+        .args(["-read_intervals", "%+#64", "-of", "json", "-show_entries"])
+        .arg("frame=width,height:stream_side_data=rotation")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(60)).await?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let (width, height) = size_of(json["frames"].get(0)?)?;
+    let rotation = json["streams"][0]["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|sd| sd["rotation"].as_f64())
+        .map_or(0, |r| r.round() as i32);
+    Some(displayed_size(width, height, rotation))
+}
+
 /// Bits per sample of ffmpeg's pixel format `pix_fmt`. Anything of 8 bits or
 /// fewer, and any name not recognised, counts as 8.
 pub fn bit_depth(pix_fmt: &str) -> u8 {

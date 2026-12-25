@@ -73,7 +73,11 @@ pub fn write_stub_ffprobe(bin: &std::path::Path) {
         .unwrap_or_else(|| PathBuf::from("/bin/false"));
     let script = format!(
         r#"#!/bin/sh
-case "$*" in *format=format_name,duration*STUBSRC*) ;; *) exec "{}" "$@" ;; esac
+case "$*" in
+  *frame=width,height*STUBSRC*) echo '{{"frames":[{{"width":2,"height":2}}]}}'; exit 0 ;;
+  *format=format_name,duration*STUBSRC*) ;;
+  *) exec "{}" "$@" ;;
+esac
 echo 'stream|index=0|codec_type=video'
 echo 'packet|stream_index=0|pts_time=0|duration_time=1'
 echo 'stream|index=1|codec_type=audio'

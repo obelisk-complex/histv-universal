@@ -2105,17 +2105,43 @@
       encoderSummary.textContent = lastEncoderFamiliesKey;
     }
 
+    // What the backend says each hardware AV1 encoder writes at its own size.
+    const writtenSizes = new Map();
+    function writesSize(encoder, item) {
+      let [width, height] = [item.videoWidth, item.videoHeight];
+      if (!width || !height) return true;
+      if (Math.abs(item.videoRotation || 0) % 180 === 90) [width, height] = [height, width];
+      [width, height] = [width + width % 2, height + height % 2];
+      const key = `${encoder}:${width}x${height}`;
+      if (!writtenSizes.has(key)) {
+        writtenSizes.set(key, true);
+        invoke('encoder_writes_size', { encoder, width, height }).then(exact => {
+          writtenSizes.set(key, exact !== false);
+          refreshEncoderDisplay();
+        }).catch(() => writtenSizes.delete(key));
+      }
+      return writtenSizes.get(key);
+    }
+
     function encoderSummaryText() {
-      // More than 8 bits is kept outside compatibility mode, and no hardware
-      // H.264 encoder writes it (mirrors encode_single_file in encoder.rs).
-      const h264 = chkCompat.checked ? [] : queueData.filter(it =>
-        ['pending', 'probing', 'encoding'].includes((it.status || '').toLowerCase())
-        && (it.videoCodec || '').toLowerCase() === 'h264');
-      const isDeep = it => /p(9|10|12|14|16)(le|be)$/.test(it.pixFmt || '');
+      // The files that leave the hardware encoder for software (mirrors
+      // encode_single_file in encoder.rs): 10-bit H.264, which hardware cuts to
+      // 8-bit, and AV1 sizes the hardware pads.
+      const needsSoftware = {
+        h264: it => /p(9|10|12|14|16)(le|be)$/.test(it.pixFmt || ''),
+        av1: (it, encoder) => !encoder.startsWith('lib') && !writesSize(encoder, it),
+      };
+      const opts = { compat: chkCompat.checked, preserveAv1: chkPreserveAv1.checked };
+      const active = opts.compat ? [] : queueData.filter(it =>
+        ['pending', 'probing', 'encoding'].includes((it.status || '').toLowerCase()));
       const uses = resolveActiveEncoders().flatMap(use => {
-        if (use.family !== 'h264' || !h264.some(isDeep)) return [use];
-        const software = { family: 'h264', encoder: 'libx264' };
-        const others = !h264.every(isDeep) && use.encoder !== software.encoder;
+        const needs = needsSoftware[use.family];
+        if (!needs) return [use];
+        const files = active.filter(it => resolveFamilyForCodec(it.videoCodec, opts) === use.family);
+        const moved = files.filter(it => needs(it, use.encoder));
+        if (moved.length === 0) return [use];
+        const software = { family: use.family, encoder: use.family === 'h264' ? 'libx264' : 'libsvtav1' };
+        const others = moved.length < files.length && use.encoder !== software.encoder;
         return others ? [software, use] : [software];
       });
       const parts = uses.map(({ family, encoder }) => {
