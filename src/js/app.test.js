@@ -197,6 +197,19 @@ describe('Delete source after encode', () => {
     assert.equal(app.startCalls()[0].args.settings.deleteSource, false);
   });
 
+  it('tells a running batch when the box is unticked', async () => {
+    const app = loadApp();
+    app.$('#chk-delete-source').checked = true;
+    await app.click('#btn-start');
+    await app.click('#dc-yes');
+    await app.emit('batch-started');
+    app.$('#chk-delete-source').checked = false;
+    app.$('#chk-delete-source').dispatch('change');
+    await app.settle();
+    const sent = app.calls.filter(c => c.command === 'set_delete_source');
+    assert.deepEqual(sent.map(c => c.args.enabled), [false]);
+  });
+
   it('does not ask again for files added to a confirmed batch', async () => {
     const app = loadApp();
     app.$('#chk-delete-source').checked = true;

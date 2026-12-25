@@ -776,6 +776,17 @@ mod gui_commands {
         Ok(b.paused)
     }
 
+    /// The "Delete source" box, so that unticking it mid-batch counts.
+    #[tauri::command]
+    pub async fn set_delete_source(
+        state: tauri::State<'_, Arc<AppState>>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut b = state.batch.lock().await;
+        b.delete_source_unticked = !enabled;
+        Ok(())
+    }
+
     #[tauri::command]
     pub async fn is_batch_running(state: tauri::State<'_, Arc<AppState>>) -> Result<bool, String> {
         let b = state.batch.lock().await;
@@ -966,6 +977,7 @@ pub fn run() {
             cancel_current,
             cancel_all,
             toggle_pause,
+            set_delete_source,
             is_batch_running,
             respond_overwrite,
             respond_fallback,

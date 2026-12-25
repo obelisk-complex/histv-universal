@@ -84,6 +84,9 @@ pub struct BatchState {
     pub hw_fallback_offered: bool,
     pub overwrite_response: Option<String>,
     pub fallback_response: Option<String>,
+    /// The "Delete source" box was unticked. Follows the box, so it is not
+    /// reset when a batch starts.
+    pub delete_source_unticked: bool,
 }
 
 /// Result from add_paths_to_queue - includes the starting index so the

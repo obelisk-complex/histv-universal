@@ -1823,8 +1823,8 @@ async fn handle_post_encode(
         }
 
         // The last step before the source can be removed or written over.
-        let removes_source =
-            is_replace_mode || (settings.delete_source && loss.is_empty() && !input_staged);
+        let delete_source = settings.delete_source && batch_control.delete_source_allowed();
+        let removes_source = is_replace_mode || (delete_source && loss.is_empty() && !input_staged);
         let incomplete = if removes_source {
             let msg = format!("  Checking the output against {}", queue[idx].file_name);
             sink.batch_status(msg.trim_start());
@@ -1981,16 +1981,23 @@ async fn handle_post_encode(
             write_log(log_writer, &msg);
         } else if settings.delete_source && loss.is_empty() && !input_staged && output_file.exists()
         {
-            // Normal delete-source mode
-            match std::fs::remove_file(item_full_path) {
-                Ok(_) => {
-                    sink.log("  Source file deleted");
-                    write_log(log_writer, "  Source deleted");
-                }
-                Err(e) => {
-                    let warn = format!("  WARNING: Could not delete source: {e}");
-                    sink.log(&warn);
-                    write_log(log_writer, &warn);
+            // Normal delete-source mode. The box is read again: the check
+            // above takes a while. Without the check, nothing is deleted.
+            if !(delete_source && batch_control.delete_source_allowed()) {
+                let msg = "  Source kept: Delete source was unticked";
+                sink.log(msg);
+                write_log(log_writer, msg);
+            } else {
+                match std::fs::remove_file(item_full_path) {
+                    Ok(_) => {
+                        sink.log("  Source file deleted");
+                        write_log(log_writer, "  Source deleted");
+                    }
+                    Err(e) => {
+                        let warn = format!("  WARNING: Could not delete source: {e}");
+                        sink.log(&warn);
+                        write_log(log_writer, &warn);
+                    }
                 }
             }
         }
