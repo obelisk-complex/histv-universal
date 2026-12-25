@@ -1,58 +1,112 @@
 //! Pause: the child process is suspended where it is, and continued later.
+//! Cancel: it is killed.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU8, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::events::BatchControl;
 
+/// What `scope` tells the helper tools it covers.
+const RUN: u8 = 0;
+const HOLD: u8 = 1;
+const STOP: u8 = 2;
+
 tokio::task_local! {
-    /// Set by `scope`: whether the helper tools it covers are to be suspended.
-    static HOLD: Arc<AtomicBool>;
+    static ORDER: Arc<AtomicU8>;
 }
 
 /// Run `work`, keeping each tool it runs through `helper_output` suspended
-/// while the batch is paused. For steps that are not handed the control.
+/// while the batch is paused and killing it on a cancel. For steps that are
+/// not handed the control.
 pub async fn scope<T>(control: &dyn BatchControl, work: impl Future<Output = T>) -> T {
-    // A cancel lets the tool run on, so that the step can end.
-    let held =
-        || control.is_paused() && !control.should_cancel_current() && !control.should_cancel_all();
-    let hold = Arc::new(AtomicBool::new(held()));
+    let now = || {
+        if control.should_cancel_current() || control.should_cancel_all() {
+            STOP
+        } else if control.is_paused() {
+            HOLD
+        } else {
+            RUN
+        }
+    };
+    let order = Arc::new(AtomicU8::new(now()));
     let watch = async {
         loop {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            hold.store(held(), SeqCst);
+            order.store(now(), SeqCst);
         }
     };
     tokio::select! {
-        output = HOLD.scope(hold.clone(), work) => output,
+        output = ORDER.scope(order.clone(), work) => output,
         _ = watch => unreachable!("the watch never ends"),
     }
 }
 
-/// Run a helper tool to its end, suspended while the enclosing `scope` says
-/// so. Its stdout and stderr are as `cmd` sets them.
+/// Run a helper tool to its end, suspended or killed as the enclosing `scope`
+/// says. Its stdout and stderr are as `cmd` sets them. An `Err` when a cancel
+/// stopped it, or came before it could start.
 pub async fn helper_output(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<std::process::Output> {
-    let hold = HOLD.try_with(Arc::clone).ok();
-    let child = cmd.stdin(std::process::Stdio::null()).spawn()?;
-    let pid = child.id();
-    let done = child.wait_with_output();
-    tokio::pin!(done);
-    // Declared after the child: see `Suspended`.
-    let mut suspended = None;
-    loop {
-        let wanted = hold.as_ref().is_some_and(|h| h.load(SeqCst));
-        if wanted != suspended.is_some() {
-            suspended = pid.filter(|_| wanted).map(Suspended::new);
-        }
-        tokio::select! {
-            output = &mut done => return output,
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
+    let order = ORDER.try_with(Arc::clone).ok();
+    let order = || order.as_ref().map_or(RUN, |o| o.load(SeqCst));
+    let cancelled = || std::io::Error::other("cancelled");
+    if order() == STOP {
+        return Err(cancelled());
     }
+    let child = cmd
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child.id();
+    output_under(child, || order() == STOP, || order() == HOLD, pid)
+        .await
+        .unwrap_or_else(|| Err(cancelled()))
+}
+
+/// `child`'s output once it exits, the child suspended while `held` and killed
+/// once `stopped`. `None` if it was killed.
+async fn output_under(
+    mut child: tokio::process::Child,
+    stopped: impl Fn() -> bool,
+    held: impl Fn() -> bool,
+    pid: Option<u32>,
+) -> Option<std::io::Result<std::process::Output>> {
+    // Both pipes are read while waiting, so that neither can fill up.
+    let stdout = read_to_end(child.stdout.take());
+    let stderr = read_to_end(child.stderr.take());
+    let done = async {
+        let (status, stdout, stderr) = tokio::join!(child.wait(), stdout, stderr);
+        status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let output = {
+        tokio::pin!(done);
+        // Declared after the child: see `Suspended`.
+        let mut suspended = None;
+        loop {
+            if stopped() {
+                break None;
+            }
+            let wanted = held();
+            if wanted != suspended.is_some() {
+                suspended = pid.filter(|_| wanted).map(Suspended::new);
+            }
+            tokio::select! {
+                output = &mut done => break Some(output),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    };
+    if output.is_none() {
+        // Wait for it to be gone, so that its files can be removed.
+        let _ = child.kill().await;
+    }
+    output
 }
 
 /// Keep the process suspended for as long as the batch is paused. Returns at
@@ -91,47 +145,12 @@ pub async fn wait_with_output(
 /// `child`'s output once it exits, as `wait_with_output`, except that a cancel
 /// kills it. `None` if it was cancelled.
 pub async fn output_unless_cancelled(
-    mut child: tokio::process::Child,
+    child: tokio::process::Child,
     control: &dyn BatchControl,
 ) -> Option<std::io::Result<std::process::Output>> {
     let pid = child.id();
-    let cancelled = async {
-        while !control.should_cancel_current() && !control.should_cancel_all() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    // Both pipes are read while waiting, so that neither can fill up.
-    let stdout = read_to_end(child.stdout.take());
-    let stderr = read_to_end(child.stderr.take());
-    let done = async {
-        let (status, stdout, stderr) = tokio::join!(child.wait(), stdout, stderr);
-        status.map(|status| std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
-    };
-    let output = {
-        tokio::pin!(done, cancelled);
-        let mut suspended = None;
-        loop {
-            let wanted = control.is_paused();
-            if wanted != suspended.is_some() {
-                suspended = pid.filter(|_| wanted).map(Suspended::new);
-            }
-            tokio::select! {
-                biased;
-                () = &mut cancelled => break None,
-                output = &mut done => break Some(output),
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
-            }
-        }
-    };
-    if output.is_none() {
-        // Wait for it to be gone, so that its output can be removed.
-        let _ = child.kill().await;
-    }
-    output
+    let stopped = || control.should_cancel_current() || control.should_cancel_all();
+    output_under(child, stopped, || control.is_paused(), pid).await
 }
 
 async fn read_to_end(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
