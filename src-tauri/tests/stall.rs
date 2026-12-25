@@ -92,30 +92,8 @@ impl BatchControl for Control {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stuck_encode_is_killed_and_the_original_is_kept() {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stall");
-    let _ = std::fs::remove_dir_all(&root);
-    let (bin, media, out) = (root.join("bin"), root.join("media"), root.join("out"));
-    for dir in [&bin, &media, &out] {
-        std::fs::create_dir_all(dir).unwrap();
-    }
-    let stub = bin.join("ffmpeg");
-    // `exec`, so the process that ignores SIGTERM is the one spawned.
-    std::fs::write(&stub, "#!/bin/sh\ntrap '' TERM\nexec sleep 60\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
-    std::env::set_var("HISTV_STALL_SECS", "2");
-
-    let source = media.join("a.mkv");
-    std::fs::write(&source, b"source").unwrap();
-    let mut queue = Vec::new();
-    add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
-    queue[0].probe.video_codec = "h264".into();
-    queue[0].probe.video_bitrate_mbps = 40.0;
-    queue[0].probe.duration_secs = 10.0;
-    let settings = BatchSettings {
+fn settings(out: &std::path::Path) -> BatchSettings {
+    BatchSettings {
         compatibility_mode: false,
         preserve_av1: false,
         precision_mode: false,
@@ -139,7 +117,33 @@ async fn a_stuck_encode_is_killed_and_the_original_is_kept() {
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "auto".into(),
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_encode_is_killed_and_the_original_is_kept() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("stall");
+    let _ = std::fs::remove_dir_all(&root);
+    let (bin, media, out) = (root.join("bin"), root.join("media"), root.join("out"));
+    for dir in [&bin, &media, &out] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let stub = bin.join("ffmpeg");
+    // `exec`, so the process that ignores SIGTERM is the one spawned.
+    std::fs::write(&stub, "#!/bin/sh\ntrap '' TERM\nexec sleep 60\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
+    std::env::set_var("HISTV_STALL_SECS", "2");
+
+    let source = media.join("a.mkv");
+    std::fs::write(&source, b"source").unwrap();
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
+    queue[0].probe.video_codec = "h264".into();
+    queue[0].probe.video_bitrate_mbps = 40.0;
+    queue[0].probe.duration_secs = 10.0;
+    let settings = settings(&out);
     let sink = Sink::default();
     let control = Control {
         answer: "no",
@@ -171,6 +175,70 @@ async fn a_stuck_encode_is_killed_and_the_original_is_kept() {
         pause: Some(Default::default()),
     };
     run_encode_loop(&sink, &control, &mut queue, &settings, &[], None, None).await;
+    let log = sink.0.lock().unwrap().join("\n");
+    assert!(!log.contains("made no progress"), "{log}");
+}
+
+/// Very slow encoders can go many minutes between frames while working.
+#[cfg(unix)]
+#[test]
+fn an_encode_that_is_working_without_output_is_left_to_finish() {
+    // Its own process: the stall test above sets the stub and limit globally.
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "busy_encode", "--ignored", "--nocapture"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by an_encode_that_is_working_without_output_is_left_to_finish"]
+async fn busy_encode() {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("busy");
+    let _ = std::fs::remove_dir_all(&root);
+    let (bin, media, out) = (root.join("bin"), root.join("media"), root.join("out"));
+    for dir in [&bin, &media, &out] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let stub = bin.join("ffmpeg");
+    // Five seconds of computing before anything is written.
+    std::fs::write(
+        &stub,
+        "#!/bin/sh\nend=$(($(date +%s) + 5))\nwhile [ $(date +%s) -lt $end ]; do\n\
+         i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done\ndone\n\
+         for last in \"$@\"; do :; done\nprintf x > \"$last\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
+    std::env::set_var("HISTV_STALL_SECS", "2");
+
+    let source = media.join("a.mkv");
+    std::fs::write(&source, b"source").unwrap();
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
+    queue[0].probe.video_codec = "h264".into();
+    queue[0].probe.video_bitrate_mbps = 40.0;
+    queue[0].probe.duration_secs = 10.0;
+    let sink = Sink::default();
+    let control = Control {
+        answer: "no",
+        offered: Default::default(),
+        prompts: Default::default(),
+        pause: None,
+    };
+    run_encode_loop(
+        &sink,
+        &control,
+        &mut queue,
+        &settings(&out),
+        &[],
+        None,
+        None,
+    )
+    .await;
     let log = sink.0.lock().unwrap().join("\n");
     assert!(!log.contains("made no progress"), "{log}");
 }
