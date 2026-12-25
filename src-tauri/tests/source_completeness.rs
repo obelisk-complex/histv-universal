@@ -1354,7 +1354,7 @@ fn picture_subtitles_left_out_of_mp4_keep_the_original_and_the_text_lines() {
 /// never exits.
 #[test]
 fn a_forced_av1_encoder_writes_mp4() {
-    if !setup() {
+    if !setup() || !common::has_encoder("libsvtav1") {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -1450,6 +1450,9 @@ fn mp4_marks_only_the_sources_default_subtitle_tracks() {
             first,
             "-disposition:s:1",
             second,
+            // Or ffmpeg 4.4 marks the first track default when none is.
+            "-default_mode",
+            "passthrough",
         ];
         make(&src, VIDEO, &args);
         assert_eq!(subtitle_defaults(&src), wanted);
@@ -1524,8 +1527,10 @@ fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
             let status = Command::new("ffmpeg")
                 .args(["-v", "error", "-y", "-i"])
                 .arg(&part)
-                .args(["-c", "copy", "-bsf:v"])
-                .arg(format!("noise=drop=lt(n\\,{drop})"))
+                // Parts that drop run at 24 pictures a second. The noise filter's
+                // `drop` is newer than ffmpeg 4.4.
+                .args(["-c", "copy", "-copyinkf", "-ss"])
+                .arg(format!("{:.6}", f64::from(*drop) / 24.0))
                 .arg(&cut)
                 .status()
                 .unwrap();
@@ -1811,7 +1816,11 @@ fn healthy_audio_codecs_are_still_replaced() {
     for (name, audio) in [
         ("a.mkv", &["ac3", "-ac", "6"][..]),
         ("a.mkv", &["eac3", "-ac", "6"]),
-        ("a.mkv", &["dca", "-ac", "6", "-strict", "-2"]),
+        // ffmpeg 4.4's DTS encoder takes 5.1 only with side speakers.
+        (
+            "a.mkv",
+            &["dca", "-af", "aformat=cl=5.1(side)", "-strict", "-2"],
+        ),
         ("a.mkv", &["truehd", "-strict", "-2"]),
         ("a.mkv", &["flac", "-ac", "8"]),
         ("a.mkv", &["libmp3lame"]),

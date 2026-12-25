@@ -180,17 +180,7 @@ async fn a_turned_source_written_upright_is_the_same_picture() {
     let dir = tempfile::tempdir().unwrap();
     let stored = clip(dir.path(), "stored.mp4", "320x240", &["-c:v", "libx264"]);
     let source = dir.path().join("a.mp4");
-    run(&[
-        "-v",
-        "error",
-        "-display_rotation",
-        "90",
-        "-i",
-        stored.to_str().unwrap(),
-        "-c",
-        "copy",
-        source.to_str().unwrap(),
-    ]);
+    common::quarter_turn(&stored, &source);
     let upright = reencode(&source, "upright.mkv", "null");
     assert_eq!(decoded(&upright), "240x320");
     assert_eq!(checked(&source, &upright).await, Ok(()));
@@ -207,11 +197,17 @@ async fn a_forced_software_encoder_takes_odd_sizes_and_mp4() {
     if !common::require_ffmpeg() {
         return;
     }
+    // As the app does before any batch, for the flags this ffmpeg takes.
+    detect_encoders(&Sink::default()).await;
     for (encoder, family) in [
         ("libx264", "h264"),
         ("libx265", "hevc"),
         ("libsvtav1", "av1"),
     ] {
+        if !common::has_encoder(encoder) {
+            eprintln!("skipped: no {encoder}");
+            continue;
+        }
         let encoders = [EncoderInfo {
             name: encoder.into(),
             codec_family: family.into(),
