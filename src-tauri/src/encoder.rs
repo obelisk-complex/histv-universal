@@ -1666,23 +1666,6 @@ async fn handle_post_encode(
             }
         }
 
-        let source_probe = &queue[idx].probe;
-        if !source_probe.orientation.is_upright() {
-            let shown = crate::probe::read_layout(temp_output_file)
-                .await
-                .is_some_and(|out| shows_as_source(source_probe, out, copied));
-            if !shown {
-                let msg = "  ERROR: Not converted, original kept: the output would not be \
-                           rotated or mirrored as the source is";
-                sink.log(msg);
-                write_log(log_writer, msg);
-                let _ = std::fs::remove_file(temp_output_file);
-                queue[idx].status = QueueItemStatus::Failed;
-                sink.queue_item_updated(idx, "Failed");
-                return false;
-            }
-        }
-
         // Cover images are added to the finished encode. Not to Dolby Vision
         // output, whose packaging a second pass could undo. Where they are not
         // added, the check below keeps the original.
@@ -1702,6 +1685,23 @@ async fn handle_post_encode(
         let dst_size = std::fs::metadata(temp_output_file)
             .map(|m| m.len())
             .unwrap_or(0);
+
+        let source_probe = &queue[idx].probe;
+        if !source_probe.orientation.is_upright() {
+            let shown = crate::probe::read_layout(temp_output_file)
+                .await
+                .is_some_and(|out| shows_as_source(source_probe, out, copied));
+            if !shown {
+                let msg = "  ERROR: Not converted, original kept: the output would not be \
+                           rotated or mirrored as the source is";
+                sink.log(msg);
+                write_log(log_writer, msg);
+                let _ = std::fs::remove_file(temp_output_file);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return false;
+            }
+        }
 
         // Patch stale MKV stream statistics tags with the actual values.
         // Only needed for MKV encodes (not copies, not MP4). Source muxers
