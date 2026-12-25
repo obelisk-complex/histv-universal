@@ -86,6 +86,61 @@ pub async fn wait_with_output(
     }
 }
 
+/// `child`'s output once it exits, as `wait_with_output`, except that a cancel
+/// kills it. `None` if it was cancelled.
+pub async fn output_unless_cancelled(
+    mut child: tokio::process::Child,
+    control: &dyn BatchControl,
+) -> Option<std::io::Result<std::process::Output>> {
+    let pid = child.id();
+    let cancelled = async {
+        while !control.should_cancel_current() && !control.should_cancel_all() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    // Both pipes are read while waiting, so that neither can fill up.
+    let stdout = read_to_end(child.stdout.take());
+    let stderr = read_to_end(child.stderr.take());
+    let done = async {
+        let (status, stdout, stderr) = tokio::join!(child.wait(), stdout, stderr);
+        status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    let output = {
+        tokio::pin!(done, cancelled);
+        let mut suspended = None;
+        loop {
+            let wanted = control.is_paused();
+            if wanted != suspended.is_some() {
+                suspended = pid.filter(|_| wanted).map(Suspended::new);
+            }
+            tokio::select! {
+                biased;
+                () = &mut cancelled => break None,
+                output = &mut done => break Some(output),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    };
+    if output.is_none() {
+        // Wait for it to be gone, so that its output can be removed.
+        let _ = child.kill().await;
+    }
+    output
+}
+
+async fn read_to_end(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut bytes).await;
+    }
+    bytes
+}
+
 /// Suspended for as long as this lives. Declare it after the child, so that a
 /// dropped task continues the process before killing it.
 struct Suspended {
