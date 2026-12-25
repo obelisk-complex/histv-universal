@@ -1582,6 +1582,34 @@ fn a_pixel_aspect_that_changes_partway_keeps_the_original() {
     }
 }
 
+/// The header states the first part's depth, so an 8-bit output matches it.
+#[test]
+fn a_bit_depth_that_rises_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let eight = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"];
+    let ten = ["-c:v", "libx264", "-pix_fmt", "yuv420p10le", "-c:a", "aac"];
+    let changing = || {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        spliced(&src, &[(VIDEO, &eight, 0), (VIDEO, &ten, 0)]);
+        (dir, src)
+    };
+    let (dir, src) = changing();
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_original_kept(&src, &s, "8-bit and the original is 10-bit");
+
+    // A copy keeps both, and Compatibility mode asks for 8-bit.
+    for (threshold, compat) in [(COPY, false), (ENCODE, true)] {
+        let (dir, src) = changing();
+        let mut s = settings("replace", dir.path(), threshold);
+        s.compatibility_mode = compat;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    }
+}
+
 /// Six seconds of AC-3 in each of `channels` in turn.
 fn changing_audio(path: &Path, channels: &[&str]) {
     let args: Vec<[&str; 6]> = channels
