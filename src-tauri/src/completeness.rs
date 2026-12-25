@@ -561,6 +561,7 @@ async fn coded_aspects(
         .kill_on_drop(true);
     below_normal(&mut demux, check.low_priority);
     let mut demux = demux.spawn().map_err(could_not_run)?;
+    renice(demux.id(), check.low_priority);
     let stream = demux
         .stdout
         .take()
@@ -838,7 +839,21 @@ async fn decode(
     }
 }
 
-/// Lower `cmd`'s priority on Windows. `run` does it elsewhere.
+/// Lower a started child's priority on Unix.
+fn renice(pid: Option<u32>, low_priority: bool) {
+    #[cfg(unix)]
+    if let (true, Some(pid)) = (low_priority, pid) {
+        let _ = std::process::Command::new("renice")
+            .args(["-n", "10", "-p", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = (pid, low_priority);
+}
+
+/// Lower `cmd`'s priority on Windows. `renice` does it elsewhere.
 fn below_normal(cmd: &mut tokio::process::Command, low_priority: bool) {
     #[cfg(windows)]
     if low_priority {
@@ -918,16 +933,7 @@ async fn run_fed(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(could_not_run)?;
-    #[cfg(unix)]
-    if let (true, Some(pid)) = (low_priority, child.id()) {
-        let _ = std::process::Command::new("renice")
-            .args(["-n", "10", "-p", &pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(unix))]
-    let _ = low_priority;
+    renice(child.id(), low_priority);
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err("the check could not run: no output pipes".into());
     };
