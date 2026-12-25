@@ -233,3 +233,81 @@ describe('statusLabel', () => {
     assert.equal(statusLabel(undefined), 'Pending');
   });
 });
+
+// ── Rows the stylesheet hides ──────────────────────────────────
+// `.hidden` is `display: none !important`, so an inline display cannot show
+// such a row. These run app.js's own functions against stand-in elements.
+
+describe('rows that start hidden', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+
+  // An element as index.html declares it.
+  function element(id) {
+    const tag = html.match(new RegExp(`<[^>]*\\bid="${id}"[^>]*>`))[0];
+    const classes = new Set((tag.match(/class="([^"]*)"/)?.[1] ?? '').split(' '));
+    const el = {
+      style: { display: '' },
+      classList: {
+        toggle(name, on) {
+          if (on) classes.add(name);
+          else classes.delete(name);
+        },
+      },
+    };
+    el.shown = () => !classes.has('hidden') && el.style.display !== 'none';
+    return el;
+  }
+
+  // The source of a function declared in app.js.
+  function source(name) {
+    const from = app.indexOf(`    function ${name}(`);
+    return app.slice(from, app.indexOf('\n    }\n', from) + 6);
+  }
+
+  function load(name, scope) {
+    return new Function(...Object.keys(scope), `${source(name)}; return ${name};`)(
+      ...Object.values(scope),
+    );
+  }
+
+  it('shows the CRF value in CRF mode only', () => {
+    const rowQp = element('row-qp');
+    const rowCrf = element('row-crf');
+    const rcToggle = { querySelectorAll: () => [] };
+    const set = load('setRateControlMode', { rcToggle, rowQp, rowCrf });
+    for (const [mode, qp, crf] of [['CRF', false, true], ['QP', true, false], ['CRF', false, true]]) {
+      set(mode);
+      assert.deepEqual([rowQp.shown(), rowCrf.shown()], [qp, crf], mode);
+    }
+  });
+
+  it('shows the custom command and countdown for the actions that use them', () => {
+    const rowCustomCmd = element('row-custom-command');
+    const rowCountdown = element('row-countdown');
+    const selPostAction = { value: 'None' };
+    const toggle = load('toggleCustomCommand', { selPostAction, rowCustomCmd, rowCountdown });
+    for (const [value, command, countdown] of [
+      ['Shutdown', false, true],
+      ['Custom Command', true, true],
+      ['None', false, false],
+    ]) {
+      selPostAction.value = value;
+      toggle();
+      assert.deepEqual([rowCustomCmd.shown(), rowCountdown.shown()], [command, countdown], value);
+    }
+  });
+
+  it('are never shown by setting an inline display', () => {
+    const ids = [...html.matchAll(/<[^>]*class="[^"]*\bhidden\b[^"]*"[^>]*>/g)]
+      .map((m) => m[0].match(/\bid="([^"]+)"/)?.[1])
+      .filter(Boolean);
+    assert.ok(ids.includes('row-crf'));
+    for (const id of ids) {
+      const name = app.match(new RegExp(`const (\\w+)\\s*=\\s*\\$\\('#${id}'\\)`))?.[1];
+      if (name) assert.doesNotMatch(app, new RegExp(`\\b${name}\\.style\\.display`), id);
+    }
+  });
+});

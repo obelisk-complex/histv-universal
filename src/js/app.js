@@ -1572,8 +1572,9 @@
 
     function toggleCustomCommand() {
       const isNone = selPostAction.value === 'None';
-      rowCustomCmd.style.display = selPostAction.value === 'Custom Command' ? 'flex' : 'none';
-      rowCountdown.style.display = isNone ? 'none' : 'flex';
+      // .hidden wins over an inline display, so the class is what changes.
+      rowCustomCmd.classList.toggle('hidden', selPostAction.value !== 'Custom Command');
+      rowCountdown.classList.toggle('hidden', isNone);
     }
 
     function getOutputMode() {
@@ -1609,13 +1610,8 @@
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-pressed', isActive);
       }
-      if (mode === 'CRF') {
-        rowQp.style.display = 'none';
-        rowCrf.style.display = 'flex';
-      } else {
-        rowQp.style.display = 'flex';
-        rowCrf.style.display = 'none';
-      }
+      rowQp.classList.toggle('hidden', mode === 'CRF');
+      rowCrf.classList.toggle('hidden', mode !== 'CRF');
     }
 
     function isSoftwareEncoder(name) {
