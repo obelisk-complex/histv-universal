@@ -109,6 +109,7 @@ fn main() {
         &video_encoders,
         &video_encoder,
         is_hw_encoder,
+        rt.block_on(encoder::vaapi_hdr10plus_refused(&video_encoder)),
         disk_info,
         is_tty,
     );
@@ -155,7 +156,21 @@ fn collect_and_probe_files(
         .collect();
 
     let mut queue_items: Vec<QueueItem> = Vec::new();
-    let add_result = queue::add_paths_to_queue(&mut queue_items, &input_paths);
+    // Earlier runs' encodes are not sources.
+    let skip = match args.output_mode {
+        _ if args.repair_tags || args.deep_repair => queue::WalkSkip::Nothing,
+        cli::OutputMode::Folder => queue::WalkSkip::Folder(&args.output),
+        cli::OutputMode::Beside => queue::WalkSkip::BesideEncodes,
+        cli::OutputMode::Replace => queue::WalkSkip::Nothing,
+    };
+    let (add_result, excluded) =
+        queue::add_paths_to_queue_excluding(&mut queue_items, &input_paths, skip);
+    for path in excluded {
+        sink.log(&format!(
+            "Not queueing an earlier encode: {}",
+            path.display()
+        ));
+    }
 
     if add_result.count == 0 {
         eprintln!("No supported video files found in the given inputs.");
@@ -202,9 +217,9 @@ fn collect_and_probe_files(
 
         match result {
             Ok(pr) => {
-                // Lightweight MKV tag repair: fix stale statistics
-                // so the queue shows the real bitrate from import.
-                let repair = histv_lib::mkv_tags::repair_after_probe(
+                // Stale MKV statistics tags: show the real bitrate from
+                // import, without writing into the source.
+                let repair = histv_lib::mkv_tags::corrected_bitrate(
                     &file_path,
                     pr.duration_secs,
                     &pr.audio_streams,
@@ -270,10 +285,11 @@ fn run_repair_tags(
         .collect();
 
     let is_deep = args.deep_repair;
-    let mode_label = if is_deep {
-        "Deep repairing"
-    } else {
-        "Repairing"
+    let dry_run = args.dry_run;
+    let mode_label = match (dry_run, is_deep) {
+        (true, _) => "Checking",
+        (false, true) => "Deep repairing",
+        (false, false) => "Repairing",
     };
     eprintln!();
     eprintln!("{} MKV stream statistics tags...", mode_label);
@@ -306,9 +322,13 @@ fn run_repair_tags(
         }
 
         let result = if is_deep {
-            rt.block_on(histv_lib::mkv_tags::deep_repair(path, sink))
+            rt.block_on(histv_lib::mkv_tags::deep_repair(path, args.dry_run, sink))
         } else {
-            rt.block_on(histv_lib::mkv_tags::repair_file_tags(path, sink))
+            rt.block_on(histv_lib::mkv_tags::repair_file_tags(
+                path,
+                args.dry_run,
+                sink,
+            ))
         };
 
         if is_tty {
@@ -319,10 +339,11 @@ fn run_repair_tags(
             Ok((n, bps)) if n > 0 => {
                 let mbps = bps as f64 / 1_000_000.0;
                 eprintln!(
-                    "  ({}/{}) {} - updated {} tag{} (video: {:.2}Mbps)",
+                    "  ({}/{}) {} - {} {} tag{} (video: {:.2}Mbps)",
                     i + 1,
                     total,
                     item.file_name,
+                    if dry_run { "would update" } else { "updated" },
                     n,
                     if n == 1 { "" } else { "s" },
                     mbps
@@ -346,12 +367,14 @@ fn run_repair_tags(
     }
 
     eprintln!();
-    eprintln!(
-        "Repair complete. {} file{} updated, {} skipped.",
-        repaired,
-        if repaired == 1 { "" } else { "s" },
-        skipped
-    );
+    let plural = if repaired == 1 { "" } else { "s" };
+    if dry_run {
+        eprintln!(
+            "Dry run complete. {repaired} file{plural} would be updated, {skipped} skipped. No files were modified."
+        );
+    } else {
+        eprintln!("Repair complete. {repaired} file{plural} updated, {skipped} skipped.");
+    }
 }
 
 /// Compute encoding decisions for a set of pending queue items.
@@ -399,21 +422,44 @@ fn compute_decisions(
                 },
                 detected_encoders,
             );
-            encoder::decide_encode_strategy(
+            let rc = encoder::RateControlParams {
+                mode: &rate_control_mode,
+                qp_i: args.qp_i,
+                qp_p: args.qp_p,
+                crf_val: args.crf,
+            };
+            let decision = encoder::decide_encode_strategy(
                 item.probe.video_bitrate_mbps,
                 args.bitrate,
                 &item.probe.video_codec,
                 &resolved.codec_family,
-                &encoder::RateControlParams {
-                    mode: &rate_control_mode,
-                    qp_i: args.qp_i,
-                    qp_p: args.qp_p,
-                    crf_val: args.crf,
-                },
+                &rc,
                 args.peak_multiplier,
-            )
+            );
+            if args.compat
+                && !histv_lib::probe::is_compat_video(std::path::Path::new(&item.full_path))
+            {
+                encoder::encode_instead_of_copy(decision, &rc)
+            } else {
+                decision
+            }
         })
         .collect()
+}
+
+/// The dry-run line for files whose originals a re-encode would keep.
+fn kept_originals_line(files: usize, replace: bool, delete_source: bool) -> Option<String> {
+    let outcome = match (replace, delete_source, files) {
+        (_, _, 0) | (false, false, _) => return None,
+        (true, _, 1) => "replace mode does not convert it",
+        (true, _, _) => "replace mode does not convert them",
+        (false, true, 1) => "--delete-source keeps its original",
+        (false, true, _) => "--delete-source keeps their originals",
+    };
+    Some(format!(
+        "{files} file{} would lose Dolby Vision or HDR10+ if re-encoded: {outcome}",
+        if files == 1 { "" } else { "s" }
+    ))
 }
 
 /// Print the full dry-run plan: decision table, DV/HDR10+ warnings,
@@ -425,6 +471,7 @@ fn print_dry_run_plan(
     detected_encoders: &[EncoderInfo],
     video_encoder: &str,
     is_hw_encoder: bool,
+    vaapi_refused: bool,
     disk_info: Option<(u64, u64)>,
     is_tty: bool,
 ) {
@@ -605,6 +652,36 @@ fn print_dry_run_plan(
                 "  {yellow}{}WARNING:{reset} {} HDR10+ file{} will lose dynamic metadata (hdr10plus support not available)",
                 bold, hdr10plus_count, if hdr10plus_count == 1 { "" } else { "s" },
             );
+        }
+
+        let sdr = args.compat || args.no_hdr;
+        if hdr10plus_count > 0 && vaapi_refused && !sdr {
+            eprintln!(
+                "  {yellow}{}WARNING:{reset} {} HDR10+ file{} will lose dynamic metadata ({})",
+                bold,
+                hdr10plus_count,
+                if hdr10plus_count == 1 { "" } else { "s" },
+                encoder::VAAPI_OLD_FFMPEG,
+            );
+        }
+        let dovi_kept = caps.can_process_dovi && caps.can_package_dovi_mp4 && !args.no_hdr;
+        let losing = probed_items
+            .iter()
+            .zip(decisions.iter())
+            .filter(|(_, d)| !matches!(d, EncodeDecision::Copy))
+            .filter(|(item, _)| {
+                let dovi = item.probe.dovi_profile.is_some() && !dovi_kept;
+                let hdr10p = item.probe.has_hdr10plus
+                    && (sdr
+                        || !caps.can_process_hdr10plus
+                        || vaapi_refused
+                        || (item.probe.dovi_profile.is_some() && dovi_kept));
+                dovi || hdr10p
+            })
+            .count();
+        let replace = matches!(args.output_mode, cli::OutputMode::Replace);
+        if let Some(line) = kept_originals_line(losing, replace, args.delete_source) {
+            eprintln!("  {yellow}{}WARNING:{reset} {line}", bold);
         }
     }
 
@@ -1262,6 +1339,7 @@ mod tests {
     ) -> histv_lib::probe::ProbeResult {
         histv_lib::probe::ProbeResult {
             video_codec: codec.to_string(),
+            pix_fmt: "yuv420p".into(),
             video_bitrate_bps: bitrate_mbps * 1_000_000.0,
             video_bitrate_mbps: bitrate_mbps,
             duration_secs: duration,
@@ -1394,6 +1472,20 @@ mod tests {
             item.probe.dovi_profile = Some(profile);
             assert_eq!(hdr_type_label(&item), expected);
         }
+    }
+
+    #[test]
+    fn dry_run_says_which_originals_are_kept() {
+        assert_eq!(
+            kept_originals_line(2, true, false).as_deref(),
+            Some("2 files would lose Dolby Vision or HDR10+ if re-encoded: replace mode does not convert them")
+        );
+        assert_eq!(
+            kept_originals_line(1, false, true).as_deref(),
+            Some("1 file would lose Dolby Vision or HDR10+ if re-encoded: --delete-source keeps its original")
+        );
+        assert_eq!(kept_originals_line(2, false, false), None);
+        assert_eq!(kept_originals_line(0, true, true), None);
     }
 
     #[test]

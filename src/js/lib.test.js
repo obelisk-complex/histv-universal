@@ -7,6 +7,8 @@ const {
   computeTargetBitrateLabel,
   computeEstimatedSize,
   formatEstimatedSize,
+  statusLabel,
+  encoderSummaryText,
 } = require('./lib.js');
 
 // ── formatBytes ────────────────────────────────────────────────
@@ -97,6 +99,33 @@ describe('formatEta', () => {
 });
 
 // ── computeTargetBitrateLabel ──────────────────────────────────
+
+describe('Compatibility mode rows', () => {
+  const settings = {
+    compat: true, target: 4, peakMultiplier: 1.5, targetCodecFamily: 'h264',
+    rcMode: 'QP', qpI: 20, qpP: 22, crf: 20,
+  };
+  const row = (videoCodec, pixFmt, isHdr = false) => ({
+    videoCodec, pixFmt, isHdr, videoBitrateMbps: 3, sourceBytes: 1000, durationSecs: 8,
+  });
+
+  it('says what will be re-encoded', () => {
+    for (const item of [
+      row('hevc', 'yuv420p'), row('av1', 'yuv420p'), row('mpeg4', 'yuv420p'),
+      row('h264', 'yuv420p10le'), row('h264', 'yuv422p'), row('h264', 'yuv420p', true),
+    ]) {
+      const what = `${item.videoCodec} ${item.pixFmt} hdr ${item.isHdr}`;
+      assert.equal(computeTargetBitrateLabel(item, settings), 'CQP (20/22)', what);
+      assert.equal(computeEstimatedSize(item, settings).approx, true, what);
+    }
+  });
+
+  it('says Copy for 8-bit 4:2:0 H.264', () => {
+    for (const pixFmt of ['yuv420p', 'yuvj420p']) {
+      assert.equal(computeTargetBitrateLabel(row('h264', pixFmt), settings), 'Copy');
+    }
+  });
+});
 
 describe('computeTargetBitrateLabel', () => {
   const baseSettings = {
@@ -215,5 +244,169 @@ describe('formatEstimatedSize', () => {
     const item = { sourceBytes: 50000000, videoBitrateMbps: 0, videoCodec: 'hevc', durationSecs: 60 };
     const result = formatEstimatedSize(item, baseSettings);
     assert.ok(result.startsWith('~'));
+  });
+});
+
+// ── statusLabel ────────────────────────────────────────────────
+
+describe('statusLabel', () => {
+  it('spells out the two metadata statuses', () => {
+    assert.equal(statusLabel('NotConverted'), 'Not converted');
+    assert.equal(statusLabel('MetadataLost'), 'Metadata lost');
+    assert.equal(statusLabel('OriginalKept'), 'Original kept');
+    assert.equal(statusLabel('UnverifiedExists'), 'Not re-encoded');
+  });
+
+  it('leaves other statuses as they are', () => {
+    assert.equal(statusLabel('Done'), 'Done');
+    assert.equal(statusLabel(undefined), 'Pending');
+  });
+});
+
+// ── Rows the stylesheet hides ──────────────────────────────────
+// `.hidden` is `display: none !important`, so an inline display cannot show
+// such a row. These run app.js's own functions against stand-in elements.
+
+describe('rows that start hidden', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const app = fs.readFileSync(path.join(__dirname, 'app.js'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+
+  // An element as index.html declares it.
+  function element(id) {
+    const tag = html.match(new RegExp(`<[^>]*\\bid="${id}"[^>]*>`))[0];
+    const classes = new Set((tag.match(/class="([^"]*)"/)?.[1] ?? '').split(' '));
+    const el = {
+      style: { display: '' },
+      classList: {
+        toggle(name, on) {
+          if (on) classes.add(name);
+          else classes.delete(name);
+        },
+      },
+    };
+    el.shown = () => !classes.has('hidden') && el.style.display !== 'none';
+    return el;
+  }
+
+  // The source of a function declared in app.js.
+  function source(name) {
+    const from = app.indexOf(`    function ${name}(`);
+    return app.slice(from, app.indexOf('\n    }\n', from) + 6);
+  }
+
+  function load(name, scope) {
+    return new Function(...Object.keys(scope), `${source(name)}; return ${name};`)(
+      ...Object.values(scope),
+    );
+  }
+
+  it('shows the CRF value in CRF mode only', () => {
+    const rowQp = element('row-qp');
+    const rowCrf = element('row-crf');
+    const rcToggle = { querySelectorAll: () => [] };
+    const set = load('setRateControlMode', { rcToggle, rowQp, rowCrf });
+    for (const [mode, qp, crf] of [['CRF', false, true], ['QP', true, false], ['CRF', false, true]]) {
+      set(mode);
+      assert.deepEqual([rowQp.shown(), rowCrf.shown()], [qp, crf], mode);
+    }
+  });
+
+  it('shows the custom command and countdown for the actions that use them', () => {
+    const rowCustomCmd = element('row-custom-command');
+    const rowCountdown = element('row-countdown');
+    const selPostAction = { value: 'None' };
+    const toggle = load('toggleCustomCommand', { selPostAction, rowCustomCmd, rowCountdown });
+    for (const [value, command, countdown] of [
+      ['Shutdown', false, true],
+      ['Custom Command', true, true],
+      ['None', false, false],
+    ]) {
+      selPostAction.value = value;
+      toggle();
+      assert.deepEqual([rowCustomCmd.shown(), rowCountdown.shown()], [command, countdown], value);
+    }
+  });
+
+  it('are never shown by setting an inline display', () => {
+    const ids = [...html.matchAll(/<[^>]*class="[^"]*\bhidden\b[^"]*"[^>]*>/g)]
+      .map((m) => m[0].match(/\bid="([^"]+)"/)?.[1])
+      .filter(Boolean);
+    assert.ok(ids.includes('row-crf'));
+    for (const id of ids) {
+      const name = app.match(new RegExp(`const (\\w+)\\s*=\\s*\\$\\('#${id}'\\)`))?.[1];
+      if (name) assert.doesNotMatch(app, new RegExp(`\\b${name}\\.style\\.display`), id);
+    }
+  });
+});
+
+// ── encoderSummaryText ─────────────────────────────────────────
+
+describe('encoderSummaryText', () => {
+  const encoders = [
+    { name: 'h264_vaapi', codecFamily: 'h264', isHardware: true },
+    { name: 'libx264', codecFamily: 'h264', isHardware: false },
+    { name: 'hevc_vaapi', codecFamily: 'hevc', isHardware: true },
+    { name: 'libsvtav1', codecFamily: 'av1', isHardware: false },
+  ];
+  const files = (...codecs) => codecs.map(videoCodec => ({ videoCodec }));
+  const preserve = { compat: false, preserveAv1: true, precision: false };
+
+  it('names no AV1 encoder when no queued file is AV1', () => {
+    assert.equal(encoderSummaryText(files('h264'), preserve, encoders),
+      'Encoder: h264_vaapi (HW) - H.264');
+    assert.equal(encoderSummaryText(files('mpeg2video'), preserve, encoders),
+      'Encoder: hevc_vaapi (HW) - HEVC');
+    assert.equal(encoderSummaryText([], preserve, encoders),
+      'Encoder: hevc_vaapi (HW) - HEVC');
+  });
+
+  it('names every encoder the queue will use', () => {
+    assert.equal(encoderSummaryText(files('hevc', 'h264', 'av1', 'h264'), preserve, encoders),
+      'Encoder: h264_vaapi (HW) - H.264, hevc_vaapi (HW) - HEVC, libsvtav1 (SW) - AV1');
+  });
+
+  it('names H.264 alone in compatibility mode, and software with precision', () => {
+    assert.equal(encoderSummaryText(files('av1', 'hevc'), { compat: true }, encoders),
+      'Encoder: h264_vaapi (HW) - H.264');
+    assert.equal(encoderSummaryText(files('h264'), { precision: true }, encoders),
+      'Encoder: libx264 (SW) - H.264');
+  });
+});
+
+// ── Post-batch custom command ──────────────────────────────────
+
+describe('post-batch custom command', () => {
+  const app = require('node:fs').readFileSync(require('node:path').join(__dirname, 'app.js'), 'utf8');
+
+  it('leaves Cancel usable while the command runs', async () => {
+    const from = app.indexOf('    async function executePostAction(');
+    const source = app.slice(from, app.indexOf('\n    }\n', from) + 6);
+    const seen = [];
+    const run = new Function('invoke', 'txtCustomCmd', 'appendLog', 'updateBatchButtons', `
+      let customCommandRunning = false;
+      const state = () => customCommandRunning;
+      ${source}; return [executePostAction, state];`);
+    let state;
+    const [execute, running] = run(async () => seen.push(state()), { value: 'x' }, () => {}, () => {});
+    state = running;
+    await execute('Custom Command');
+    assert.deepEqual([...seen, running()], [true, false]);
+  });
+
+  it('sends the typed command, and nothing else, to the backend', async () => {
+    const from = app.indexOf('    async function executePostAction(');
+    const source = app.slice(from, app.indexOf('\n    }\n', from) + 6);
+    const calls = [];
+    const names = ['invoke', 'txtCustomCmd', 'appendLog', 'updateBatchButtons'];
+    const run = new Function(...names, `${source}; return executePostAction;`)(
+      async (...args) => calls.push(args),
+      { value: 'notify-send "$(date)"' },
+      () => {},
+      () => {},
+    );
+    await run('Custom Command');
+    assert.deepEqual(calls, [['run_custom_command', { command: 'notify-send "$(date)"' }]]);
   });
 });

@@ -1,3 +1,5 @@
+pub mod completeness;
+pub mod covers;
 pub mod disk_monitor;
 #[cfg(feature = "dovi")]
 pub mod dovi_pipeline;
@@ -9,10 +11,13 @@ pub mod ffmpeg;
 pub mod hdr10plus_pipeline;
 pub mod hevc_utils;
 pub mod mkv_tags;
+pub mod output_install;
 pub mod probe;
 pub mod queue;
 pub mod remote;
 pub mod staging;
+pub mod subtitles;
+pub mod suspend;
 pub mod webp_decode;
 
 #[cfg(test)]
@@ -54,6 +59,12 @@ pub struct AppState {
     pub ffmpeg_missing: AtomicBool,
     #[cfg(feature = "custom-protocol")]
     pub themes: RwLock<Vec<Theme>>,
+    /// The running batch, to stop it when the app closes.
+    #[cfg(feature = "custom-protocol")]
+    pub batch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Stops the running post-batch command.
+    #[cfg(feature = "custom-protocol")]
+    pub command_cancel: tokio::sync::Notify,
 }
 
 // ── Tauri commands ──────────────────────────────────────────────
@@ -387,9 +398,9 @@ mod gui_commands {
             if index < q.len() {
                 match &result {
                     Ok(pr) => {
-                        // Lightweight MKV tag repair: fix stale statistics
-                        // so the queue shows the real bitrate from import.
-                        let repair = crate::mkv_tags::repair_after_probe(
+                        // Stale MKV statistics tags: show the real bitrate
+                        // from import, without writing into the source.
+                        let repair = crate::mkv_tags::corrected_bitrate(
                             &file_path,
                             pr.duration_secs,
                             &pr.audio_streams,
@@ -445,7 +456,7 @@ mod gui_commands {
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
             sink.log(&format!("[repair] ({}/{}) {}", i + 1, total, fname));
 
-            match crate::mkv_tags::repair_file_tags(path, &sink).await {
+            match crate::mkv_tags::repair_file_tags(path, false, &sink).await {
                 Ok((n, bps)) if n > 0 => {
                     let mbps = bps as f64 / 1_000_000.0;
                     sink.log(&format!(
@@ -514,7 +525,7 @@ mod gui_commands {
             let fname = path.file_name().unwrap_or_default().to_string_lossy();
             sink.log(&format!("[deep-repair] ({}/{}) {}", i + 1, total, fname));
 
-            match crate::mkv_tags::deep_repair(path, &sink).await {
+            match crate::mkv_tags::deep_repair(path, false, &sink).await {
                 Ok((n, bps)) if n > 0 => {
                     let mbps = bps as f64 / 1_000_000.0;
                     sink.log(&format!(
@@ -560,9 +571,22 @@ mod gui_commands {
     #[tauri::command]
     pub async fn preflight_check(
         state: tauri::State<'_, Arc<AppState>>,
+        settings: encoder::BatchRequest,
     ) -> Result<Vec<encoder::PreflightWarning>, String> {
+        let settings = settings.into_batch_settings();
         let q = state.queue.read().await;
-        Ok(encoder::preflight_scan(&q))
+        let out = encoder::OutputRange {
+            compat: settings.compatibility_mode,
+            preserve_hdr: settings.pix_fmt == "p010le",
+        };
+        let mut warnings = encoder::preflight_scan(&q);
+        {
+            let detected = state.detected_video_encoders.read().await;
+            let name = encoder::resolve_file_settings("hevc", "mkv", &settings, &detected);
+            encoder::mark_vaapi_hdr10plus(&mut warnings, &q, out, &name.encoder_name).await;
+        }
+        encoder::mark_kept_originals(&mut warnings, &q, out, &settings);
+        Ok(warnings)
     }
 
     #[tauri::command]
@@ -679,8 +703,8 @@ mod gui_commands {
             index_map: index_map.clone(),
         });
 
-        tokio::spawn(async move {
-            let (done, failed, skipped, _was_cancelled) = encoder::run_encode_loop(
+        let task = tokio::spawn(async move {
+            let (done, failed, skipped, was_cancelled) = encoder::run_encode_loop(
                 mapping_sink.as_ref(),
                 batch_ctrl.as_ref(),
                 &mut pending_items,
@@ -714,7 +738,8 @@ mod gui_commands {
                 ));
             }
 
-            if post_action != "None" {
+            let cancelled = was_cancelled || batch_ctrl.should_cancel_all();
+            if encoder::post_batch_wanted(&post_action, cancelled) {
                 mapping_sink.post_batch(&post_action, post_countdown);
             }
 
@@ -724,6 +749,9 @@ mod gui_commands {
                 b.running = false;
             }
         });
+        if let Ok(mut slot) = state_arc.batch_task.lock() {
+            *slot = Some(task);
+        }
 
         Ok(())
     }
@@ -778,6 +806,25 @@ mod gui_commands {
     #[tauri::command]
     pub async fn execute_post_batch_action(action: String) -> Result<(), String> {
         encoder::execute_post_action(&action).await
+    }
+
+    #[tauri::command]
+    pub async fn run_custom_command(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, Arc<AppState>>,
+        command: String,
+    ) -> Result<(), String> {
+        let sink = tauri_sink::TauriSink::new(app);
+        encoder::run_custom_command(&command, &sink, &state.command_cancel).await;
+        Ok(())
+    }
+
+    #[tauri::command]
+    pub async fn cancel_custom_command(
+        state: tauri::State<'_, Arc<AppState>>,
+    ) -> Result<(), String> {
+        state.command_cancel.notify_waiters();
+        Ok(())
     }
 
     #[tauri::command]
@@ -882,7 +929,10 @@ pub fn run() {
         encoder_detection_done: AtomicBool::new(false),
         ffmpeg_missing: AtomicBool::new(false),
         themes: RwLock::new(Vec::new()),
+        batch_task: std::sync::Mutex::new(None),
+        command_cancel: tokio::sync::Notify::new(),
     });
+    let state_for_exit = app_state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -921,6 +971,8 @@ pub fn run() {
             respond_overwrite,
             respond_fallback,
             execute_post_batch_action,
+            run_custom_command,
+            cancel_custom_command,
             check_ffmpeg_available,
             get_ffmpeg_dir,
             download_ffmpeg,
@@ -992,8 +1044,31 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(move |_, event| {
+            // Closing the window or quitting must not leave ffmpeg running.
+            if let tauri::RunEvent::Exit = event {
+                stop_running_batch(&state_for_exit);
+            }
+        });
+}
+
+#[cfg(feature = "custom-protocol")]
+fn stop_running_batch(state: &AppState) {
+    let Some(task) = state.batch_task.lock().ok().and_then(|mut t| t.take()) else {
+        return;
+    };
+    tauri::async_runtime::block_on(async {
+        // Releases a batch waiting on an overwrite or fallback prompt.
+        state.batch.lock().await.cancel_all = true;
+        // A step that cannot be interrupted must not keep the app open.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            encoder::stop_batch(task),
+        )
+        .await;
+    });
 }
 
 // Note: Window close confirmation during a batch (§16.4) is handled in the

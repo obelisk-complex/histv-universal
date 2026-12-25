@@ -54,16 +54,18 @@ impl StagingContext {
     /// use as ffmpeg's input. Returns `None` if staging fails (caller
     /// should fall back to in-place encoding).
     ///
-    /// Uses `tokio::fs::copy` so the Tokio runtime worker thread is not
-    /// blocked during large file copies on slow storage.
+    /// Copies without blocking the Tokio runtime worker thread during large
+    /// files on slow storage.
     pub async fn stage_file(
         source_path: &Path,
         staging_dir: &Path,
         queue_index: usize,
         sink: &dyn EventSink,
     ) -> Option<Self> {
-        // Ensure staging directory exists
-        if let Err(e) = tokio::fs::create_dir_all(staging_dir).await {
+        // A folder of this file's own, so no other wave or HISTV process
+        // writes over the copy.
+        let item_dir = staging_dir.join(crate::output_install::unique_name("histv-in"));
+        if let Err(e) = tokio::fs::create_dir_all(&item_dir).await {
             sink.log(&format!(
                 "  WARNING: Could not create staging directory '{}': {e} - encoding in-place",
                 staging_dir.display()
@@ -94,7 +96,7 @@ impl StagingContext {
             .unwrap_or_default()
             .to_string_lossy();
         let staged_name = format!("{}_{}", queue_index, file_name);
-        let staged_path = staging_dir.join(staged_name);
+        let staged_path = item_dir.join(staged_name);
 
         // Copy the file using async I/O to avoid blocking the runtime
         let size_str = crate::disk_monitor::format_bytes(source_size);
@@ -105,24 +107,37 @@ impl StagingContext {
         ));
 
         let start = std::time::Instant::now();
-        match tokio::fs::copy(source_path, &staged_path).await {
-            Ok(_) => {
+        // Made before the copy: if this is dropped part way, or the copy
+        // fails, it removes what was written.
+        let staged = Self {
+            staged_path,
+            created: true,
+        };
+        match crate::output_install::copy_cancellable(source_path, &staged.staged_path).await {
+            Ok(()) => {
                 let elapsed = start.elapsed().as_secs();
                 sink.log(&format!("  Staged in {}s", elapsed));
-                Some(Self {
-                    staged_path,
-                    created: true,
-                })
+                Some(staged)
             }
             Err(e) => {
                 sink.log(&format!(
                     "  WARNING: Staging failed: {e} - encoding in-place"
                 ));
-                // Clean up partial copy
-                let _ = tokio::fs::remove_file(&staged_path).await;
                 None
             }
         }
+    }
+
+    fn remove(&mut self) {
+        let _ = std::fs::remove_file(&self.staged_path);
+        // Removes the per-file folder only, never the staging directory.
+        if let Some(dir) = self.staged_path.parent() {
+            let own = dir.file_name().and_then(|n| n.to_str());
+            if own.is_some_and(|n| n.starts_with("histv-in-")) {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+        self.created = false;
     }
 
     /// Return the path to the staged local copy (for use as ffmpeg input).
@@ -133,8 +148,7 @@ impl StagingContext {
     /// Explicitly clean up the staged file and log the action.
     pub fn cleanup(&mut self, sink: &dyn EventSink) {
         if self.created {
-            let _ = std::fs::remove_file(&self.staged_path);
-            self.created = false;
+            self.remove();
             sink.log("  Cleaned up staged input");
         }
     }
@@ -145,8 +159,7 @@ impl StagingContext {
 impl Drop for StagingContext {
     fn drop(&mut self) {
         if self.created {
-            let _ = std::fs::remove_file(&self.staged_path);
-            self.created = false;
+            self.remove();
         }
     }
 }

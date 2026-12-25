@@ -599,8 +599,17 @@ pub async fn transcode_animated_webp(
     let total_frames = frames.len();
     let mut decoded_count: u32 = 0;
     let mut was_cancelled = false;
+    let mut damaged: Option<String> = None;
 
     for (i, frame) in frames.iter().enumerate() {
+        // Unread and unfed, both ffmpeg processes stall on their pipes.
+        while batch_control.is_paused()
+            && !batch_control.should_cancel_current()
+            && !batch_control.should_cancel_all()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+
         // Check for cancellation
         if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
             was_cancelled = true;
@@ -634,6 +643,7 @@ pub async fn transcode_animated_webp(
             }
             if read_so_far < expected_size {
                 // Pad with zeros if the decoder produced fewer bytes than expected
+                damaged.get_or_insert_with(|| format!("frame {} could not be decoded", i + 1));
                 buf.truncate(read_so_far);
                 buf.resize(expected_size, 0);
             }
@@ -717,6 +727,10 @@ pub async fn transcode_animated_webp(
         exit_code,
         was_cancelled,
         frame_count: decoded_count as u64,
+        damaged: damaged.or_else(|| {
+            (decoded_count as usize != total_frames)
+                .then(|| format!("{decoded_count} of {total_frames} frames decoded"))
+        }),
     })
 }
 
@@ -725,6 +739,8 @@ pub struct TranscodeResult {
     pub exit_code: i32,
     pub was_cancelled: bool,
     pub frame_count: u64,
+    /// Why the output lacks some of the source, if it does.
+    pub damaged: Option<String>,
 }
 
 #[cfg(test)]

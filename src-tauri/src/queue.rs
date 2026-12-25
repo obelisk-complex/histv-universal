@@ -21,6 +21,17 @@ pub enum QueueItemStatus {
     Failed,
     Skipped,
     Cancelled,
+    /// Replace mode: the output would not keep the source's Dolby Vision or
+    /// HDR10+ metadata, so nothing was replaced.
+    NotConverted,
+    /// The output was written without all of the source's Dolby Vision or
+    /// HDR10+ metadata. The source is kept.
+    MetadataLost,
+    /// The output could not be shown to carry all of the source, so the
+    /// source is kept and the output saved beside it or elsewhere.
+    OriginalKept,
+    /// Not encoded: an earlier run left an unverified output for it.
+    UnverifiedExists,
 }
 
 impl std::fmt::Display for QueueItemStatus {
@@ -33,6 +44,10 @@ impl std::fmt::Display for QueueItemStatus {
             Self::Failed => write!(f, "Failed"),
             Self::Skipped => write!(f, "Skipped"),
             Self::Cancelled => write!(f, "Cancelled"),
+            Self::NotConverted => write!(f, "NotConverted"),
+            Self::MetadataLost => write!(f, "MetadataLost"),
+            Self::OriginalKept => write!(f, "OriginalKept"),
+            Self::UnverifiedExists => write!(f, "UnverifiedExists"),
         }
     }
 }
@@ -85,6 +100,14 @@ pub struct AddResult {
 /// instead of allocating a lowercase String per path.
 fn is_supported_extension(path: &str) -> bool {
     let p = Path::new(path);
+    // An unfinished output left behind, or one that could not be verified,
+    // is not a video to encode.
+    if p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy();
+        crate::output_install::is_staged_name(&n) || crate::output_install::is_unverified_name(&n)
+    }) {
+        return false;
+    }
     if let Some(ext) = p.extension() {
         let ext_os = ext.to_string_lossy();
         SUPPORTED_EXTENSIONS
@@ -95,22 +118,87 @@ fn is_supported_extension(path: &str) -> bool {
     }
 }
 
+/// Stems of the video files directly in `dir`.
+fn video_stems(dir: &Path) -> HashSet<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_supported_extension(&p.to_string_lossy()))
+        .filter_map(|p| p.file_stem().map(|s| s.to_os_string()))
+        .collect()
+}
+
+/// Whether a folder's name is that of Beside mode's `output` folder.
+fn is_output_folder_name(name: &std::ffi::OsStr, ignore_case: bool) -> bool {
+    name == "output" || (ignore_case && name.eq_ignore_ascii_case("output"))
+}
+
+/// Windows and macOS filesystems ignore case by default, so Beside mode
+/// writes into an existing `Output` folder.
+const FOLDER_NAMES_IGNORE_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+/// Earlier encodes a folder walk leaves out. Naming the folder or the file
+/// still queues it.
+#[derive(Clone, Copy)]
+pub enum WalkSkip<'a> {
+    Nothing,
+    /// Folder mode: the run's output folder, when it is named `output`.
+    Folder(&'a Path),
+    /// Beside mode: any `output` subfolder.
+    BesideEncodes,
+}
+
+impl WalkSkip<'_> {
+    /// Stems that mark a file in the walked folder `dir` as an earlier encode:
+    /// those of the videos directly above this run's own output location.
+    fn earlier_stems(self, dir: &Path) -> HashSet<std::ffi::OsString> {
+        let own_output = dir
+            .file_name()
+            .is_some_and(|n| is_output_folder_name(n, FOLDER_NAMES_IGNORE_CASE))
+            && match self {
+                Self::Nothing => false,
+                Self::Folder(out) => {
+                    std::fs::canonicalize(dir).ok() == std::fs::canonicalize(out).ok()
+                }
+                Self::BesideEncodes => true,
+            };
+        match dir.parent() {
+            Some(parent) if own_output => video_stems(parent),
+            _ => HashSet::new(),
+        }
+    }
+}
+
 /// Iteratively collect supported files from a list of paths (files and folders).
 /// Uses a VecDeque work queue instead of recursive allocation (#13).
-fn collect_files(paths: &[String]) -> Vec<String> {
+fn collect_files(
+    paths: &[String],
+    skip: WalkSkip,
+    excluded: &mut Vec<std::path::PathBuf>,
+) -> Vec<String> {
     let mut result = Vec::new();
-    let mut work: VecDeque<std::path::PathBuf> =
-        paths.iter().map(std::path::PathBuf::from).collect();
+    // Each path, and whether the walk found it (rather than the caller).
+    let mut work: VecDeque<(std::path::PathBuf, bool)> = paths
+        .iter()
+        .map(|p| (std::path::PathBuf::from(p), false))
+        .collect();
 
-    while let Some(path) = work.pop_front() {
+    while let Some((path, walked)) = work.pop_front() {
         if path.is_dir() {
+            let source_stems = if walked {
+                skip.earlier_stems(&path)
+            } else {
+                HashSet::new()
+            };
             if let Ok(entries) = std::fs::read_dir(&path) {
                 for entry in entries.flatten() {
                     // Use entry.file_type() which avoids an extra stat() on
                     // most platforms - critical on network mounts where each
                     // stat is a round-trip.
                     match entry.file_type() {
-                        Ok(ft) if ft.is_dir() => work.push_back(entry.path()),
+                        Ok(ft) if ft.is_dir() => work.push_back((entry.path(), true)),
                         Ok(ft) if ft.is_file() => {
                             let p = entry.path();
                             // Reject non-UTF-8 paths on Unix rather than
@@ -121,7 +209,11 @@ fn collect_files(paths: &[String]) -> Vec<String> {
                             }
                             let path_str = p.to_string_lossy().to_string();
                             if is_supported_extension(&path_str) {
-                                result.push(path_str);
+                                if p.file_stem().is_some_and(|s| source_stems.contains(s)) {
+                                    excluded.push(p);
+                                } else {
+                                    result.push(path_str);
+                                }
                             }
                         }
                         _ => {}
@@ -148,7 +240,17 @@ fn collect_files(paths: &[String]) -> Vec<String> {
 /// Returns an AddResult with the starting index and count of added items,
 /// so the frontend can probe by index range without path lookups (#1, #2).
 pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddResult {
-    let files = collect_files(paths);
+    add_paths_to_queue_excluding(queue, paths, WalkSkip::Nothing).0
+}
+
+/// `add_paths_to_queue` with `skip`. Also returns the files left out.
+pub fn add_paths_to_queue_excluding(
+    queue: &mut Vec<QueueItem>,
+    paths: &[String],
+    skip: WalkSkip,
+) -> (AddResult, Vec<std::path::PathBuf>) {
+    let mut excluded = Vec::new();
+    let files = collect_files(paths, skip, &mut excluded);
 
     // Build a HashSet of existing paths for O(1) dedup lookups (#1)
     let existing: HashSet<String> = queue.iter().map(|item| item.full_path.clone()).collect();
@@ -184,10 +286,11 @@ pub fn add_paths_to_queue(queue: &mut Vec<QueueItem>, paths: &[String]) -> AddRe
         queue.push(item);
     }
 
-    AddResult {
+    let added = AddResult {
         start_index,
         count: queue.len() - start_index,
-    }
+    };
+    (added, excluded)
 }
 
 /// Remove queue items by indices (#12 - sort in place via mutable slice).
@@ -215,7 +318,11 @@ pub fn requeue_items(queue: &mut [QueueItem], indices: &[usize]) {
                 QueueItemStatus::Done
                 | QueueItemStatus::Failed
                 | QueueItemStatus::Skipped
-                | QueueItemStatus::Cancelled => {
+                | QueueItemStatus::Cancelled
+                | QueueItemStatus::NotConverted
+                | QueueItemStatus::MetadataLost
+                | QueueItemStatus::OriginalKept
+                | QueueItemStatus::UnverifiedExists => {
                     queue[idx].status = QueueItemStatus::Pending;
                 }
                 _ => {}
@@ -231,7 +338,11 @@ pub fn requeue_all(queue: &mut [QueueItem]) {
             QueueItemStatus::Done
             | QueueItemStatus::Failed
             | QueueItemStatus::Skipped
-            | QueueItemStatus::Cancelled => {
+            | QueueItemStatus::Cancelled
+            | QueueItemStatus::NotConverted
+            | QueueItemStatus::MetadataLost
+            | QueueItemStatus::OriginalKept
+            | QueueItemStatus::UnverifiedExists => {
                 item.status = QueueItemStatus::Pending;
             }
             _ => {}
@@ -261,6 +372,14 @@ pub fn move_item(queue: &mut Vec<QueueItem>, from: usize, to: usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn output_folder_name_ignores_case_only_where_the_filesystem_does() {
+        let is = |n: &str, ignore| is_output_folder_name(n.as_ref(), ignore);
+        assert!(is("Output", true) && is("OUTPUT", true) && is("output", true));
+        assert!(is("output", false) && !is("Output", false));
+        assert!(!is("outputs", true));
+    }
+
     fn make_item(name: &str, status: QueueItemStatus) -> QueueItem {
         QueueItem {
             full_path: format!("/tmp/{name}"),
@@ -270,6 +389,29 @@ mod tests {
             source_bytes: 0,
             probe: ProbeResult::default(),
         }
+    }
+
+    #[test]
+    fn staging_files_are_never_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        // This version's names, its DV and HDR10+ steps', and 2.6.0's.
+        let staged = [
+            "a.histv-tmp-0123456789abcdef-1-0.mkv",
+            "a.histv-tmp-0123456789abcdef-1-0.histv-dv.mp4",
+            "a.histv-tmp.mkv",
+        ];
+        for name in staged.iter().chain(&["a.mkv"]) {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let mut queue = Vec::new();
+        let folder = dir.path().to_string_lossy().into_owned();
+        add_paths_to_queue(&mut queue, &[folder]);
+        for name in staged {
+            let file = dir.path().join(name).to_string_lossy().into_owned();
+            add_paths_to_queue(&mut queue, &[file]);
+        }
+        let names: Vec<&str> = queue.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(names, ["a.mkv"]);
     }
 
     #[test]

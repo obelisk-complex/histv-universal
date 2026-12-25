@@ -16,7 +16,6 @@ use std::path::PathBuf;
 #[command(name = "histv-cli", version, about, long_about = None)]
 pub struct CliArgs {
     /// Files and/or folders to encode
-    #[arg(trailing_var_arg = true)]
     pub inputs: Vec<PathBuf>,
 
     // ── Input ──────────────────────────────────────────────────
@@ -152,7 +151,9 @@ pub struct CliArgs {
     pub delete_source: bool,
 
     // ── Behaviour ──────────────────────────────────────────────
-    /// Probe all files and print the encoding plan, then exit
+    /// Probe all files and print the encoding plan, then exit. With
+    /// --repair-tags or --deep-repair, list what would be repaired.
+    /// Source files are not modified.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
 
@@ -497,6 +498,32 @@ mod tests {
     /// clap-derived one) without ambiguity.
     fn parse<T: std::str::FromStr>(s: &str) -> Result<T, T::Err> {
         s.parse()
+    }
+
+    // ── Argument order ───────────────────────────────────────────
+
+    #[test]
+    fn flags_after_an_input_are_still_flags() {
+        let args = CliArgs::parse_from([
+            "histv-cli",
+            "a.mkv",
+            "--compat",
+            "--dry-run",
+            "-o",
+            "out",
+            "b.mkv",
+        ]);
+        assert!(args.dry_run, "--dry-run after a file must not encode");
+        assert!(args.compat);
+        assert_eq!(args.output, PathBuf::from("out"));
+        assert_eq!(args.inputs, [PathBuf::from("a.mkv"), "b.mkv".into()]);
+    }
+
+    #[test]
+    fn double_dash_passes_a_leading_dash_file_name() {
+        let args = CliArgs::parse_from(["histv-cli", "--dry-run", "--", "-a.mkv"]);
+        assert!(args.dry_run);
+        assert_eq!(args.inputs, [PathBuf::from("-a.mkv")]);
     }
 
     // ── CodecFamily ──────────────────────────────────────────────

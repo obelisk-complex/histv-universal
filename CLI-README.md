@@ -71,6 +71,8 @@ The target codec is resolved per-file from the source:
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
 | With `--compat` | H.264 (all sources) |
 
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
+
 Then the encoding decision:
 
 | Situation | What happens |
@@ -92,6 +94,13 @@ When `--hdr` is active (the default for HDR sources), the CLI automatically pres
 | HDR10+ | None | Full dynamic metadata preservation. |
 | DV without MP4Box | None | Falls back to HDR10 base layer. Warning logged. |
 | HDR10 / HLG | None | Preserved as-is. |
+
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, HDR10+ on a Dolby Vision file or with H.264 or AV1 output, HDR10+ with VAAPI and ffmpeg older than 7, and conversion to SDR. A step also fails if its output changes the timing or lacks an audio or subtitle track; Dolby Vision is currently kept only for files with a single AAC track (or no sound) and no subtitles. A Dolby Vision profile 5 stream copy into MP4 is treated the same way, because its MP4 sample entry is not kept.
+
+- `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed.
+- `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
+
+Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output or a missing track, the original is kept, the file is shown as `Original kept`, and it counts as failed.
 
 The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
 
@@ -147,7 +156,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--output-mode <MODE>` | `folder` | `folder` (use --output), `beside` (subfolder next to each input), `replace` (swap the original) |
 | `--container <FMT>` | `auto` | `auto` (preserve source: MKV/MP4/MOV kept, others become MKV), `mkv`, `mp4` |
 | `--overwrite <POLICY>` | `ask` | What to do when output already exists: `ask`, `yes`, `skip` |
-| `--delete-source` | | Delete the original after a successful encode |
+| `--delete-source` | | Delete the original after a successful encode, except where [Dolby Vision or HDR10+ metadata was lost](#dolby-vision-and-hdr10) |
 
 </details>
 
@@ -167,7 +176,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dry-run` | | Show the plan without encoding anything |
+| `--dry-run` | | Show the plan without encoding anything. With `--repair-tags` or `--deep-repair`, list what would be repaired without writing |
 | `--repair-tags` | | Fix stale MKV stream statistics tags on the input files, then exit. No encoding. |
 | `--deep-repair` | | Like `--repair-tags` but scans every packet for exact byte and frame counts. Slower, more accurate. |
 | `--fallback <POLICY>` | `ask` | If GPU encoding fails: `ask`, `yes` (auto-retry with software), `no` |
