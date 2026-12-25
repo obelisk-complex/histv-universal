@@ -1611,3 +1611,71 @@ fn a_source_that_changes_partway_and_loses_nothing_is_still_replaced() {
         assert_eq!(item.status, QueueItemStatus::Done, "{encoder} {log}");
     }
 }
+
+/// Six seconds of film starting at `offset`, with text subtitles timed from
+/// zero.
+fn late_start(path: &Path, offset: &str, cues: &str) {
+    let film = path.with_file_name("film.mp4");
+    plain(&film);
+    let srt = path.with_file_name("cues.srt");
+    std::fs::write(&srt, cues).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-itsoffset", offset, "-i"])
+        .arg(&film)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s"])
+        .arg(if path.extension().unwrap() == "mp4" {
+            "mov_text"
+        } else {
+            "srt"
+        })
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(film).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+/// ffmpeg writes such a cue at a negative time and stretches the lines after
+/// it.
+#[test]
+fn a_cue_before_a_late_starting_mp4_film_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let later = "2\n00:00:05,000 --> 00:00:06,000\nINFILM\n\n";
+    for (offset, first) in [
+        ("10", "1\n00:00:03,000 --> 00:00:04,000\nEARLY\n\n"),
+        ("2", "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n"),
+        ("2", "1\n00:00:01,000 --> 00:00:04,000\nSTRADDLE\n\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("l.mp4");
+        let cues = if offset == "10" {
+            format!("{first}2\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n")
+        } else {
+            format!("{first}{later}")
+        };
+        late_start(&src, offset, &cues);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "Original kept: ");
+    }
+}
+
+#[test]
+fn a_late_starting_film_whose_cues_survive_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    let early = "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n";
+    let inside = "1\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n";
+    for (name, offset, cues) in [("in.mp4", "10", inside), ("early.mkv", "2", early)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        late_start(&src, offset, cues);
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+    }
+}
