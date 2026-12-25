@@ -1355,6 +1355,7 @@ fn picture_subtitles_left_out_of_mp4_keep_the_original_and_the_text_lines() {
 #[test]
 fn a_forced_av1_encoder_writes_mp4() {
     if !setup() || !common::has_encoder("libsvtav1") {
+        common::skipped("no ffmpeg with libsvtav1");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
