@@ -102,7 +102,7 @@ Unless `--no-hdr` is given, the CLI keeps Dolby Vision and HDR10+ metadata throu
 | HDR10+, H.264 or AV1 output | None | Static HDR10 only. |
 | HDR10 / HLG | None | Preserved as-is. |
 
-A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, an encoder or codec that cannot carry the metadata, and `--no-hdr` or `--compat`. A stream copy keeps the metadata and is not affected.
+A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, an encoder or codec that cannot carry the metadata, and `--no-hdr` or `--compat`. A Dolby Vision or HDR10+ step also fails if the packaged output changes the picture or sound timing or lacks an audio or subtitle track, or if the picture count does not match the HDR10+ metadata. A variable frame rate source cannot be kept by HDR10+ injection or MP4Box packaging for this reason. A stream copy keeps the metadata and is not affected.
 
 - `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed (exit code 1).
 - `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.

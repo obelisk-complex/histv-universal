@@ -478,6 +478,101 @@ pub fn display_index(order: Option<&[usize]>, decode_index: usize) -> usize {
         .unwrap_or(decode_index)
 }
 
+// ── Remux check ──────────────────────────────────────────────────
+
+/// How far a picture may move against the encode, in seconds. Covers the
+/// millisecond rounding of Matroska timestamps.
+const TIMING_TOLERANCE: f64 = 0.02;
+
+/// How far the sound may move against the picture. Covers the AAC priming
+/// an ADTS file drops, and is below what a viewer notices.
+const SYNC_TOLERANCE: f64 = 0.05;
+
+/// The kind of every audio and subtitle stream, in order of kind.
+async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
+    let out = crate::ffmpeg::ffprobe_command()
+        .args(["-v", "error", "-show_entries", "stream=codec_type"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("Could not check the tracks: {e}"))?;
+    if !out.status.success() {
+        return Err("Could not check the tracks: ffprobe failed".to_string());
+    }
+    let mut kinds: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim_end_matches(',').to_string())
+        .filter(|k| k == "audio" || k == "subtitle")
+        .collect();
+    kinds.sort();
+    Ok(kinds)
+}
+
+/// Presentation times of one stream, in order. Empty when there is none.
+async fn packet_times(path: &Path, stream: &str) -> Result<Vec<f64>, String> {
+    let out = crate::ffmpeg::ffprobe_command()
+        .args(["-v", "error", "-select_streams", stream])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| format!("Could not check the timing: {e}"))?;
+    if !out.status.success() {
+        return Err("Could not check the timing: ffprobe failed".to_string());
+    }
+    let mut times: Vec<f64> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    Ok(times)
+}
+
+/// Pictures in the first video stream.
+pub async fn picture_count(path: &Path) -> Result<usize, String> {
+    Ok(packet_times(path, "v:0").await?.len())
+}
+
+/// Check that `rebuilt`, packaged from raw HEVC, keeps every audio and
+/// subtitle track of `encoded` and shows each picture when it does. Raw HEVC
+/// carries no timestamps, so the packager assumes a constant frame rate and a
+/// zero start.
+pub async fn check_remux(encoded: &Path, rebuilt: &Path) -> Result<(), String> {
+    if track_kinds(encoded).await? != track_kinds(rebuilt).await? {
+        return Err("Tracks lost in the remux".to_string());
+    }
+    let (want, got) = (
+        packet_times(encoded, "v:0").await?,
+        packet_times(rebuilt, "v:0").await?,
+    );
+    if want.is_empty() || want.len() != got.len() {
+        return Err(format!(
+            "Frame count changed in the remux ({} to {})",
+            want.len(),
+            got.len()
+        ));
+    }
+    let moved = |w: &f64, g: &f64| ((w - want[0]) - (g - got[0])).abs() > TIMING_TOLERANCE;
+    if want.iter().zip(&got).any(|(w, g)| moved(w, g)) {
+        return Err("Frame timing changed in the remux".to_string());
+    }
+    // The start of the picture against the start of the sound.
+    let offset = |video: f64, audio: Vec<f64>| audio.first().map(|a| video - a);
+    let before = offset(want[0], packet_times(encoded, "a:0").await?);
+    let after = offset(got[0], packet_times(rebuilt, "a:0").await?);
+    if let (Some(b), Some(a)) = (before, after) {
+        if (b - a).abs() > SYNC_TOLERANCE {
+            return Err("Audio sync changed in the remux".to_string());
+        }
+    }
+    Ok(())
+}
+
 // ── Pipeline helpers ─────────────────────────────────────────────
 
 /// Demux a video file to raw Annex B HEVC using ffmpeg.

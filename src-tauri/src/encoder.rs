@@ -4,6 +4,7 @@ use crate::events::{BatchControl, EventSink};
 use crate::ffmpeg as ffbin;
 #[cfg(feature = "dovi")]
 use crate::hdr10plus_pipeline;
+use crate::hevc_utils;
 use crate::queue::{QueueItem, QueueItemStatus};
 use crate::staging::{StagingContext, WaveItem};
 use serde::{Deserialize, Serialize};
@@ -2593,6 +2594,8 @@ async fn handle_post_encode(
     #[cfg(not(feature = "dovi"))] _extracted_rpus: &Option<()>,
     #[cfg(feature = "dovi")] extracted_hdr10plus: &Option<hdr10plus_pipeline::ExtractedHdr10Plus>,
     #[cfg(not(feature = "dovi"))] _extracted_hdr10plus: &Option<()>,
+    // Metadata frames libx265 was given through `dhdr10-info`.
+    x265_hdr10plus_frames: Option<usize>,
     settings: &BatchSettings,
     audio_strategy: &AudioStrategy,
     // Filled with whatever the DV and HDR10+ steps here fail to keep.
@@ -2696,6 +2699,22 @@ async fn handle_post_encode(
                     let _ = std::fs::remove_file(&injected_output);
                 }
             }
+        }
+    }
+
+    // libx265 pairs metadata entry N with picture N.
+    if let Some(frames) = x265_hdr10plus_frames.filter(|_| temp_output_file.exists()) {
+        let checked = match hevc_utils::picture_count(temp_output_file).await {
+            Ok(pictures) if pictures == frames => Ok(()),
+            Ok(pictures) => Err(format!(
+                "Frame count differs: {frames} metadata frames, {pictures} encoded pictures"
+            )),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = checked {
+            sink.log(&format!("  HDR10+: Warning: {e}"));
+            write_log(log_writer, &format!("  HDR10+: {e}"));
+            loss.hdr10plus(e);
         }
     }
 
@@ -3542,6 +3561,10 @@ async fn encode_single_file(
     #[cfg(not(feature = "dovi"))]
     let extracted_rpus: Option<()> = None;
 
+    // Metadata frames libx265 was given through `dhdr10-info`.
+    #[cfg_attr(not(feature = "dovi"), allow(unused_mut))]
+    let mut x265_hdr10plus_frames: Option<usize> = None;
+
     // libx265 reads the metadata from a JSON file during the encode; it is
     // deleted when this function returns.
     #[cfg(feature = "dovi")]
@@ -3586,7 +3609,10 @@ async fn encode_single_file(
                     .map_err(|e| format!("Could not create HDR10+ JSON: {e}"))
                     .and_then(|p| hdr10plus_pipeline::write_x265_json(&meta, &p).map(|()| p));
                 match json {
-                    Ok(p) => hdr10plus_json = Some(p),
+                    Ok(p) => {
+                        hdr10plus_json = Some(p);
+                        x265_hdr10plus_frames = Some(meta.metadata.len());
+                    }
                     Err(e) => {
                         let msg = format!("  HDR10+: {e} - output has static HDR10 only");
                         sink.log(&msg);
@@ -4261,7 +4287,7 @@ async fn encode_single_file(
                 // fallback's output (it has B-frames).
                 #[cfg(feature = "dovi")]
                 if !plan.keep_injection {
-                    extracted_hdr10plus = None;
+                    x265_hdr10plus_frames = extracted_hdr10plus.take().map(|m| m.metadata.len());
                 }
                 let sw_video_args = plan.video_args;
 
@@ -4417,6 +4443,7 @@ async fn encode_single_file(
         final_frame_count,
         &extracted_rpus,
         &extracted_hdr10plus,
+        x265_hdr10plus_frames,
         settings,
         &resolved.audio_strategy,
         loss,

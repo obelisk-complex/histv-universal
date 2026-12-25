@@ -1,0 +1,751 @@
+//! A converted HDR10+ or Dolby Vision file plays every picture at its time,
+//! with its own metadata, or the original is kept: run the real encode loop
+//! with the system ffmpeg (and MP4Box for Dolby Vision) on generated clips.
+//!
+//! The HDR10+ injector serves hardware encoders, so a wrapper stands in for
+//! `hevc_nvenc` with libx265. A clip named `NATIVE*` asks for `libx265`, and
+//! the wrapper accepts `dhdr10-info` and drops it, so the native route runs
+//! on a libx265 built without HDR10+; `NATIVESHORT` also loses pictures.
+//!
+//! Tests return early, saying why, where ffmpeg has no libx265 or MP4Box is
+//! missing.
+
+#![cfg(all(unix, feature = "dovi"))]
+
+use histv_lib::encoder::{detect_encoders, run_encode_loop, BatchSettings, EncoderInfo};
+use histv_lib::events::{BatchControl, EventSink};
+use histv_lib::hdr10plus_pipeline::{inject_hdr10plus, ExtractedHdr10Plus};
+use histv_lib::probe::ProbeResult;
+use histv_lib::queue::{AudioStreamInfo, QueueItem, QueueItemStatus};
+use histv_lib::staging::WaveItem;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, Once};
+
+const FRAMES: usize = 48;
+
+#[derive(Default)]
+struct Sink(Mutex<Vec<String>>);
+
+impl EventSink for Sink {
+    fn log(&self, m: &str) {
+        self.0.lock().unwrap().push(m.to_string());
+    }
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
+}
+
+struct Yes;
+
+impl BatchControl for Yes {
+    fn should_cancel_current(&self) -> bool {
+        false
+    }
+    fn should_cancel_all(&self) -> bool {
+        false
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn clear_cancel_current(&self) {}
+    fn overwrite_always(&self) -> bool {
+        false
+    }
+    fn set_overwrite_always(&self) {}
+    fn overwrite_prompt(&self, _: &str) -> String {
+        "yes".into()
+    }
+    fn hw_fallback_offered(&self) -> bool {
+        false
+    }
+    fn set_hw_fallback_offered(&self) {}
+    fn fallback_prompt(&self, _: &str) -> String {
+        "no".into()
+    }
+}
+
+static SETUP: Once = Once::new();
+
+fn setup() {
+    SETUP.call_once(|| {
+        let bin = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dynamic-timing/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("ffmpeg"))
+                    .find(|p| p.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from("/bin/false"));
+        use std::os::unix::fs::PermissionsExt;
+        let wrapper = bin.join("ffmpeg");
+        std::fs::write(&wrapper, WRAPPER.replace("REAL", &real.to_string_lossy())).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
+        // Fills the ffmpeg capabilities the routes are chosen from.
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(detect_encoders(&Sink::default()));
+        histv_lib::dovi_tools::init(None, &Sink::default());
+    });
+}
+
+const WRAPPER: &str = r#"#!/bin/bash
+args=(); short=(); nvenc=; skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$a" in
+    hevc_nvenc) a=libx265; nvenc=1 ;;
+    -preset|-rc|-hwaccel|-hwaccel_output_format) [ -n "$nvenc" ] || [[ $a == -hwaccel* ]] && { skip=1; continue; } ;;
+    *dhdr10-info=*)
+      a=$(sed -E 's/dhdr10-info=[^:]*/log-level=error/' <<<"$a")
+      case "$*" in *NATIVESHORT*) short=(-frames:v 40) ;; esac ;;
+  esac
+  args+=("$a")
+done
+n=${#args[@]}
+if [ ${#short[@]} -gt 0 ]; then
+  args=("${args[@]:0:n-1}" "${short[@]}" "${args[n-1]}")
+fi
+exec "REAL" "${args[@]}"
+"#;
+
+fn has_x265() -> bool {
+    let found = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libx265"));
+    if !found {
+        eprintln!("skipped: ffmpeg with libx265 not found");
+    }
+    found
+}
+
+fn output_of(program: &str, args: &[&str]) -> Vec<u8> {
+    let out = Command::new(program).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+fn ffmpeg(args: &[&str]) -> Vec<u8> {
+    let mut all = vec!["-nostdin", "-v", "error", "-y"];
+    all.extend_from_slice(args);
+    output_of("ffmpeg", &all)
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+// ── Source clips ────────────────────────────────────────────────
+
+#[derive(Clone, Copy)]
+enum Meta {
+    Dovi,
+    Hdr10Plus,
+}
+
+/// The metadata NAL of the picture shown `n`th.
+fn metadata_nal(meta: Meta, n: usize) -> Vec<u8> {
+    match meta {
+        Meta::Hdr10Plus => hdr10plus::hevc::encode_hdr10plus_nal(
+            &hdr10plus::metadata::Hdr10PlusMetadata {
+                itu_t_t35_country_code: 0xB5,
+                itu_t_t35_terminal_provider_code: 0x3C,
+                itu_t_t35_terminal_provider_oriented_code: 1,
+                application_identifier: 4,
+                application_version: 1,
+                num_windows: 1,
+                average_maxrgb: 1000 + n as u32 * 37,
+                profile: "A".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap(),
+        Meta::Dovi => dolby_vision::rpu::dovi_rpu::DoviRpu::profile81_config(
+            &dolby_vision::rpu::generate::GenerateConfig {
+                source_max_pq: Some(3000 + n as u16),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .write_hevc_unspec62_nalu()
+        .unwrap(),
+    }
+}
+
+/// Byte ranges of the NAL units of an Annex B stream, start codes left out.
+fn nals(stream: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
+        .filter(|&i| stream[i..i + 3] == [0, 0, 1])
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(n, &s)| {
+            let mut end = starts.get(n + 1).copied().unwrap_or(stream.len());
+            while end > s + 3 && stream[end - 1] == 0 {
+                end -= 1;
+            }
+            s + 3..end
+        })
+        .collect()
+}
+
+/// The metadata NALs of a video, in stream order.
+fn stream_metadata(video: &Path, meta: Meta) -> Vec<Vec<u8>> {
+    let stream = ffmpeg(&[
+        "-i",
+        text(video),
+        "-map",
+        "0:v:0",
+        "-c",
+        "copy",
+        "-bsf:v",
+        "hevc_mp4toannexb",
+        "-f",
+        "hevc",
+        "-",
+    ]);
+    let want = metadata_nal(meta, 0);
+    nals(&stream)
+        .into_iter()
+        .map(|r| &stream[r])
+        .filter(|n| match meta {
+            Meta::Dovi => n[0] == want[0],
+            // SEI prefix holding ITU-T T.35 user data with Samsung's code.
+            Meta::Hdr10Plus => n[0] == want[0] && n[2] == 4 && n[4..7] == want[4..7],
+        })
+        .map(<[u8]>::to_vec)
+        .collect()
+}
+
+/// Presentation times in seconds, relative to the first, in order.
+fn times(video: &Path) -> Vec<f64> {
+    let out = output_of(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "csv=p=0",
+            text(video),
+        ],
+    );
+    let mut t: Vec<f64> = String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    t.sort_by(f64::total_cmp);
+    t.iter().map(|v| v - t[0]).collect()
+}
+
+/// The codec of each stream.
+fn codecs(video: &Path) -> Vec<String> {
+    let out = output_of(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "csv=p=0",
+            text(video),
+        ],
+    );
+    let mut codecs: Vec<String> = String::from_utf8_lossy(&out)
+        .lines()
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect();
+    codecs.sort();
+    codecs
+}
+
+/// Every picture as small grey pixels, in playing order.
+fn pictures(video: &Path) -> Vec<Vec<u8>> {
+    ffmpeg(&[
+        "-i",
+        text(video),
+        "-map",
+        "0:v:0",
+        "-vf",
+        "scale=80:60,format=gray",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+        "-",
+    ])
+    .chunks(80 * 60)
+    .map(<[u8]>::to_vec)
+    .collect()
+}
+
+/// Write an HEVC source with B-frames whose metadata NAL number `n` belongs
+/// to the `n`th picture shown. `seconds` gives that picture's time.
+fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> f64) {
+    let raw = path.with_extension("raw.h265");
+    let input = format!("testsrc2=s=320x240:r=30000/1001:d=2,trim=end_frame={FRAMES}");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        &input,
+        "-c:v",
+        "libx265",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-crf",
+        "4",
+        "-x265-params",
+        "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1",
+        "-f",
+        "hevc",
+        text(&raw),
+    ]);
+    // Frames are listed as shown; their positions give the stream order.
+    let listed = output_of(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "frame=pkt_pos",
+            "-of",
+            "csv=p=0",
+            text(&raw),
+        ],
+    );
+    let positions: Vec<u64> = String::from_utf8_lossy(&listed)
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    assert_eq!(positions.len(), FRAMES);
+    let mut shown: Vec<usize> = (0..FRAMES).collect();
+    shown.sort_by_key(|&n| positions[n]);
+    assert!(
+        shown.windows(2).any(|w| w[0] > w[1]),
+        "source has no B-frames"
+    );
+
+    let stream = std::fs::read(&raw).unwrap();
+    let mut with_meta = Vec::new();
+    let mut picture = 0;
+    for r in nals(&stream) {
+        let body = &stream[r];
+        let is_vcl = (body[0] >> 1) & 0x3f < 32;
+        if is_vcl && body[2] & 0x80 != 0 {
+            with_meta.extend([0, 0, 0, 1]);
+            with_meta.extend(metadata_nal(meta, shown[picture]));
+            picture += 1;
+        }
+        with_meta.extend([0, 0, 0, 1]);
+        with_meta.extend_from_slice(body);
+    }
+    assert_eq!(picture, FRAMES);
+    std::fs::write(&raw, with_meta).unwrap();
+
+    // Give each packet its time; raw HEVC carries none.
+    let pts: Vec<String> = shown
+        .iter()
+        .enumerate()
+        .map(|(d, &n)| format!("eq(N\\,{d})*{}", seconds(n)))
+        .collect();
+    let dts: Vec<String> = (0..FRAMES)
+        .map(|d| format!("eq(N\\,{d})*{}", seconds(d)))
+        .collect();
+    // Decode times run a fixed second ahead of presentation.
+    let setts = format!(
+        "setts=pts=({})/TB:dts=({}-1)/TB",
+        pts.join("+"),
+        dts.join("+")
+    );
+    ffmpeg(&[
+        "-framerate",
+        "30000/1001",
+        "-i",
+        text(&raw),
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1.5",
+        "-c:v",
+        "copy",
+        "-c:a",
+        audio,
+        "-bsf:v",
+        &setts,
+        text(path),
+    ]);
+    std::fs::remove_file(&raw).unwrap();
+}
+
+// ── Harness ─────────────────────────────────────────────────────
+
+struct Job {
+    _dir: tempfile::TempDir,
+    source: PathBuf,
+    /// Copy of the source as it was before the run.
+    original: PathBuf,
+    item: QueueItem,
+    sink: Sink,
+}
+
+/// Re-encode a generated clip in Replace mode with libx265.
+fn replace(meta: Meta, ext: &str, seconds: &dyn Fn(usize) -> f64) -> Job {
+    replace_clip("clip", meta, ext, "aac", seconds)
+}
+
+fn replace_clip(
+    name: &str,
+    meta: Meta,
+    ext: &str,
+    audio: &str,
+    seconds: &dyn Fn(usize) -> f64,
+) -> Job {
+    setup();
+    let encoder = if name.starts_with("NATIVE") {
+        "libx265"
+    } else if matches!(meta, Meta::Hdr10Plus) {
+        "hevc_nvenc"
+    } else {
+        "libx265"
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join(format!("{name}.{ext}"));
+    source_clip(&source, meta, audio, seconds);
+    let original = dir.path().join(format!("original.{ext}"));
+    std::fs::copy(&source, &original).unwrap();
+    let item = QueueItem {
+        full_path: source.to_string_lossy().into_owned(),
+        file_name: format!("{name}.{ext}"),
+        base_name: name.into(),
+        status: QueueItemStatus::Pending,
+        source_bytes: std::fs::metadata(&source).unwrap().len(),
+        probe: ProbeResult {
+            video_codec: "hevc".into(),
+            video_width: 320,
+            video_height: 240,
+            video_bitrate_bps: 40_000_000.0,
+            video_bitrate_mbps: 40.0,
+            is_hdr: true,
+            color_transfer: "smpte2084".into(),
+            audio_streams: vec![AudioStreamInfo {
+                index: 0,
+                codec: audio.into(),
+                bitrate_kbps: 128,
+                channels: 1,
+                channel_layout: String::new(),
+            }],
+            duration_secs: 2.0,
+            dovi_profile: matches!(meta, Meta::Dovi).then_some(8),
+            dovi_bl_compat_id: matches!(meta, Meta::Dovi).then_some(1),
+            has_hdr10plus: matches!(meta, Meta::Hdr10Plus),
+            hdr10plus_profile: "A".into(),
+            video_rotation: 0,
+            video_fps: 29.97,
+            subtitle_stream_count: 0,
+            subtitle_codecs: Vec::new(),
+        },
+    };
+    let settings = BatchSettings {
+        compatibility_mode: false,
+        preserve_av1: false,
+        precision_mode: false,
+        output_folder: "output".into(),
+        output_mode: "replace".into(),
+        threshold: 0.2,
+        qp_i: 20,
+        qp_p: 22,
+        crf_val: 20,
+        rate_control_mode: "QP".to_string(),
+        pix_fmt: "p010le".to_string(),
+        delete_source: false,
+        save_log: false,
+        post_command: None,
+        peak_multiplier: 1.5,
+        threads: 0,
+        low_priority: false,
+        force_local: false,
+        local_tmp: None,
+        video_encoder: encoder.into(),
+        codec_family: "hevc".into(),
+        audio_encoder: "auto".to_string(),
+        audio_cap: 640,
+        output_container: "auto".to_string(),
+    };
+    let sink = Sink::default();
+    let mut queue = vec![item];
+    let encoders: Vec<EncoderInfo> = ["libx265", "hevc_nvenc"]
+        .iter()
+        .map(|&name| EncoderInfo {
+            name: name.into(),
+            codec_family: "hevc".into(),
+            is_hardware: name != "libx265",
+        })
+        .collect();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run_encode_loop(
+            &sink,
+            &Yes,
+            &mut queue,
+            &settings,
+            &encoders,
+            Some(vec![WaveItem::Local { queue_index: 0 }]),
+            None,
+        ));
+    Job {
+        _dir: dir,
+        source,
+        original,
+        item: queue.remove(0),
+        sink,
+    }
+}
+
+impl Job {
+    fn log(&self) -> String {
+        self.sink.0.lock().unwrap().join("\n")
+    }
+
+    fn assert_converted_in_time(&self, meta: Meta) {
+        assert_eq!(self.item.status, QueueItemStatus::Done, "{}", self.log());
+        assert!(!self.log().contains("copying video"), "{}", self.log());
+        let output = if self.source.exists() {
+            self.source.clone()
+        } else {
+            self.source.with_extension("mp4")
+        };
+        assert_ne!(
+            std::fs::read(&output).unwrap(),
+            std::fs::read(&self.original).unwrap()
+        );
+
+        let (want, got) = (times(&self.original), times(&output));
+        assert_eq!(got.len(), want.len(), "{}", self.log());
+        for (n, (w, g)) in want.iter().zip(&got).enumerate() {
+            assert!((w - g).abs() < 0.005, "picture {n} at {g}, not {w}");
+        }
+
+        assert_eq!(codecs(&output), codecs(&self.original), "{}", self.log());
+
+        let (want, got) = (pictures(&self.original), pictures(&output));
+        for (n, picture) in got.iter().enumerate() {
+            let distance = |other: &Vec<u8>| -> u64 {
+                picture
+                    .iter()
+                    .zip(other)
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+                    .sum()
+            };
+            let nearest = (0..want.len()).min_by_key(|&m| distance(&want[m]));
+            assert_eq!(nearest, Some(n), "wrong picture in place {n}");
+        }
+
+        // The `n`th picture shown carries the `n`th metadata, wherever the
+        // stream puts it.
+        let listed = output_of(
+            "ffprobe",
+            &[
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=pts",
+                "-of",
+                "csv=p=0",
+                text(&output),
+            ],
+        );
+        let pts: Vec<i64> = String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|l| l.trim_end_matches(',').parse().ok())
+            .collect();
+        let mut sorted = pts.clone();
+        sorted.sort_unstable();
+        let carried = stream_metadata(&output, meta);
+        assert_eq!(carried.len(), FRAMES, "{}", self.log());
+        for (decode, nal) in carried.iter().enumerate() {
+            let shown = sorted.binary_search(&pts[decode]).unwrap();
+            assert!(
+                *nal == metadata_nal(meta, shown),
+                "picture {shown} carries another picture's metadata"
+            );
+        }
+    }
+
+    fn assert_original_kept(&self) {
+        self.assert_original_kept_without_pictures_check();
+        assert_eq!(pictures(&self.source), pictures(&self.original));
+    }
+
+    fn assert_original_kept_without_pictures_check(&self) {
+        assert_eq!(
+            self.item.status,
+            QueueItemStatus::NotConverted,
+            "{}",
+            self.log()
+        );
+        // Matroska statistics tags are corrected in place before encoding,
+        // so compare the content rather than the bytes.
+        assert_eq!(times(&self.source), times(&self.original));
+        assert!(
+            self.log().contains("Not converted, original kept"),
+            "{}",
+            self.log()
+        );
+    }
+}
+
+fn constant(n: usize) -> f64 {
+    n as f64 * 1001.0 / 30000.0
+}
+
+/// Half the clip at 30000/1001 fps, half at a third of that.
+fn variable(n: usize) -> f64 {
+    constant(n + 2 * n.saturating_sub(FRAMES / 2))
+}
+
+#[test]
+fn hdr10plus_mp4_plays_in_order_with_its_own_metadata() {
+    if has_x265() {
+        replace(Meta::Hdr10Plus, "mp4", &constant).assert_converted_in_time(Meta::Hdr10Plus);
+    }
+}
+
+#[test]
+fn hdr10plus_mkv_plays_in_order_with_its_own_metadata() {
+    if has_x265() {
+        replace(Meta::Hdr10Plus, "mkv", &constant).assert_converted_in_time(Meta::Hdr10Plus);
+    }
+}
+
+/// The raw HEVC remux would give a variable rate clip a constant one.
+#[test]
+fn hdr10plus_mp4_with_a_variable_frame_rate_keeps_the_original() {
+    if has_x265() {
+        replace(Meta::Hdr10Plus, "mp4", &variable).assert_original_kept();
+    }
+}
+
+#[test]
+fn hdr10plus_mkv_with_a_variable_frame_rate_keeps_the_original() {
+    if has_x265() {
+        replace(Meta::Hdr10Plus, "mkv", &variable).assert_original_kept();
+    }
+}
+
+/// libx265 pairs metadata entry `n` with picture `n`, so a different picture
+/// count means it cannot be trusted.
+#[test]
+fn hdr10plus_coded_by_x265_with_fewer_pictures_keeps_the_original() {
+    if has_x265() {
+        let job = replace_clip("NATIVESHORT", Meta::Hdr10Plus, "mp4", "aac", &constant);
+        job.assert_original_kept_without_pictures_check();
+        assert!(job.log().contains("Frame count differs"), "{}", job.log());
+    }
+}
+
+#[test]
+fn hdr10plus_coded_by_x265_with_every_picture_is_replaced() {
+    if has_x265() {
+        let job = replace_clip("NATIVE", Meta::Hdr10Plus, "mp4", "aac", &constant);
+        assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+        assert!(job.log().contains("coded by libx265"), "{}", job.log());
+    }
+}
+
+/// The injector itself refuses metadata that does not match the pictures.
+#[test]
+fn injection_refuses_a_different_picture_count() {
+    if !has_x265() {
+        return;
+    }
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let encoded = dir.path().join("encoded.mp4");
+    let size = "testsrc2=s=320x240:r=25:d=1";
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        size,
+        "-c:v",
+        "libx265",
+        "-bf",
+        "0",
+        text(&encoded),
+    ]);
+    for count in [24, 26] {
+        let metadata = ExtractedHdr10Plus {
+            sei_nalus: vec![metadata_nal(Meta::Hdr10Plus, 0); count],
+            metadata: Vec::new(),
+            encode_failures: 0,
+            order_unverified: false,
+        };
+        let result = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(inject_hdr10plus(
+                &encoded,
+                &dir.path().join("out.mp4"),
+                &metadata,
+                &Sink::default(),
+            ));
+        let error = result.err().expect("injected a mismatched count");
+        assert!(error.contains("Frame count differs"), "{error}");
+    }
+}
+
+fn has_mp4box() -> bool {
+    setup();
+    let found = histv_lib::dovi_tools::capabilities().can_package_dovi_mp4;
+    if !found {
+        eprintln!("skipped: MP4Box with Dolby Vision support not found");
+    }
+    found
+}
+
+#[test]
+fn dolby_vision_plays_in_order_with_its_own_metadata() {
+    if has_x265() && has_mp4box() {
+        replace(Meta::Dovi, "mp4", &constant).assert_converted_in_time(Meta::Dovi);
+    }
+}
+
+#[test]
+fn dolby_vision_with_a_variable_frame_rate_keeps_the_original() {
+    if has_x265() && has_mp4box() {
+        replace(Meta::Dovi, "mp4", &variable).assert_original_kept();
+    }
+}
+
+/// MP4Box takes every track from the encode, so the check passes.
+#[test]
+fn dolby_vision_with_eac3_sound_keeps_the_track() {
+    if has_x265() && has_mp4box() {
+        replace_clip("clip", Meta::Dovi, "mp4", "eac3", &constant)
+            .assert_converted_in_time(Meta::Dovi);
+    }
+}

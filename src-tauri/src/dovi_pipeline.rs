@@ -376,6 +376,8 @@ pub async fn inject_and_package(
         });
     }
 
+    hevc_utils::check_remux(encoded_path, final_mp4_path).await?;
+
     sink.log(&format!(
         "  DV: Packaged as {} (profile {})",
         final_mp4_path.display(),

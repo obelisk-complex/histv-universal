@@ -209,6 +209,13 @@ pub async fn inject_hdr10plus(
     let output_order = hevc_utils::display_order_guarded(&encoded_hevc)
         .await
         .map_err(|e| format!("Could not read the encoded picture order: {e}"))?;
+    if output_order.len() != sei_nalus.len() {
+        return Err(format!(
+            "Frame count differs: {} metadata frames, {} encoded pictures",
+            sei_nalus.len(),
+            output_order.len()
+        ));
+    }
     if !is_display_ordered(&output_order) {
         return Err(
             "The encoder reorders pictures (B-frames), which the raw HEVC remux cannot time"
@@ -251,14 +258,6 @@ pub async fn inject_hdr10plus(
     ));
     sink.log(&format!("  HDR10+: NAL types: {}", nal_diag.type_summary()));
 
-    if sei_index < sei_nalus.len() {
-        return Err(format!(
-            "Metadata count mismatch: {} SEI frames available but only {} pictures in encoded output. \
-             HDR10+ metadata would be incomplete - falling back to static HDR10.",
-            sei_nalus.len(), sei_index,
-        ));
-    }
-
     // Step 3: Remux the injected bitstream with audio/subs from encoded output
     sink.log("  HDR10+: Remuxing with injected metadata...");
     let remux_output = ffbin::ffmpeg_command()
@@ -281,6 +280,8 @@ pub async fn inject_hdr10plus(
             message: "HDR10+ remux failed - output has static HDR10 only".to_string(),
         });
     }
+
+    hevc_utils::check_remux(encoded_path, output_path).await?;
 
     sink.log(&format!(
         "  HDR10+: Preserved {} dynamic metadata frames",
@@ -347,6 +348,21 @@ fn json_profile_ok<'a>(mut profiles: impl Iterator<Item = &'a str>) -> bool {
     }
 }
 
+/// Remove the `03` that Annex B puts after two zero bytes.
+fn strip_emulation_prevention(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut zeros = 0;
+    for &b in data {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    out
+}
+
 /// Parse an HDR10+ ITU-T T.35 payload from a SEI_PREFIX NAL unit's data.
 /// Returns the raw T.35 payload (including country code) if found.
 fn parse_hdr10plus_from_sei_nalu(nalu_data: &[u8]) -> Option<Vec<u8>> {
@@ -354,7 +370,8 @@ fn parse_hdr10plus_from_sei_nalu(nalu_data: &[u8]) -> Option<Vec<u8>> {
     if nalu_data.len() < 6 {
         return None;
     }
-    let sei_data = &nalu_data[2..];
+    // The sizes below count bytes without emulation prevention.
+    let sei_data = strip_emulation_prevention(&nalu_data[2..]);
 
     let mut pos = 0;
 
@@ -480,6 +497,28 @@ mod tests {
         assert!(!json_profile_ok(["A", "B"].into_iter()));
         assert!(!json_profile_ok(["N/A", "N/A"].into_iter()));
         assert!(!json_profile_ok(std::iter::empty()));
+    }
+
+    /// Zero bytes in the metadata put emulation prevention into the NAL.
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn metadata_survives_emulation_prevention() {
+        let meta = Hdr10PlusMetadata {
+            itu_t_t35_country_code: 0xB5,
+            itu_t_t35_terminal_provider_code: 0x3C,
+            itu_t_t35_terminal_provider_oriented_code: 1,
+            application_identifier: 4,
+            application_version: 1,
+            num_windows: 1,
+            average_maxrgb: 1037,
+            profile: "A".into(),
+            ..Default::default()
+        };
+        let nal = encode_hdr10plus_nal(&meta, false).unwrap();
+        assert!(nal.windows(3).any(|w| w == [0, 0, 3]));
+        let payload = parse_hdr10plus_from_sei_nalu(&nal).unwrap();
+        let read = Hdr10PlusMetadata::parse(&payload).unwrap();
+        assert_eq!(encode_hdr10plus_nal(&read, false).unwrap(), nal);
     }
 
     /// Build a minimal SEI_PREFIX NAL with an HDR10+ T.35 payload.
