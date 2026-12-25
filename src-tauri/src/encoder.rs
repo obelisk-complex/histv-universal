@@ -1693,6 +1693,22 @@ async fn handle_post_encode(
             }
         }
 
+        // MP4 cuts a subtitle line short when the next starts over it.
+        // Compatibility mode rewrites such lines; the check below confirms it.
+        if settings.compatibility_mode && !is_image_source {
+            if let Err(e) = crate::subtitles::merge_overlaps(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not merge overlapping subtitle lines: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
+
         // Cover images are added to the finished encode. Not to Dolby Vision
         // output, whose packaging a second pass could undo. Where they are not
         // added, the check below keeps the original.
@@ -1788,6 +1804,7 @@ async fn handle_post_encode(
                         output: temp_output_file,
                         threads: settings.threads,
                         low_priority: settings.low_priority,
+                        compat: settings.compatibility_mode,
                         webp: webp
                             .as_ref()
                             .map(|damaged| crate::completeness::WebpDecode {

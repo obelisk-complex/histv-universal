@@ -71,6 +71,8 @@ The target codec is resolved per-file from the source:
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
 | With `--compat` | H.264 (all sources) |
 
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
+
 Then the encoding decision:
 
 | Situation | What happens |

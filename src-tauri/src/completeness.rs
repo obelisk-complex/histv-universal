@@ -22,8 +22,6 @@ use crate::events::{BatchControl, EventSink};
 
 /// Seconds a length may fall short before it counts.
 const TOLERANCE_SECS: f64 = 0.5;
-/// How far a subtitle line may move and still be the same line.
-const CUE_TOLERANCE_SECS: f64 = 0.2;
 
 /// What an animated WebP transcode reports: ffmpeg cannot read the source, so
 /// the pipeline that decoded it vouches for it instead.
@@ -38,6 +36,8 @@ pub struct Check<'a> {
     pub threads: u32,
     pub low_priority: bool,
     pub webp: Option<WebpDecode<'a>>,
+    /// Compatibility mode: subtitle styling and fonts are not carried, by choice.
+    pub compat: bool,
 }
 
 /// `Ok` when the output carries all of the source. `Err` says why the source
@@ -69,7 +69,17 @@ pub async fn verify(
     source.reaches_declared_length()?;
     let output = scan(check.output, control).await?;
     decode(check, &source, &output, control, sink).await?;
-    compare(&source, &output)
+    compare(&source, &output, check.compat)?;
+    let converted = converted_text_subtitles(&source, &output);
+    if converted.is_empty() {
+        return Ok(());
+    }
+    let had = crate::subtitles::extract(check.source, &converted, control).await?;
+    let has = crate::subtitles::extract(check.output, &converted, control).await?;
+    for (had, has) in had.iter().zip(&has) {
+        crate::subtitles::every_line_shown(had, has)?;
+    }
+    Ok(())
 }
 
 fn could_not_run(e: std::io::Error) -> String {
@@ -118,14 +128,14 @@ struct Stream {
     cover_art: bool,
     codec: String,
     channels: u64,
+    /// Of an attached file.
+    mimetype: String,
     /// The container's four-letter code, such as "tmcd".
     tag: String,
     timecode: Option<String>,
     declared: Option<f64>,
     first: Option<f64>,
     end: f64,
-    /// From and to of each packet that shows something: a subtitle track's lines.
-    cues: Vec<(f64, f64)>,
 }
 
 #[derive(Debug, Default)]
@@ -181,13 +191,7 @@ impl Scan {
                     return;
                 };
                 let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
-                // A mov_text packet of two bytes holds no text: it fills the
-                // time between lines.
-                let text = !matches!(index("size"), Some(0..=2));
                 let stream = self.stream(i);
-                if text {
-                    stream.cues.push((at, end));
-                }
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
                 stream.end = stream.end.max(end);
             }
@@ -204,10 +208,12 @@ impl Scan {
                 let channels = index("channels").unwrap_or(0);
                 let tag = field("codec_tag_string").unwrap_or_default().to_string();
                 let timecode = timecode(line);
+                let mimetype = field("tag:mimetype").unwrap_or_default().to_string();
                 let stream = self.stream(i);
                 stream.channels = channels;
                 stream.tag = tag;
                 stream.timecode = timecode;
+                stream.mimetype = mimetype;
                 stream.codec = codec;
                 stream.kind = kind;
                 stream.cover_art = cover_art;
@@ -257,10 +263,6 @@ impl Scan {
         tracks
     }
 
-    fn since_start(&self, (from, to): (f64, f64)) -> (f64, f64) {
-        (from - self.start(), to - self.start())
-    }
-
     fn start(&self) -> f64 {
         let first = self.media().filter_map(|s| s.first).reduce(f64::min);
         first.unwrap_or(0.0)
@@ -299,7 +301,15 @@ impl Scan {
     }
 }
 
-fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
+/// Whether an attached file is a font.
+fn is_font(s: &Stream) -> bool {
+    let kind = format!("{} {}", s.mimetype, s.codec).to_lowercase();
+    ["font", "truetype", "opentype", "ttf", "otf"]
+        .iter()
+        .any(|k| kind.contains(k))
+}
+
+fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
     for kind in ["video", "audio", "subtitle"] {
         let (had, has) = (source.kind(kind).count(), output.kind(kind).count());
         if has < had {
@@ -308,7 +318,10 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
     }
     // Attached files such as fonts, and cover images in any container.
     let covers = |s: &Scan| s.streams.iter().filter(|s| s.cover_art).count();
-    let had = source.kind("attachment").count() + covers(source);
+    let wanted = source
+        .kind("attachment")
+        .filter(|s| !(compat && is_font(s)));
+    let had = wanted.count() + covers(source);
     let has = output.kind("attachment").count() + covers(output);
     if has < had {
         return Err(format!("the output has {has} of {had} attached files"));
@@ -332,8 +345,11 @@ fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
             ));
         }
     }
-    for n in converted_text_subtitles(source, output) {
-        lines_survive(source, output, n)?;
+    let ass_to_text = converted_text_subtitles(source, output)
+        .into_iter()
+        .any(|n| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
+    if ass_to_text && !compat {
+        return Err("MP4 cannot keep the styling and positioning of the ASS subtitles".into());
     }
     Ok(())
 }
@@ -372,40 +388,14 @@ fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
     Ok(())
 }
 
-/// Every line of the source's subtitle track `n` is in the output's, shown from
-/// and to the same times. MP4 cannot show two lines at once: it cuts the first
-/// short when the second starts.
-fn lines_survive(source: &Scan, output: &Scan, n: usize) -> Result<(), String> {
-    let (Some(had), Some(has)) = (
-        source.subtitles().get(n).copied(),
-        output.subtitles().get(n).copied(),
-    ) else {
-        return Ok(());
-    };
-    let mut unused: Vec<(f64, f64)> = has.cues.iter().map(|c| output.since_start(*c)).collect();
-    for cue in &had.cues {
-        let (from, to) = source.since_start(*cue);
-        let near = |(a, b): &(f64, f64)| {
-            (a - from).abs() < CUE_TOLERANCE_SECS && (b - to).abs() < CUE_TOLERANCE_SECS
-        };
-        let Some(at) = unused.iter().position(near) else {
-            return Err(format!(
-                "the output drops or retimes the subtitle line at {from:.1}s-{to:.1}s"
-            ));
-        };
-        unused.swap_remove(at);
-    }
-    Ok(())
-}
-
 /// Every packet and header of `path`, without decoding.
 async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
             "format=format_name,duration:stream=index,codec_name,codec_type,codec_tag_string,channels,duration\
-             :stream_tags=DURATION,timecode:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time,size\
+             :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
+             :packet=stream_index,pts_time,dts_time,duration_time\
              :format_tags=timecode:chapter=id",
         )
         .arg(path);
@@ -421,7 +411,8 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
 }
 
 /// Subtitles made of pictures. Every other kind is text.
-const BITMAP_SUBTITLES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
+pub(crate) const BITMAP_SUBTITLES: [&str; 4] =
+    ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
 
 /// The source's text subtitle tracks that the output holds in another format,
 /// numbered among the source's subtitle tracks.
@@ -589,9 +580,9 @@ mod tests {
             "stream|index=0|codec_type=video",
             "stream|index=1|codec_type=video|disposition:attached_pic=1",
         ]);
-        assert!(compare(&source, &kept).is_ok());
+        assert!(compare(&source, &kept, false).is_ok());
         // Without its cover the output has every video track, but not every file.
-        let lost = compare(&source, &scan(&["stream|index=0|codec_type=video"]));
+        let lost = compare(&source, &scan(&["stream|index=0|codec_type=video"]), false);
         assert_eq!(lost.unwrap_err(), "the output has 0 of 1 attached files");
     }
 
