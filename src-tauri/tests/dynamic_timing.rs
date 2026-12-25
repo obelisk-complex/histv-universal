@@ -400,6 +400,27 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
     std::fs::remove_file(&raw).unwrap();
 }
 
+/// Attach a stand-in font to a Matroska clip.
+fn attach_font(clip: &Path) {
+    let font = clip.with_file_name("font.ttf");
+    let fonted = clip.with_file_name("fonted.mkv");
+    std::fs::write(&font, [7u8; 2000]).unwrap();
+    ffmpeg(&[
+        "-i",
+        text(clip),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-attach",
+        text(&font),
+        "-metadata:s:t",
+        "mimetype=application/x-truetype-font",
+        text(&fonted),
+    ]);
+    std::fs::rename(&fonted, clip).unwrap();
+}
+
 // ── Harness ─────────────────────────────────────────────────────
 
 struct Job {
@@ -434,6 +455,9 @@ fn replace_clip(
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join(format!("{name}.{ext}"));
     source_clip(&source, meta, audio, seconds);
+    if name.starts_with("FONT") {
+        attach_font(&source);
+    }
     let original = dir.path().join(format!("original.{ext}"));
     std::fs::copy(&source, &original).unwrap();
     let item = QueueItem {
@@ -640,6 +664,43 @@ fn hdr10plus_mkv_plays_in_order_with_its_own_metadata() {
     if has_x265() {
         replace(Meta::Hdr10Plus, "mkv", &constant).assert_converted_in_time(Meta::Hdr10Plus);
     }
+}
+
+/// Fonts for styled subtitles travel as Matroska attachments.
+#[test]
+fn hdr10plus_mkv_keeps_its_attached_font() {
+    if has_x265() {
+        let job = replace_clip("FONT", Meta::Hdr10Plus, "mkv", "aac", &constant);
+        job.assert_converted_in_time(Meta::Hdr10Plus);
+        assert!(codecs(&job.source).contains(&"ttf".to_string()));
+    }
+}
+
+/// A rebuilt file that lacks an attachment must not replace the original.
+#[test]
+fn remux_check_refuses_a_lost_attachment() {
+    if !has_x265() {
+        return;
+    }
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let encoded = dir.path().join("encoded.mkv");
+    let rebuilt = dir.path().join("rebuilt.mkv");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=320x240:r=25:d=1",
+        "-c:v",
+        "libx265",
+        text(&encoded),
+    ]);
+    std::fs::copy(&encoded, &rebuilt).unwrap();
+    attach_font(&encoded);
+    let result = tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(histv_lib::hevc_utils::check_remux(&encoded, &rebuilt));
+    assert_eq!(result, Err("Tracks lost in the remux".to_string()));
 }
 
 /// The raw HEVC remux would give a variable rate clip a constant one.
