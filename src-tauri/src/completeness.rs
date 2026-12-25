@@ -28,9 +28,9 @@ pub struct Check<'a> {
     pub output: &'a Path,
     pub threads: u32,
     pub low_priority: bool,
-    /// The length of an animated WebP. ffmpeg cannot read the source; the
-    /// pipeline that decoded it fails on a frame it cannot.
-    pub webp_secs: Option<f64>,
+    /// The length and picture size of an animated WebP. ffmpeg cannot read the
+    /// source; the pipeline that decoded it fails on a frame it cannot.
+    pub webp: Option<(f64, (u32, u32))>,
     /// Compatibility mode: subtitle styling and fonts are not carried, by choice.
     pub compat: bool,
 }
@@ -45,8 +45,12 @@ pub async fn verify(
     if !is_whole(check.source).await.map_err(could_not_run)? {
         return Err("the original is cut short".into());
     }
-    if let Some(wanted) = check.webp_secs {
-        let output = scan(check.output, control).await?;
+    if let Some((wanted, size)) = check.webp {
+        let mut output = scan(check.output, control).await?;
+        measure(&mut output, check.output).await?;
+        if let Some(has) = output.kind("video").next().and_then(|s| s.picture) {
+            same_picture(size, has)?;
+        }
         let length = output
             .kind("video")
             .next()
@@ -54,7 +58,7 @@ pub async fn verify(
         return reaches("output video", length, wanted);
     }
 
-    let source = scan(check.source, control).await?;
+    let mut source = scan(check.source, control).await?;
     // A transport stream declares no length, so a cut one shows only here.
     if source.format.contains("mpegts") {
         let whole = whole_packets(check.source).await.map_err(could_not_run)?;
@@ -68,8 +72,10 @@ pub async fn verify(
         return Err(format!("read errors in the original: {error}"));
     }
     source.reaches_declared_length()?;
-    let output = scan(check.output, control).await?;
+    let mut output = scan(check.output, control).await?;
     decode(check, &source, &output, control, sink).await?;
+    measure(&mut source, check.source).await?;
+    measure(&mut output, check.output).await?;
     compare(&source, &output, check.compat)?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
@@ -154,6 +160,8 @@ struct Stream {
     cover_art: bool,
     codec: String,
     pix_fmt: String,
+    /// Of a video track: the decoded size of its picture, as shown.
+    picture: Option<(u32, u32)>,
     channels: u64,
     /// Of an attached file.
     mimetype: String,
@@ -363,6 +371,9 @@ fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
         }
     }
     for (a, b) in source.kind("video").zip(output.kind("video")) {
+        if let (Some(had), Some(has)) = (a.picture, b.picture) {
+            same_picture(had, has)?;
+        }
         let depth = |s: &Stream| crate::probe::bit_depth(&s.pix_fmt);
         if !compat && depth(b) < depth(a) {
             return Err(format!(
@@ -442,6 +453,37 @@ fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Decode the first frame of each video track of `path` for its size.
+async fn measure(scan: &mut Scan, path: &Path) -> Result<(), String> {
+    let videos = scan
+        .streams
+        .iter_mut()
+        .filter(|s| s.kind == "video" && !s.cover_art);
+    for (n, stream) in videos.enumerate() {
+        stream.picture = crate::probe::decoded_picture(path, n).await;
+        if stream.picture.is_none() {
+            return Err(format!(
+                "the check could not run: no picture decoded from {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Encoders round an odd side up to even. Any other difference is padding,
+/// cropping or a wrong turn.
+fn same_picture(had: (u32, u32), has: (u32, u32)) -> Result<(), String> {
+    let fits = |had: u32, has: u32| has == had || has == had + (had & 1);
+    if fits(had.0, has.0) && fits(had.1, has.1) {
+        return Ok(());
+    }
+    Err(format!(
+        "the output picture is {}x{} and the original is {}x{}",
+        has.0, has.1, had.0, had.1
+    ))
 }
 
 /// Every packet and header of `path`, without decoding.

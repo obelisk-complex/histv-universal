@@ -88,7 +88,7 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
         core: {
           invoke: async (command, args) => {
             calls.push({ command, args });
-            if (replies[command]) return replies[command]();
+            if (replies[command]) return replies[command](args);
             if (command === 'get_queue') return queue.map(item => ({ ...item }));
             if (command === 'preflight_check') return [];
             return null;
@@ -382,5 +382,29 @@ describe('Encoder line', () => {
     assert.equal(line([h264('yuv420p10le'), h264('yuv420p')]),
       'Encoder: libx264 (SW), H.264; h264_vaapi (HW), H.264');
     assert.equal(line([h264('yuv420p10le')], true), 'Encoder: h264_vaapi (HW), H.264');
+  });
+});
+
+describe('Encoder line for AV1 sizes', () => {
+  const av1 = (videoWidth, videoHeight) =>
+    ({ videoCodec: 'av1', videoWidth, videoHeight, status: 'Pending' });
+  // As the backend answers on AMD VCN 4.
+  const replies = { encoder_writes_size: args => args.width === 1280 && args.height === 720 };
+
+  async function line(items) {
+    const app = loadApp({ replies });
+    app.$('#chk-preserve-av1').checked = true;
+    app.run(`videoEncoders = [{ name: 'av1_vaapi', codecFamily: 'av1', isHardware: true }];
+      queueData = ${JSON.stringify(items)};`);
+    app.run('encoderSummaryText()');
+    await app.settle();
+    return app.run('encoderSummaryText()');
+  }
+
+  it('names libsvtav1 for a size the hardware cannot write', async () => {
+    assert.equal(await line([av1(1366, 768)]), 'Encoder: libsvtav1 (SW), AV1');
+    assert.equal(await line([av1(1280, 720)]), 'Encoder: av1_vaapi (HW), AV1');
+    assert.equal(await line([av1(1366, 768), av1(1280, 720)]),
+      'Encoder: libsvtav1 (SW), AV1; av1_vaapi (HW), AV1');
   });
 });

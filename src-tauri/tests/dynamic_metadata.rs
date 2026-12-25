@@ -66,6 +66,7 @@ case "$name" in *BIG*) head -c 20000 /dev/zero >> "$last" ;; esac
         let ffprobe = format!(
             r#"#!/bin/sh
 case "$*" in
+  *frame=width,height*STUBSRC*) echo '{{"frames":[{{"width":2,"height":2}}]}}' ;;
   *format=format_name,duration*STUBSRC*)
     echo 'stream|index=0|codec_type=video'
     echo 'packet|stream_index=0|pts_time=0|duration_time=1'

@@ -603,6 +603,12 @@ mod gui_commands {
         Ok(warnings)
     }
 
+    /// For the encoder line: whether `encoder` writes this size itself.
+    #[tauri::command]
+    pub async fn encoder_writes_size(encoder: String, width: u32, height: u32) -> bool {
+        encoder::encoder_writes_size(&encoder, width, height).await
+    }
+
     #[tauri::command]
     pub async fn start_batch(
         app: tauri::AppHandle,
@@ -982,6 +988,7 @@ pub fn run() {
         .manage(app_state.clone())
         .manage(Arc::new(events::LogBuffer::new()))
         .invoke_handler(tauri::generate_handler![
+            encoder_writes_size,
             is_flatpak,
             get_themes,
             load_themes,
