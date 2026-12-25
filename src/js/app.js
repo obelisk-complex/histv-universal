@@ -1504,12 +1504,15 @@
     function setupClipboardPaste() {
       document.addEventListener('keydown', async (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
-          // Only paste into the queue area
+          // Only paste into the queue area: a text field keeps its own paste.
           const active = document.activeElement;
-          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+          const typing = active && (active.tagName === 'TEXTAREA'
+            || (active.tagName === 'INPUT' && active.type !== 'checkbox' && active.type !== 'radio'));
+          if (typing) return;
           e.preventDefault();
           try {
-            const text = await navigator.clipboard.readText();
+            // Not `navigator.clipboard`: WebKitGTK refuses it.
+            const text = await invoke('plugin:clipboard-manager|read_text');
             if (text) {
               const paths = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
               if (paths.length > 0) await addFilesToQueue(paths);

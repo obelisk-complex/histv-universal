@@ -81,6 +81,7 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
   const context = vm.createContext({
     console,
     document: doc,
+    navigator: { clipboard: { readText: () => Promise.reject(new Error('NotAllowedError')) } },
     window: {
       addEventListener() {},
       __TAURI__: {
@@ -111,6 +112,8 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
     $: get,
     doc,
     settle,
+    calls,
+    run: code => vm.runInContext(code, context),
     commands: () => calls.map(c => c.command),
     startCalls: () => calls.filter(c => c.command === 'start_batch'),
     dialogOpen: () => get('#modal-delete-confirm').classList.contains('visible'),
@@ -325,5 +328,34 @@ describe('One start at a time', () => {
     app.$('#txt-output-folder').focus();
     await app.emit('batch-started');
     assert.equal(app.doc.activeElement, app.$('#txt-output-folder'));
+  });
+});
+
+describe('Ctrl+V into the queue', () => {
+  // WebKitGTK refuses the web clipboard API, so the paths come from the plugin.
+  async function paste(focus = {}) {
+    const app = loadApp({ replies: {
+      'plugin:clipboard-manager|read_text': () => '/films/a.mkv\n/films/b c.mp4\n',
+      add_files_to_queue: () => ({ startIndex: 0, count: 0 }),
+    } });
+    Object.assign(app.doc.activeElement, focus);
+    app.run('setupClipboardPaste();');
+    app.doc.dispatch('keydown', { key: 'v', ctrlKey: true });
+    await app.settle();
+    return app;
+  }
+  const added = app => app.calls.filter(c => c.command === 'add_files_to_queue');
+
+  it('adds each pasted path', async () => {
+    const app = await paste();
+    assert.deepEqual([...added(app)[0].args.paths], ['/films/a.mkv', '/films/b c.mp4']);
+  });
+
+  it('works after a row checkbox was clicked', async () => {
+    assert.equal(added(await paste({ tagName: 'INPUT', type: 'checkbox' })).length, 1);
+  });
+
+  it('leaves a paste into a text field alone', async () => {
+    assert.equal(added(await paste({ tagName: 'INPUT', type: 'text' })).length, 0);
   });
 });
