@@ -1731,7 +1731,6 @@ dependencies = [
  "libc",
  "notify-rust",
  "proptest",
- "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -1746,7 +1745,6 @@ dependencies = [
  "tauri-plugin-shell",
  "tempfile",
  "tokio",
- "uuid",
 ]
 
 [[package]]

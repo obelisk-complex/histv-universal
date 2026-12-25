@@ -34,8 +34,6 @@ tauri-plugin-shell = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "fs", "time", "sync", "io-util", "io-std", "test-util"] }
-uuid = { version = "1", features = ["v4"], optional = true }
-regex = "1"
 reqwest = { version = "0.13", features = ["stream"], optional = true }
 futures-util = { version = "0.3", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
@@ -59,7 +57,6 @@ custom-protocol = [
     "dep:tauri-plugin-clipboard-manager",
     "dep:tauri-plugin-fs",
     "dep:tauri-plugin-shell",
-    "dep:uuid",
 ]
 downloader = ["dep:reqwest", "dep:futures-util"]
 cli = ["dep:clap", "dep:indicatif", "dep:ctrlc", "dep:console"]
