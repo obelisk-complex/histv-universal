@@ -199,6 +199,7 @@ pub fn mp4box_command() -> tokio::process::Command {
 
     #[allow(unused_mut)]
     let mut cmd = tokio::process::Command::new(&path);
+    cmd.kill_on_drop(true);
     #[cfg(target_os = "windows")]
     crate::ffmpeg::hide_window(&mut cmd);
     cmd

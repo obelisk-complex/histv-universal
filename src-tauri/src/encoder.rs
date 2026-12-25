@@ -1937,7 +1937,12 @@ struct RemoveOnDrop(Option<std::path::PathBuf>);
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         if let Some(ref p) = self.0 {
-            let _ = std::fs::remove_file(p);
+            crate::output_install::remove_unfinished(p);
+            // The DV and HDR10+ steps write beside it under these names.
+            let ext = p.extension().unwrap_or_default().to_string_lossy();
+            for step in ["histv-dv.mp4".to_string(), format!("hdr10p.{ext}")] {
+                let _ = std::fs::remove_file(p.with_extension(step));
+            }
         }
     }
 }
@@ -3107,8 +3112,8 @@ async fn encode_single_file(
     }
 
     // ── Post-encode processing ──
-    // From here the staged file is installed, or kept and its path logged.
-    temp_guard.0 = None;
+    // It installs the staged file, or keeps it and logs its path. Until it
+    // returns, the guard still removes the file if the app closes.
     let success = handle_post_encode(
         idx,
         queue,
@@ -3140,6 +3145,7 @@ async fn encode_single_file(
         sink,
     )
     .await;
+    temp_guard.0 = None;
 
     if success {
         EncodeFileResult::Done
@@ -5052,6 +5058,14 @@ pub fn validate_output_folder(path: &std::path::Path) -> Result<(), String> {
         .map_err(|e| format!("Output folder '{}' is not writable: {e}", path.display()))?;
     let _ = std::fs::remove_file(&test_path);
     Ok(())
+}
+
+/// Stop a running batch for good, as when the app closes: ffmpeg is killed
+/// and unfinished output removed. Ask the batch to cancel first, so that a
+/// pending prompt returns.
+pub async fn stop_batch(task: tokio::task::JoinHandle<()>) {
+    task.abort();
+    let _ = task.await;
 }
 
 #[cfg(test)]

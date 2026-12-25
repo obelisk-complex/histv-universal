@@ -97,6 +97,12 @@ pub struct AddResult {
 /// instead of allocating a lowercase String per path.
 fn is_supported_extension(path: &str) -> bool {
     let p = Path::new(path);
+    // An unfinished output left behind is not a video to encode.
+    if p.file_name()
+        .is_some_and(|n| crate::output_install::is_staged_name(&n.to_string_lossy()))
+    {
+        return false;
+    }
     if let Some(ext) = p.extension() {
         let ext_os = ext.to_string_lossy();
         SUPPORTED_EXTENSIONS
@@ -376,6 +382,29 @@ mod tests {
             source_bytes: 0,
             probe: ProbeResult::default(),
         }
+    }
+
+    #[test]
+    fn staging_files_are_never_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        // This version's names, its DV and HDR10+ steps', and 2.6.0's.
+        let staged = [
+            "a.histv-tmp-0123456789abcdef-1-0.mkv",
+            "a.histv-tmp-0123456789abcdef-1-0.histv-dv.mp4",
+            "a.histv-tmp.mkv",
+        ];
+        for name in staged.iter().chain(&["a.mkv"]) {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        let mut queue = Vec::new();
+        let folder = dir.path().to_string_lossy().into_owned();
+        add_paths_to_queue(&mut queue, &[folder]);
+        for name in staged {
+            let file = dir.path().join(name).to_string_lossy().into_owned();
+            add_paths_to_queue(&mut queue, &[file]);
+        }
+        let names: Vec<&str> = queue.iter().map(|i| i.file_name.as_str()).collect();
+        assert_eq!(names, ["a.mkv"]);
     }
 
     #[test]

@@ -56,6 +56,9 @@ pub struct AppState {
     pub ffmpeg_missing: AtomicBool,
     #[cfg(feature = "custom-protocol")]
     pub themes: RwLock<Vec<Theme>>,
+    /// The running batch, to stop it when the app closes.
+    #[cfg(feature = "custom-protocol")]
+    pub batch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 // ── Tauri commands ──────────────────────────────────────────────
@@ -695,7 +698,7 @@ mod gui_commands {
             index_map: index_map.clone(),
         });
 
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let (done, failed, skipped, _was_cancelled) = encoder::run_encode_loop(
                 mapping_sink.as_ref(),
                 batch_ctrl.as_ref(),
@@ -740,6 +743,9 @@ mod gui_commands {
                 b.running = false;
             }
         });
+        if let Ok(mut slot) = state_arc.batch_task.lock() {
+            *slot = Some(task);
+        }
 
         Ok(())
     }
@@ -898,7 +904,9 @@ pub fn run() {
         encoder_detection_done: AtomicBool::new(false),
         ffmpeg_missing: AtomicBool::new(false),
         themes: RwLock::new(Vec::new()),
+        batch_task: std::sync::Mutex::new(None),
     });
+    let state_for_exit = app_state.clone();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1008,8 +1016,31 @@ pub fn run() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(move |_, event| {
+            // Closing the window or quitting must not leave ffmpeg running.
+            if let tauri::RunEvent::Exit = event {
+                stop_running_batch(&state_for_exit);
+            }
+        });
+}
+
+#[cfg(feature = "custom-protocol")]
+fn stop_running_batch(state: &AppState) {
+    let Some(task) = state.batch_task.lock().ok().and_then(|mut t| t.take()) else {
+        return;
+    };
+    tauri::async_runtime::block_on(async {
+        // Releases a batch waiting on an overwrite or fallback prompt.
+        state.batch.lock().await.cancel_all = true;
+        // A step that cannot be interrupted must not keep the app open.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            encoder::stop_batch(task),
+        )
+        .await;
+    });
 }
 
 // Note: Window close confirmation during a batch (§16.4) is handled in the
