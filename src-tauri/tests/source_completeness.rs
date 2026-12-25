@@ -1155,3 +1155,41 @@ fn a_cancelled_check_leaves_only_the_original() {
         assert_eq!((files(dir.path()), files(&out)), (1, 0), "{tag}");
     }
 }
+
+#[test]
+fn a_folder_that_cannot_be_written_is_named_and_nothing_is_encoded() {
+    use std::os::unix::fs::PermissionsExt;
+    if !setup() {
+        return;
+    }
+    let lock = |dir: &Path, mode: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (mode, staged) in [
+        ("replace", false),
+        ("replace", true),
+        ("beside", false),
+        ("folder", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        let src = from.join("h.mp4");
+        plain(&src);
+        let locked = if mode == "folder" { &out } else { &from };
+        lock(locked, 0o555);
+        // Root writes there anyway.
+        if std::fs::write(locked.join("try"), b"").is_ok() {
+            return;
+        }
+        let (item, log) = run(&src, &settings(mode, &out, ENCODE), staged);
+        lock(locked, 0o755);
+        let tag = format!("{mode} staged {staged}\n{log}");
+        assert_eq!(item.status, QueueItemStatus::Failed, "{tag}");
+        assert!(log.contains("cannot write to "), "{tag}");
+        assert!(!log.contains("CMD"), "{tag}");
+        assert!(src.exists(), "{tag}");
+    }
+}
