@@ -10,7 +10,8 @@
 //! - the output has as many video, audio and subtitle tracks;
 //! - each video and audio track of the output is as long as the source's;
 //! - what changes partway (picture size, pixel shape, channel count) changes
-//!   in the output too.
+//!   in the output too;
+//! - the output's audio decodes.
 //!
 //! Anything that cannot be read or measured keeps the source.
 
@@ -36,6 +37,69 @@ pub struct Check<'a> {
     pub webp: Option<(f64, (u32, u32))>,
     /// Compatibility mode: subtitle styling and fonts are not carried, by choice.
     pub compat: bool,
+    /// The source's length as probed, for progress. Zero when not known.
+    pub duration_secs: f64,
+}
+
+/// How far one step of the check is through its file.
+struct Meter<'a> {
+    sink: &'a dyn EventSink,
+    step: &'static str,
+    total: f64,
+    /// The first timestamp seen: files need not start at zero.
+    origin: Option<f64>,
+    shown: f64,
+}
+
+impl<'a> Meter<'a> {
+    fn new(check: &Check<'_>, sink: &'a dyn EventSink, step: &'static str) -> Self {
+        sink.check_progress(step, 0.0);
+        Self {
+            sink,
+            step,
+            total: check.duration_secs,
+            origin: None,
+            shown: 0.0,
+        }
+    }
+
+    /// The step has reached the timestamp `secs`.
+    fn at(&mut self, secs: f64) {
+        if self.total <= 0.0 {
+            return;
+        }
+        let done = secs - *self.origin.get_or_insert(secs);
+        let percent = (done / self.total * 100.0).clamp(0.0, 100.0).floor();
+        if percent > self.shown {
+            self.shown = percent;
+            self.sink.check_progress(self.step, percent);
+        }
+    }
+
+    /// A line of ffprobe's `-of compact` output.
+    fn frame(&mut self, line: &str) {
+        if let Some(secs) = field(line, "best_effort_timestamp_time").and_then(seconds) {
+            self.at(secs);
+        }
+    }
+
+    /// A line of ffmpeg's `-progress` output, which counts from zero.
+    fn progress(&mut self, line: &str) {
+        let done = line
+            .strip_prefix("out_time_us=")
+            .and_then(|v| v.parse::<f64>().ok());
+        if let Some(done) = done {
+            self.origin = Some(0.0);
+            self.at(done / 1_000_000.0);
+        }
+    }
+}
+
+/// The value of `key` on a line of ffprobe's `-of compact` output.
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split('|')
+        .filter_map(|f| f.split_once('='))
+        .find_map(|(k, v)| (k == key).then_some(v))
 }
 
 /// `Ok` when the output carries all of the source. `Err` says why the source
@@ -49,7 +113,8 @@ pub async fn verify(
         return Err("the original is cut short".into());
     }
     if let Some((wanted, size)) = check.webp {
-        let mut output = scan(check.output, control).await?;
+        let meter = Meter::new(check, sink, "Reading the new file");
+        let mut output = scan(check.output, control, meter).await?;
         measure(&mut output, check.output, control).await?;
         if let Some(has) = output.kind("video").next().and_then(|s| s.picture) {
             same_picture(size, has)?;
@@ -61,7 +126,8 @@ pub async fn verify(
         return reaches("output video", length, wanted);
     }
 
-    let mut source = scan(check.source, control).await?;
+    let meter = Meter::new(check, sink, "Reading the original");
+    let mut source = scan(check.source, control, meter).await?;
     // A transport stream declares no length, so a cut one shows only here.
     if source.format.contains("mpegts") {
         let whole = whole_packets(check.source).await.map_err(could_not_run)?;
@@ -75,17 +141,21 @@ pub async fn verify(
         return Err(format!("read errors in the original: {error}"));
     }
     source.reaches_declared_length()?;
-    let mut output = scan(check.output, control).await?;
+    let meter = Meter::new(check, sink, "Reading the new file");
+    let mut output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
     measure(&mut source, check.source, control).await?;
     measure(&mut output, check.output, control).await?;
     compare(&source, &output, check.compat)?;
-    same_shape_changes(check, &source, &output, control).await?;
-    same_channel_changes(check, &source, &output, control).await?;
+    same_shape_changes(check, &source, &output, control, sink).await?;
+    same_channel_changes(check, &source, &output, control, sink).await?;
+    same_sample_rates(check, &source, &output, control, sink).await?;
+    output_sound_decodes(check, &source, control, sink).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
     }
+    sink.check_progress("Checking the subtitles", 0.0);
     let had = crate::subtitles::extract(check.source, &converted, control).await?;
     let has = crate::subtitles::extract(check.output, &converted, control).await?;
     for (had, has) in had.iter().zip(&has) {
@@ -220,11 +290,7 @@ impl Scan {
     fn read(&mut self, line: &str) {
         let mut fields = line.split('|');
         let section = fields.next().unwrap_or_default();
-        let field = |key: &str| {
-            line.split('|')
-                .filter_map(|f| f.split_once('='))
-                .find_map(|(k, v)| (k == key).then_some(v))
-        };
+        let field = |key: &str| field(line, key);
         let index = |key: &str| field(key).and_then(|v| v.parse::<u64>().ok());
         match section {
             "packet" => {
@@ -314,9 +380,7 @@ impl Scan {
 
     /// The subtitle tracks in the order ffmpeg numbers them.
     fn subtitles(&self) -> Vec<&Stream> {
-        let mut tracks: Vec<&Stream> = self.kind("subtitle").collect();
-        tracks.sort_by_key(|s| s.index);
-        tracks
+        self.kind("subtitle").collect()
     }
 
     fn start(&self) -> f64 {
@@ -473,6 +537,110 @@ fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
     Ok(())
 }
 
+/// Each sample rate audio track `n` of `path` decodes to.
+async fn sample_rates(
+    check: &Check<'_>,
+    path: &Path,
+    n: usize,
+    control: &dyn BatchControl,
+    mut meter: Meter<'_>,
+) -> Result<Vec<u32>, String> {
+    let mut cmd = crate::ffmpeg::ffmpeg_command();
+    cmd.args(["-v", "info", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    if check.threads > 0 {
+        cmd.args(["-threads", &check.threads.to_string()]);
+    }
+    cmd.arg("-i")
+        .arg(path)
+        .args(["-map", &format!("0:a:{n}"), "-af", "ashowinfo"])
+        .args(["-f", "null", "-"]);
+    below_normal(&mut cmd, check.low_priority);
+    // ffprobe gives no rate for a frame; this filter logs it.
+    let note = |found: &mut Vec<u32>, line: &str| {
+        let rate = line
+            .starts_with("[Parsed_ashowinfo")
+            .then(|| line.split_whitespace())
+            .and_then(|mut words| words.find_map(|w| w.strip_prefix("rate:")?.parse().ok()));
+        if let Some(rate) = rate.filter(|r| !found.contains(r)) {
+            found.push(rate);
+        }
+    };
+    let each = |line: &str| meter.progress(line);
+    let (status, found) =
+        watch(cmd, Stdio::null(), check.low_priority, control, each, note).await?;
+    if !status.success() {
+        return Err(format!("the check could not run: {status}"));
+    }
+    Ok(found)
+}
+
+/// `Err` when a track of AAC changes sample rate partway and its copy does not.
+/// The copy keeps every packet but states one rate over them all, and between
+/// close rates such as 48 and 44.1 kHz it decodes without an error.
+async fn same_sample_rates(
+    check: &Check<'_>,
+    source: &Scan,
+    output: &Scan,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<(), String> {
+    let tracks = source.kind("audio").zip(output.kind("audio"));
+    for (n, (a, b)) in tracks.enumerate() {
+        if !(a.codec.starts_with("aac") && a.codec == b.codec) {
+            continue;
+        }
+        let meter = Meter::new(check, sink, "Checking the original's sample rate");
+        let had = sample_rates(check, check.source, n, control, meter).await?;
+        if had.len() < 2 {
+            continue;
+        }
+        let meter = Meter::new(check, sink, "Checking the new file's sample rate");
+        let has = sample_rates(check, check.output, n, control, meter).await?;
+        if had.iter().any(|r| !has.contains(r)) {
+            return Err("the original changes sample rate partway and the output does not".into());
+        }
+    }
+    Ok(())
+}
+
+/// `Err` when the output's audio does not decode. A copy can hold every packet
+/// and still be unreadable, as AAC is after its channel layout changes.
+async fn output_sound_decodes(
+    check: &Check<'_>,
+    source: &Scan,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<(), String> {
+    if source.kind("audio").next().is_none() {
+        return Ok(());
+    }
+    let mut meter = Meter::new(check, sink, "Checking the new file's sound");
+    let mut cmd = crate::ffmpeg::ffmpeg_command();
+    cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    if check.threads > 0 {
+        cmd.args(["-threads", &check.threads.to_string()]);
+    }
+    cmd.arg("-i")
+        .arg(check.output)
+        .args(["-map", "0:a", "-f", "null", "-"]);
+    below_normal(&mut cmd, check.low_priority);
+    let each = |line: &str| meter.progress(line);
+    let (status, error) = watch(
+        cmd,
+        Stdio::null(),
+        check.low_priority,
+        control,
+        each,
+        first_error,
+    )
+    .await?;
+    match error {
+        Some(error) => Err(format!("the new file's sound does not decode: {error}")),
+        None if !status.success() => Err(format!("the check could not run: {status}")),
+        None => Ok(()),
+    }
+}
+
 /// How long reading a first picture may take.
 const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -507,13 +675,14 @@ async fn shapes(
     path: &Path,
     n: usize,
     control: &dyn BatchControl,
+    mut meter: Meter<'_>,
 ) -> Result<(Vec<Shape>, u8), String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
         .args(["-threads", &check.threads.to_string()])
         .args([
             "-show_entries",
-            "frame=width,height,sample_aspect_ratio,pix_fmt",
+            "frame=width,height,sample_aspect_ratio,pix_fmt,best_effort_timestamp_time",
         ])
         .args(["-of", "compact"])
         .arg(path);
@@ -521,6 +690,7 @@ async fn shapes(
     let mut found = Vec::new();
     let mut deepest = 8;
     run(cmd, check.low_priority, control, |line| {
+        meter.frame(line);
         if let Some(shape) = shape(line).filter(|s| !found.contains(s)) {
             found.push(shape);
         }
@@ -541,6 +711,7 @@ async fn coded_aspects(
     path: &Path,
     n: usize,
     control: &dyn BatchControl,
+    mut meter: Meter<'_>,
 ) -> Result<Vec<(u64, u64)>, String> {
     let mut demux = crate::ffmpeg::ffmpeg_command();
     demux
@@ -570,11 +741,15 @@ async fn coded_aspects(
 
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-skip_frame", "nokey", "-f", "mpegts"])
-        .args(["-show_entries", "frame=width,height,sample_aspect_ratio"])
+        .args([
+            "-show_entries",
+            "frame=width,height,sample_aspect_ratio,best_effort_timestamp_time",
+        ])
         .args(["-of", "compact", "-i", "-"]);
     below_normal(&mut cmd, check.low_priority);
     let mut found = Vec::new();
     run_fed(cmd, stream, check.low_priority, control, |line| {
+        meter.frame(line);
         if let Some((_, _, x, y)) = shape(line) {
             if !found.contains(&(x, y)) {
                 found.push((x, y));
@@ -621,6 +796,7 @@ async fn same_shape_changes(
     source: &Scan,
     output: &Scan,
     control: &dyn BatchControl,
+    sink: &dyn EventSink,
 ) -> Result<(), String> {
     let lost = |what: &str| {
         Err(format!(
@@ -632,11 +808,13 @@ async fn same_shape_changes(
         .iter()
         .any(|f| source.format.contains(f));
     for (n, (a, b)) in source.kind("video").zip(output.kind("video")).enumerate() {
-        let (had, deepest) = shapes(check, check.source, n, control).await?;
+        let meter = Meter::new(check, sink, "Checking the original's picture");
+        let (had, deepest) = shapes(check, check.source, n, control, meter).await?;
         // `compare` has only the depth the header states, the first part's.
         let deeper = !check.compat && deepest > crate::probe::bit_depth(&b.pix_fmt);
         if had.len() > 1 || deeper {
-            let (has, kept) = shapes(check, check.output, n, control).await?;
+            let meter = Meter::new(check, sink, "Checking the new file's picture");
+            let (has, kept) = shapes(check, check.output, n, control, meter).await?;
             if deeper && kept < deepest {
                 return Err(format!(
                     "the output is {kept}-bit and the original is {deepest}-bit"
@@ -653,9 +831,11 @@ async fn same_shape_changes(
             }
         }
         if overrides && matches!(a.codec.as_str(), "h264" | "mpeg2video") {
-            let had = coded_aspects(check, check.source, n, control).await?;
+            let meter = Meter::new(check, sink, "Checking the original's pixel shape");
+            let had = coded_aspects(check, check.source, n, control, meter).await?;
             if had.len() > 1 {
-                let has = coded_aspects(check, check.output, n, control).await?;
+                let meter = Meter::new(check, sink, "Checking the new file's pixel shape");
+                let has = coded_aspects(check, check.output, n, control, meter).await?;
                 if had.iter().any(|a| !has.contains(a)) {
                     return lost("pixel aspect");
                 }
@@ -671,20 +851,21 @@ async fn most_channels(
     check: &Check<'_>,
     path: &Path,
     control: &dyn BatchControl,
+    mut meter: Meter<'_>,
 ) -> Result<std::collections::HashMap<u64, u64>, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "a", "-of", "compact"])
-        .args(["-show_entries", "frame=stream_index,channels"])
+        .args([
+            "-show_entries",
+            "frame=stream_index,channels,best_effort_timestamp_time",
+        ])
         .arg(path);
     below_normal(&mut cmd, check.low_priority);
     let mut most = std::collections::HashMap::new();
     run(cmd, check.low_priority, control, |line| {
-        let field = |key: &str| {
-            line.split('|')
-                .filter_map(|f| f.split_once('='))
-                .find_map(|(k, v)| (k == key).then(|| v.parse::<u64>().ok())?)
-        };
-        if let (Some(index), Some(channels)) = (field("stream_index"), field("channels")) {
+        meter.frame(line);
+        let number = |key| field(line, key).and_then(|v| v.parse::<u64>().ok());
+        if let (Some(index), Some(channels)) = (number("stream_index"), number("channels")) {
             let seen = most.entry(index).or_insert(0);
             *seen = channels.max(*seen);
         }
@@ -700,11 +881,13 @@ async fn same_channel_changes(
     source: &Scan,
     output: &Scan,
     control: &dyn BatchControl,
+    sink: &dyn EventSink,
 ) -> Result<(), String> {
     if source.kind("audio").next().is_none() {
         return Ok(());
     }
-    let had = most_channels(check, check.source, control).await?;
+    let meter = Meter::new(check, sink, "Checking the original's sound");
+    let had = most_channels(check, check.source, control, meter).await?;
     let mut has = None;
     for (a, b) in source.kind("audio").zip(output.kind("audio")) {
         let most = had.get(&a.index).copied().unwrap_or(0);
@@ -713,7 +896,8 @@ async fn same_channel_changes(
         }
         // A copied track declares its first layout too.
         if has.is_none() {
-            has = Some(most_channels(check, check.output, control).await?);
+            let meter = Meter::new(check, sink, "Checking the new file's channels");
+            has = Some(most_channels(check, check.output, control, meter).await?);
         }
         let out = has.as_ref().and_then(|h| h.get(&b.index).copied());
         let out = out.unwrap_or(b.channels);
@@ -761,7 +945,11 @@ fn same_picture(had: (u32, u32), has: (u32, u32)) -> Result<(), String> {
 }
 
 /// Every packet and header of `path`, without decoding.
-async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
+async fn scan(
+    path: &Path,
+    control: &dyn BatchControl,
+    mut meter: Meter<'_>,
+) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
@@ -772,7 +960,16 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
         )
         .arg(path);
     let mut scan = Scan::default();
-    scan.error = run(cmd, false, control, |line| scan.read(line)).await?;
+    scan.error = run(cmd, false, control, |line| {
+        if let Some(secs) = field(line, "pts_time").and_then(seconds) {
+            meter.at(secs);
+        }
+        scan.read(line);
+    })
+    .await?;
+    // Packets came first, so tracks are in the order of their first packet;
+    // ffmpeg numbers them by index, and pairs are made by that number.
+    scan.streams.sort_by_key(|s| s.index);
     if scan.kind("video").next().is_none() {
         return Err(format!(
             "the check could not run: no video found in {}",
@@ -822,15 +1019,9 @@ async fn decode(
     }
     cmd.args(["-f", "null", "-"]);
     below_normal(&mut cmd, check.low_priority);
-    let total = source.declared().unwrap_or(0.0);
+    let mut meter = Meter::new(check, sink, "Checking the original");
     let error = run(cmd, check.low_priority, control, |line| {
-        let done = line
-            .strip_prefix("out_time_us=")
-            .and_then(|v| v.parse::<f64>().ok());
-        if let (Some(done), true) = (done, total > 0.0) {
-            let secs = done / 1_000_000.0;
-            sink.file_progress((secs / total * 100.0).min(100.0), secs, total, None);
-        }
+        meter.progress(line)
     })
     .await?;
     match error {
@@ -905,6 +1096,13 @@ impl Position {
     }
 }
 
+/// Keeps the first line of stderr that reports an error.
+fn first_error(first: &mut Option<String>, line: &str) {
+    if first.is_none() {
+        *first = input_error(line);
+    }
+}
+
 /// Run `cmd`, handing each line of stdout to `each`. Returns the first error
 /// it reports, or an `Err` when it could not finish. A tool that stops getting
 /// anywhere, and changes none of the files it was given, is killed.
@@ -919,12 +1117,30 @@ pub(crate) async fn run(
 
 /// `run`, with `input` as the tool's stdin.
 async fn run_fed(
+    cmd: tokio::process::Command,
+    input: Stdio,
+    low_priority: bool,
+    control: &dyn BatchControl,
+    each: impl FnMut(&str),
+) -> Result<Option<String>, String> {
+    let (status, first) = watch(cmd, input, low_priority, control, each, first_error).await?;
+    match (status.success(), first) {
+        (true, first) => Ok(first),
+        (false, Some(first)) => Err(format!("read errors in the original: {first}")),
+        (false, None) => Err(format!("the check could not run: {status}")),
+    }
+}
+
+/// Run `cmd` to its end, handing each line of stdout to `each` and gathering
+/// from stderr what `note` keeps. Stops as `run` does.
+async fn watch<S: Default + Send + 'static>(
     mut cmd: tokio::process::Command,
     input: Stdio,
     low_priority: bool,
     control: &dyn BatchControl,
     mut each: impl FnMut(&str),
-) -> Result<Option<String>, String> {
+    note: fn(&mut S, &str),
+) -> Result<(std::process::ExitStatus, S), String> {
     let mut written = stall::files(cmd.as_std().get_args());
     let mut child = cmd
         .kill_on_drop(true)
@@ -940,11 +1156,11 @@ async fn run_fed(
     // Drained as it arrives, so a damaged file cannot fill the pipe and stall.
     let errors = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).split(b'\n');
-        let mut first = None;
+        let mut noted = S::default();
         while let Ok(Some(line)) = lines.next_segment().await {
-            first = first.or_else(|| input_error(&String::from_utf8_lossy(&line)));
+            note(&mut noted, &String::from_utf8_lossy(&line));
         }
-        first
+        noted
     });
     let mut lines = BufReader::new(stdout).split(b'\n');
     let mut watch = stall::Watch::new(stall::helper_limit());
@@ -984,12 +1200,7 @@ async fn run_fed(
         }
     }
     let status = child.wait().await.map_err(could_not_run)?;
-    let first = errors.await.ok().flatten();
-    match (status.success(), first) {
-        (true, first) => Ok(first),
-        (false, Some(first)) => Err(format!("read errors in the original: {first}")),
-        (false, None) => Err(format!("the check could not run: {status}")),
-    }
+    Ok((status, errors.await.unwrap_or_default()))
 }
 
 #[cfg(test)]

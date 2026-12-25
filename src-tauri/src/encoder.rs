@@ -3176,7 +3176,6 @@ async fn handle_post_encode(
         loss.not_checked = !removes_source;
         let incomplete = if removes_source {
             let msg = format!("  Checking the output against {}", queue[idx].file_name);
-            sink.batch_status(msg.trim_start());
             sink.log(&msg);
             let size = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).ok();
             let encoded = std::path::Path::new(item_full_path);
@@ -3190,6 +3189,7 @@ async fn handle_post_encode(
                         threads: settings.threads,
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
+                        duration_secs: item_duration_secs,
                         webp: is_animated_webp.then(|| {
                             let probe = &queue[idx].probe;
                             let size = (probe.video_width, probe.video_height);
