@@ -1100,8 +1100,8 @@ impl OutputRange {
 }
 
 /// In replace mode, and with delete source, a re-encode that loses Dolby
-/// Vision or HDR10+ keeps the original. Say so on the pre-flight rows, and add
-/// the rows SDR output would otherwise not get.
+/// Vision or HDR10+, or depth beyond 10 bits, keeps the original. Say so on
+/// the pre-flight rows, and add the rows that would otherwise be missing.
 pub fn mark_kept_originals(
     warnings: &mut Vec<PreflightWarning>,
     queue: &[QueueItem],
@@ -1137,6 +1137,29 @@ pub fn mark_kept_originals(
                     });
                 }
             }
+        }
+    }
+    // Outputs hold at most 10 bits, and pictures 8. Compatibility mode writes
+    // 8 by choice and replaces.
+    for item in queue {
+        if out.compat || item.status != QueueItemStatus::Pending {
+            continue;
+        }
+        let depth = crate::probe::bit_depth(&item.probe.pix_fmt);
+        let codec = item.probe.video_codec.as_str();
+        let written = if matches!(codec, "gif" | "apng" | "mjpeg" | "webp") {
+            8
+        } else {
+            10
+        };
+        if depth > written {
+            warnings.push(PreflightWarning {
+                file_name: item.file_name.clone(),
+                source_type: format!("{depth}-bit video"),
+                best_possible: format!("{depth}-bit output"),
+                actual_outcome: format!("{written}-bit output"),
+                missing_tool: None,
+            });
         }
     }
     for w in warnings {
@@ -5574,6 +5597,50 @@ mod tests {
             warnings[0].actual_outcome,
             "SDR conversion, not replaced if re-encoded"
         );
+    }
+
+    #[test]
+    fn preflight_warns_of_originals_deeper_than_any_output() {
+        let item = |name: &str, codec: &str, pix_fmt: &str| {
+            let mut item = crate::test_helpers::make_queue_item(
+                name,
+                QueueItemStatus::Pending,
+                crate::test_helpers::synthetic_probe(codec, 10.0, 60.0, false),
+            );
+            item.probe.pix_fmt = pix_fmt.into();
+            item
+        };
+        let queue = vec![
+            item("a.mkv", "hevc", "yuv420p12le"),
+            item("b.mkv", "hevc", "yuv420p10le"),
+            item("c.png", "apng", "rgb48be"),
+        ];
+        let rows = |mode: &str, compat: bool| {
+            let mut settings = BatchRequest::deserialize(serde_json::json!({}))
+                .unwrap()
+                .into_batch_settings();
+            settings.output_mode = mode.into();
+            settings.delete_source = false;
+            let out = OutputRange {
+                compat,
+                preserve_hdr: true,
+            };
+            let mut warnings = Vec::new();
+            mark_kept_originals(&mut warnings, &queue, out, &settings);
+            warnings
+                .into_iter()
+                .map(|w| format!("{}: {} - {}", w.file_name, w.source_type, w.actual_outcome))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows("replace", false),
+            [
+                "a.mkv: 12-bit video - 10-bit output, not replaced if re-encoded",
+                "c.png: 16-bit video - 8-bit output, not replaced if re-encoded",
+            ]
+        );
+        assert!(rows("replace", true).is_empty());
+        assert!(rows("folder", false).is_empty());
     }
 
     #[cfg(feature = "dovi")]

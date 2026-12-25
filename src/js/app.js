@@ -2708,6 +2708,9 @@
         const tbody = $('#preflight-table-body');
         tbody.innerHTML = '';
         const hasMissing = warnings.some(w => w.missingTool);
+        $('#modal-preflight-title').textContent = hasMissing
+          ? 'Some files need additional tools for best results'
+          : 'Some files will not be converted in full';
 
         for (const w of warnings) {
           const tr = document.createElement('tr');
