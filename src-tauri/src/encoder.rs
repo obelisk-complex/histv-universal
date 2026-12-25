@@ -1386,6 +1386,21 @@ struct WaveWork {
     total_waves: u32,
 }
 
+/// Whether a file can be made beside `destination`, by making one.
+fn try_writing(destination: &std::path::Path) -> std::io::Result<()> {
+    let trial = crate::output_install::staged_output_path(destination);
+    std::fs::File::create_new(&trial)?;
+    std::fs::remove_file(trial)
+}
+
+fn cannot_write_message(name: &str, dir: &std::path::Path, e: &std::io::Error) -> String {
+    format!(
+        "  ERROR: {name}: Not converted: cannot write to {} ({e}). \
+         Check that you can save files in that folder.",
+        dir.display()
+    )
+}
+
 /// Move the Dolby Vision MP4 over the HDR10 encode. A failed rename leaves
 /// that encode in place.
 #[cfg(feature = "dovi")]
@@ -2244,7 +2259,7 @@ async fn encode_single_file(
     if let Some(out_dir) = output_file.parent() {
         if settings.output_mode == "beside" && !out_dir.exists() {
             if let Err(e) = std::fs::create_dir_all(out_dir) {
-                let err_msg = format!("  ERROR: Could not create output folder: {e}");
+                let err_msg = cannot_write_message(&item_file_name, out_dir, &e);
                 sink.log(&err_msg);
                 write_log(log_writer, &err_msg);
                 queue[idx].status = QueueItemStatus::Failed;
@@ -2312,6 +2327,21 @@ async fn encode_single_file(
         queue[idx].status = QueueItemStatus::UnverifiedExists;
         sink.queue_item_updated(idx, "UnverifiedExists");
         return EncodeFileResult::Skipped;
+    }
+
+    // A folder that cannot be written would fail every encoder alike. A staged
+    // output's folder may not exist yet: its delivery creates it.
+    if let Some(dir) = destination.parent() {
+        if output_dir_override.is_none() || dir.exists() {
+            if let Err(e) = try_writing(&destination) {
+                let msg = cannot_write_message(&item_file_name, dir, &e);
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::Failed;
+            }
+        }
     }
 
     // Overwrite check. Replace mode replacing its own source needs no prompt;
