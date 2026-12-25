@@ -430,3 +430,15 @@ describe('Encoder line for AV1 sizes', () => {
       'Encoder: libsvtav1 (SW), AV1; av1_vaapi (HW), AV1');
   });
 });
+
+describe('Checking an output against its original', () => {
+  it('names the step and shows how far it is', async () => {
+    const app = loadApp();
+    await app.emit('batch-started');
+    await app.emit('check-progress', ["Checking the original's picture", 42]);
+    assert.equal(app.$('#job-status').textContent, "Checking the original's picture");
+    assert.equal(app.$('#job-progress-text').textContent, '42%');
+    assert.equal(app.$('#progress-bar').style.width, '42%');
+    assert.equal(app.$('#live-status').textContent, "Checking the original's picture");
+  });
+});

@@ -37,6 +37,8 @@ struct Sink {
     logs: Mutex<Vec<String>>,
     /// Cancel the current file as soon as its output is being checked.
     cancel_at_check: bool,
+    /// Each step of the check and how far through it was.
+    checks: Mutex<Vec<(String, f64)>>,
 }
 
 impl EventSink for Sink {
@@ -55,6 +57,12 @@ impl EventSink for Sink {
     fn ffmpeg_download_progress(&self, _: &str) {}
     fn toast(&self, _: &str) {}
     fn post_batch(&self, _: &str, _: u32) {}
+    fn check_progress(&self, step: &str, percent: f64) {
+        self.checks
+            .lock()
+            .unwrap()
+            .push((step.to_string(), percent));
+    }
 }
 
 struct Control<'a>(&'a Sink);
@@ -1755,5 +1763,133 @@ fn a_pixel_aspect_that_changes_inside_mp4_or_mkv_keeps_the_original() {
         let s = settings("replace", dir.path(), COPY);
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+    }
+}
+
+/// Six seconds of AAC in each (channels, sample rate) in turn, as broadcasts
+/// change it.
+fn changing_aac(path: &Path, parts: &[(&str, &str)]) {
+    let args: Vec<[&str; 8]> = parts
+        .iter()
+        .map(|(n, rate)| ["-c:v", "libx264", "-c:a", "aac", "-ac", n, "-ar", rate])
+        .collect();
+    let parts: Vec<(&str, &[&str], u32)> = args.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+    spliced(path, &parts);
+}
+
+/// A copy keeps every packet but only the first part's decoder setup.
+#[test]
+fn copied_aac_that_changes_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for (parts, why) in [
+        (
+            [("6", "48000"), ("2", "48000")],
+            "the new file's sound does not decode",
+        ),
+        ([("2", "48000"), ("2", "32000")], "changes sample rate"),
+        // Decodes without an error, at the wrong speed.
+        ([("2", "48000"), ("2", "44100")], "changes sample rate"),
+    ] {
+        for threshold in [ENCODE, COPY] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("r.ts");
+            changing_aac(&src, &parts);
+            let s = settings("replace", dir.path(), threshold);
+            assert_original_kept(&src, &s, why);
+        }
+    }
+}
+
+/// Every common audio codec, copied or converted as the defaults have it.
+#[test]
+fn healthy_audio_codecs_are_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for (name, audio) in [
+        ("a.mkv", &["ac3", "-ac", "6"][..]),
+        ("a.mkv", &["eac3", "-ac", "6"]),
+        ("a.mkv", &["dca", "-ac", "6", "-strict", "-2"]),
+        ("a.mkv", &["truehd", "-strict", "-2"]),
+        ("a.mkv", &["flac", "-ac", "8"]),
+        ("a.mkv", &["libmp3lame"]),
+        ("a.mkv", &["libopus", "-ac", "6"]),
+        ("a.mkv", &["aac", "-ac", "6"]),
+        ("a.ts", &["aac", "-ac", "6"]),
+        ("a.ts", &["ac3", "-ac", "6"]),
+        ("a.ts", &["eac3"]),
+        ("a.ts", &["libmp3lame"]),
+        ("a.ts", &["aac", "-ar", "44100"]),
+        ("a.avi", &["libmp3lame"]),
+        ("a.mp4", &["aac"]),
+    ] {
+        let mut args = vec!["-c:v", "libx264", "-c:a"];
+        args.extend(audio);
+        assert_replaced(&format!("{name} {audio:?}"), name, VIDEO, &args, false);
+    }
+}
+
+/// An MP4 or MKV that states one aspect over a bitstream that changes it.
+#[test]
+fn a_pixel_aspect_hidden_by_the_containers_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for name in ["c.mp4", "c.mkv"] {
+        for codec in ["libx264", "mpeg2video"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ts = dir.path().join("r.ts");
+            let video = "testsrc2=s=720x576:r=25:d=4";
+            let args = |sar| ["-vf", sar, "-c:v", codec, "-c:a", "aac"];
+            let (a, b) = (args("setsar=16/15"), args("setsar=64/45"));
+            spliced(&ts, &[(video, &a, 0), (video, &b, 0)]);
+            let src = dir.path().join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&ts)
+                .args(["-c", "copy", "-aspect", "4:3"])
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::remove_file(ts).unwrap();
+            let s = settings("replace", dir.path(), ENCODE);
+            assert_original_kept(&src, &s, "pixel aspect");
+        }
+    }
+}
+
+/// The check reads the whole file, several times over: it says how far it is.
+#[test]
+fn the_check_reports_its_progress() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("p.mkv");
+    plain(&src);
+    let sink = Sink::default();
+    let (item, log) = run_into(
+        &sink,
+        &src,
+        &settings("replace", dir.path(), ENCODE),
+        false,
+        None,
+    );
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    let seen = sink.checks.lock().unwrap();
+    for step in [
+        "Reading the original",
+        "Checking the original",
+        "Checking the original's picture",
+        "Checking the original's sound",
+        "Checking the new file's sound",
+    ] {
+        let percents: Vec<f64> = seen.iter().filter(|c| c.0 == step).map(|c| c.1).collect();
+        assert!(percents.len() > 1, "{step}: {seen:?}");
+        assert!(percents.windows(2).all(|w| w[0] < w[1]), "{step}: {seen:?}");
+        assert!(percents[percents.len() - 1] > 90.0, "{step}: {seen:?}");
     }
 }

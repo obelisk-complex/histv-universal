@@ -3214,6 +3214,20 @@
         }
       });
 
+      // The check of an output against its original, one step at a time. It
+      // reads the whole file, so it takes minutes on a long film.
+      listen('check-progress', (event) => {
+        const [step, percent] = event.payload;
+        if (jobStatus.textContent !== step) {
+          jobStatus.textContent = step;
+          announceStatus(step);
+        }
+        progressBar.style.width = percent + '%';
+        if (progressBarContainer) progressBarContainer.setAttribute('aria-valuenow', Math.round(percent));
+        jobProgressText.textContent = `${Math.round(percent)}%`;
+        document.title = `[${step} ${Math.round(percent)}%] - ${defaultTitle}`;
+      });
+
       // Queue item updated (status change) - patch only the affected row
       // instead of walking the entire queue table. Also tracks the currently-
       // encoding row index so the file-progress listener can skip querySelector.

@@ -30,6 +30,9 @@ pub trait EventSink: Send + Sync {
     fn toast(&self, message: &str);
     fn post_batch(&self, action: &str, countdown: u32);
 
+    /// How far one step of the check of an output against its source is.
+    fn check_progress(&self, _step: &str, _percent: f64) {}
+
     // ── Wave-based staging events (Phase 3) ───────────────────
     fn wave_progress(&self, _wave: u32, _total_waves: u32, _file_in_wave: u32, _wave_size: u32) {}
     fn wave_status(&self, _message: &str) {}
@@ -78,6 +81,9 @@ impl<T: EventSink> EventSink for std::sync::Arc<T> {
     }
     fn post_batch(&self, action: &str, countdown: u32) {
         (**self).post_batch(action, countdown)
+    }
+    fn check_progress(&self, step: &str, percent: f64) {
+        (**self).check_progress(step, percent)
     }
     fn wave_progress(&self, w: u32, tw: u32, f: u32, ws: u32) {
         (**self).wave_progress(w, tw, f, ws)

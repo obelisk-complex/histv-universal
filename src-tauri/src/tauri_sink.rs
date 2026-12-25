@@ -166,6 +166,10 @@ impl EventSink for TauriSink {
         );
     }
 
+    fn check_progress(&self, step: &str, percent: f64) {
+        let _ = self.app.emit("check-progress", (step, percent));
+    }
+
     // ── Wave-based staging events (Phase 3) ───────────────────
 
     fn wave_progress(&self, wave: u32, total_waves: u32, file_in_wave: u32, wave_size: u32) {
