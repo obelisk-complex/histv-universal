@@ -27,6 +27,13 @@ function formatEta(secs) {
   return `${h}h ${String(rm).padStart(2,'0')}m`;
 }
 
+// Compatibility mode copies only what it would write: 8-bit 4:2:0 H.264 in SDR.
+function compatReencodes(item, settings) {
+  if (!settings.compat) return false;
+  const codec = (item.videoCodec || '').toLowerCase();
+  return codec !== 'h264' || item.isHdr || !['yuv420p', 'yuvj420p'].includes(item.pixFmt);
+}
+
 function computeTargetBitrateLabel(item, settings) {
   const mbps = item.videoBitrateMbps;
   const sourceCodec = (item.videoCodec || '').toLowerCase();
@@ -44,7 +51,7 @@ function computeTargetBitrateLabel(item, settings) {
   if (mbps > settings.target * 1.15 || (mbps > settings.target && !isSameCodec)) {
     const peak = (settings.target * settings.peakMultiplier).toFixed(1).replace(/\.0$/, '');
     return `${settings.target}/${peak}Mbps (VBR)`;
-  } else if (isNonCopyable) {
+  } else if (isNonCopyable || compatReencodes(item, settings)) {
     if (settings.rcMode === 'CRF') {
       return `CRF ${settings.crf}`;
     }
@@ -76,7 +83,7 @@ function computeEstimatedSize(item, settings) {
   if (mbps > settings.target * 1.15 || (mbps > settings.target && !isSameCodec)) {
     const estimatedBytes = (settings.target * 1000000 * item.durationSecs) / 8;
     return { bytes: Math.round(estimatedBytes), approx: false };
-  } else if (isNonCopyable) {
+  } else if (isNonCopyable || compatReencodes(item, settings)) {
     return { bytes: item.sourceBytes, approx: true };
   } else if (mbps > 0) {
     return { bytes: item.sourceBytes, approx: false };
