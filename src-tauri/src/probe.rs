@@ -118,10 +118,15 @@ pub fn is_compat_video(path: &std::path::Path) -> bool {
         ])
         .arg(path)
         .output();
-    output.is_ok_and(|o| {
-        let shown = String::from_utf8_lossy(&o.stdout);
-        matches!(shown.trim(), "h264,yuv420p" | "h264,yuvj420p")
-    })
+    output.is_ok_and(|o| shows_compat_video(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// ffprobe's "codec,pix_fmt". A transport stream lists the track once more
+/// under its programme, and a rotated one can leave a comma at the end.
+fn shows_compat_video(shown: &str) -> bool {
+    let line = shown.lines().find(|l| !l.is_empty()).unwrap_or_default();
+    let mut fields = line.trim().split(',');
+    fields.next() == Some("h264") && matches!(fields.next(), Some("yuv420p" | "yuvj420p"))
 }
 
 /// The size of `path`'s first decoded picture, which can differ from the size
@@ -966,5 +971,24 @@ mod tests {
         assert_eq!(stream(mirrored), Orientation([-1, 0, 0, 1]));
         assert!(stream(mirrored).is_mirrored());
         assert!(Orientation::from_stream(&serde_json::json!({})).is_upright());
+    }
+}
+
+#[cfg(test)]
+mod compat_tests {
+    use super::shows_compat_video;
+
+    #[test]
+    fn compatible_video_however_ffprobe_lists_it() {
+        for shown in [
+            "h264,yuv420p\n",
+            "h264,yuv420p,\n",
+            "h264,yuvj420p\n\nh264,yuvj420p\n",
+        ] {
+            assert!(shows_compat_video(shown), "{shown:?}");
+        }
+        for shown in ["", "hevc,yuv420p\n", "h264,yuv420p10le,\n"] {
+            assert!(!shows_compat_video(shown), "{shown:?}");
+        }
     }
 }

@@ -1193,3 +1193,14 @@ fn a_folder_that_cannot_be_written_is_named_and_nothing_is_encoded() {
         assert!(src.exists(), "{tag}");
     }
 }
+
+#[test]
+fn compatible_video_is_recognised_in_a_transport_stream() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("h.ts");
+    make(&src, VIDEO, &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
+    assert!(histv_lib::probe::is_compat_video(&src));
+}
