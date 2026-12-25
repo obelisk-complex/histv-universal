@@ -141,7 +141,12 @@ jobs:
           else
             echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | shasum -a 256 -c -
           fi
-          unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
+          # Windows runners have no unzip.
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x ffmpeg.zip -o"$RUNNER_TEMP/ffmpeg" -y
+          else
+            unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
+          fi
           chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
           echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
 
@@ -150,7 +155,7 @@ jobs:
       # it needs to start.
       - name: Run tests (library, integration, CLI binary)
         working-directory: src-tauri
-        run: cargo test --no-default-features --features cli,dovi,downloader
+        run: cargo test --no-default-features --features cli,dovi,downloader --no-fail-fast
 
   # Scan the locked dependency tree for known RustSec advisories. Runs in
   # parallel with the test/check jobs so it doesn't add to the critical path.

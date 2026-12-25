@@ -176,7 +176,8 @@ jobs:
 
           case "$LABEL" in
             windows)
-              URL="https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-${FFMPEG_GYAN_VERSION}-full_build.7z"
+              # gyan.dev's own GitHub mirror; the website drops old versions.
+              URL="https://github.com/GyanD/codexffmpeg/releases/download/${FFMPEG_GYAN_VERSION}/ffmpeg-${FFMPEG_GYAN_VERSION}-full_build.7z"
               echo "Downloading ffmpeg from $URL"
               curl -fSL --retry 3 -o ffmpeg-archive.7z "$URL"
               echo "${FFMPEG_GYAN_SHA256}  ffmpeg-archive.7z" | sha256sum -c -
