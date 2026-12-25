@@ -110,6 +110,7 @@
         <p>The queue now shows sizes and bitrates in full at the default window size. The last VBR peak button is no longer cut off in a narrow window, and long file paths in the overwrite question wrap so that you can read the file name.</p>
         <p>Pasting file paths into the queue with Ctrl+V now works on Linux.</p>
         <p>Closing the window now stops a Custom Command that is still running.</p>
+        <p>Command line: a long file name or warning with accented or other non-English characters no longer crashes the program.</p>
       </description>
     </release>
     <release version="2.6.1" date="2026-12-24">

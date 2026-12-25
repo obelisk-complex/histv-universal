@@ -1263,13 +1263,8 @@ fn hdr_type_label(item: &QueueItem) -> &'static str {
 
 /// Truncate a filename to fit a given width, adding "..." if needed.
 pub(crate) fn truncate_filename(name: &str, max_width: usize) -> String {
-    if name.len() <= max_width {
-        name.to_string()
-    } else if max_width > 3 {
-        format!("{}...", &name[..max_width - 3])
-    } else {
-        name[..max_width].to_string()
-    }
+    let tail = if max_width > 3 { "..." } else { "" };
+    console::truncate_str(name, max_width, tail).into_owned()
 }
 
 /// Source bitrate label for display columns.
@@ -1422,6 +1417,18 @@ mod tests {
     }
 
     // ── truncate_filename ──────────────────────────────────────
+
+    #[test]
+    fn a_long_non_ascii_name_is_cut_between_characters() {
+        // One ASCII byte first, so that every later cut lands inside an "é".
+        let name = format!("a{}.mkv", "é".repeat(40));
+        assert_eq!(
+            truncate_filename(&name, 11),
+            format!("a{}...", "é".repeat(7))
+        );
+        assert_eq!(truncate_filename(&name, 3), "aéé");
+        assert_eq!(truncate_filename(&"é".repeat(8), 10), "é".repeat(8));
+    }
 
     #[test]
     fn test_truncate_short_name() {
