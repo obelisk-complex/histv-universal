@@ -432,7 +432,7 @@ fn input_error(line: &str) -> Option<String> {
 
 /// Run `cmd`, handing each line of stdout to `each`. Returns the first error
 /// it reports, or an `Err` when it could not finish.
-async fn run(
+pub(crate) async fn run(
     mut cmd: tokio::process::Command,
     low_priority: bool,
     control: &dyn BatchControl,

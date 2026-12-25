@@ -1580,7 +1580,8 @@ async fn handle_post_encode(
                 "-i".into(),
                 item_full_path.into(),
                 "-map".into(),
-                "0:v".into(),
+                // Not cover images, which are added afterwards.
+                "0:V".into(),
             ];
             remux_args.extend(audio_map);
 
@@ -1681,6 +1682,26 @@ async fn handle_post_encode(
                 return false;
             }
         }
+
+        // Cover images are added to the finished encode. Not to Dolby Vision
+        // output, whose packaging a second pass could undo. Where they are not
+        // added, the check below keeps the original.
+        if !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+            if let Err(e) = crate::covers::carry(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not add the cover image: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
+        let dst_size = std::fs::metadata(temp_output_file)
+            .map(|m| m.len())
+            .unwrap_or(0);
 
         // Patch stale MKV stream statistics tags with the actual values.
         // Only needed for MKV encodes (not copies, not MP4). Source muxers
@@ -1937,7 +1958,7 @@ fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::Pa
 }
 
 /// Removes an unfinished encode unless disarmed.
-struct RemoveOnDrop(Option<std::path::PathBuf>);
+pub(crate) struct RemoveOnDrop(pub(crate) Option<std::path::PathBuf>);
 
 impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
