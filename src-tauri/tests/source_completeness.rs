@@ -1056,3 +1056,19 @@ fn compatibility_mode_replaces_an_original_with_styled_subtitles_and_fonts() {
         "{log}"
     );
 }
+
+#[test]
+fn a_small_mpeg4_video_is_copied_into_mp4() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("m.mp4");
+    make(&src, VIDEO, &["-c:v", "mpeg4", "-c:a", "aac"]);
+    // As the app runs it: the target codec follows from the source's.
+    let mut s = settings("replace", dir.path(), COPY);
+    (s.codec_family, s.video_encoder) = ("auto".into(), "auto".into());
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(video_codec(&src), "mpeg4", "{log}");
+}

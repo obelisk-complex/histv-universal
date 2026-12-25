@@ -2851,7 +2851,12 @@ async fn encode_single_file(
             is_image_source,
             threads: settings.threads,
             tonemap_filter,
-            codec_family: target_codec,
+            // What the output's video will be, which a copy takes from the source.
+            codec_family: if is_copy {
+                &item_video_codec
+            } else {
+                target_codec
+            },
             colour_metadata,
             vaapi_size_fix: size_fix.as_ref(),
             software_decode,
