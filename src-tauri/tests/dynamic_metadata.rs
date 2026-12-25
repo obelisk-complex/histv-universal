@@ -242,6 +242,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
             has_hdr10plus: matches!(meta, Meta::Hdr10Plus),
             video_fps: 25.0,
             subtitle_stream_count: 0,
+            orientation: Default::default(),
         },
     };
     let family = if encoder == "libx264" { "h264" } else { "hevc" };

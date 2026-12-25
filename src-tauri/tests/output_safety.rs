@@ -195,6 +195,7 @@ fn source(path: &Path) -> QueueItem {
             has_hdr10plus: false,
             video_fps: 25.0,
             subtitle_stream_count: 0,
+            orientation: Default::default(),
         },
     }
 }
