@@ -449,6 +449,9 @@ impl CliSink {
 
     /// Move the per-file progress bar, making one if there is none.
     fn set_bar(&self, percent: f64, message: String) {
+        if !cli_term::can_show_bar() {
+            return;
+        }
         self.progress_bar
             .lock()
             .unwrap_or_else(|e| e.into_inner())

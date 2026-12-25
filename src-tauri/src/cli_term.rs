@@ -20,14 +20,19 @@ pub fn enable_ansi() -> bool {
     imp::enable_ansi()
 }
 
+/// Whether the terminal can redraw a line, which a progress bar needs. As in
+/// indicatif, not when TERM is `dumb` or unset; a plain Windows console leaves
+/// it unset, so it shows no bar.
+pub fn can_show_bar() -> bool {
+    std::env::var_os("TERM").is_some_and(|term| term != "dumb")
+}
+
 /// Whether to colour the bar: <https://no-color.org>, <https://bixense.com/clicolors/>.
 fn colours(ansi: bool, var: impl Fn(&str) -> Option<String>) -> bool {
     if var("CLICOLOR_FORCE").is_some_and(|v| v != "0") {
         return true;
     }
-    ansi && var("NO_COLOR").is_none()
-        && var("CLICOLOR").is_none_or(|v| v != "0")
-        && var("TERM").map_or(cfg!(windows), |t| t != "dumb")
+    ansi && var("NO_COLOR").is_none() && var("CLICOLOR").is_none_or(|v| v != "0")
 }
 
 /// A progress bar on the last line of the terminal.
@@ -274,14 +279,11 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             })
         };
-        let xterm = ("TERM", "xterm");
-        assert!(on(true, &[xterm]));
-        assert!(!on(false, &[xterm]));
-        assert!(!on(true, &[("TERM", "dumb")]));
-        assert_eq!(on(true, &[]), cfg!(windows));
-        assert!(!on(true, &[xterm, ("NO_COLOR", "")]));
-        assert!(!on(true, &[xterm, ("CLICOLOR", "0")]));
+        assert!(on(true, &[]));
+        assert!(!on(false, &[]));
+        assert!(!on(true, &[("NO_COLOR", "")]));
+        assert!(!on(true, &[("CLICOLOR", "0")]));
         assert!(on(false, &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")]));
-        assert!(!on(true, &[("CLICOLOR_FORCE", "0")]) || cfg!(windows));
+        assert!(on(true, &[("CLICOLOR_FORCE", "0")]));
     }
 }
