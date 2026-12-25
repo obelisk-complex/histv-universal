@@ -237,6 +237,117 @@ async fn subtitle_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<
     Ok(tracks)
 }
 
+/// Mark as default in the MP4 at `output` only the subtitle tracks that are so
+/// in `source`. ffmpeg's muxer also marks the first one when none is, and has
+/// no option against it.
+pub(crate) async fn keep_defaults(
+    source: &Path,
+    output: &Path,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    let wanted: Vec<bool> = subtitle_tracks(source, control)
+        .await?
+        .iter()
+        .filter(|t| converts_to_mov_text(&t.codec))
+        .map(|t| t.disposition.split('+').any(|flag| flag == "default"))
+        .collect();
+    if wanted.iter().all(|&default| default) {
+        return Ok(());
+    }
+    disable_tracks(output, &wanted).map_err(|e| e.to_string())
+}
+
+/// The type and body of each box in `data`.
+fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], std::ops::Range<usize>)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let header = data.get(at..at + 8)?;
+        let size = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let body = at + 8..at.checked_add(size)?;
+        if size < 8 || body.end > data.len() {
+            return None;
+        }
+        at = body.end;
+        Some((&header[4..], body))
+    })
+}
+
+fn child(data: &[u8], name: &[u8]) -> Option<std::ops::Range<usize>> {
+    boxes(data).find(|(n, _)| *n == name).map(|(_, body)| body)
+}
+
+/// Clear the "enabled" flag, which a player reads as default, of each subtitle
+/// track of the MP4 whose entry in `wanted` is false. The file is left alone
+/// unless it holds as many subtitle tracks as `wanted`.
+fn disable_tracks(path: &Path, wanted: &[bool]) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    let mut at = 0;
+    while at + 8 <= len {
+        file.seek(SeekFrom::Start(at))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])?;
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let mut head = 8;
+        if size == 1 {
+            file.read_exact(&mut header[8..])?;
+            let mut large = [0u8; 8];
+            large.copy_from_slice(&header[8..]);
+            size = u64::from_be_bytes(large);
+            head = 16;
+        }
+        if size < head || size > len - at {
+            break;
+        }
+        if &header[4..8] != b"moov" {
+            at += size;
+            continue;
+        }
+        let mut moov = vec![0; (size - head) as usize];
+        file.read_exact(&mut moov)?;
+        if clear_enabled(&mut moov, wanted) {
+            file.seek(SeekFrom::Start(at + head))?;
+            file.write_all(&moov)?;
+        }
+        break;
+    }
+    Ok(())
+}
+
+/// `disable_tracks` on the body of a `moov` box. False when nothing changes.
+fn clear_enabled(moov: &mut [u8], wanted: &[bool]) -> bool {
+    // Where each subtitle track's flags end. A chapter list is "text", not
+    // "sbtl".
+    let flags: Vec<usize> = boxes(moov)
+        .filter(|(name, _)| *name == b"trak")
+        .filter_map(|(_, trak)| {
+            let body = &moov[trak.clone()];
+            let mdia = child(body, b"mdia")?;
+            let hdlr = child(&body[mdia.clone()], b"hdlr")?;
+            let handler = body[mdia][hdlr].get(8..12)?;
+            let tkhd = child(body, b"tkhd")?;
+            (handler == b"sbtl" && tkhd.len() > 3).then(|| trak.start + tkhd.start + 3)
+        })
+        .collect();
+    if flags.len() != wanted.len() {
+        return false;
+    }
+    let mut changed = false;
+    for (at, &default) in flags.into_iter().zip(wanted) {
+        if !default && moov[at] & 1 != 0 {
+            moov[at] &= !1;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Rewrite the finished MP4 at `output` so that none of the lines of `source`
 /// that overlap is cut short.
 pub async fn merge_overlaps(

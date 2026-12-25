@@ -305,20 +305,19 @@ pub async fn inject_and_package(
     // Step 3: Find the encoded MP4's audio and subtitle tracks. MP4Box imports
     // them straight from it by track ID, so every track and codec survives
     // (an ADTS side file accepted only AAC and kept only the first track).
-    let probe = ffbin::ffprobe_command()
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "stream=codec_type,id",
-            "-of",
-            "csv=p=0",
-            &encoded_path.to_string_lossy(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .await;
+    let mut list = ffbin::ffprobe_command();
+    list.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,id",
+        "-of",
+        "csv=p=0",
+        &encoded_path.to_string_lossy(),
+    ])
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let probe = crate::suspend::helper_output(&mut list).await;
     let extra_tracks = match probe {
         Ok(o) if o.status.success() => non_video_track_ids(&String::from_utf8_lossy(&o.stdout)),
         _ => {
@@ -345,13 +344,14 @@ pub async fn inject_and_package(
         final_mp4_path,
     );
 
-    let mp4box_output = crate::dovi_tools::mp4box_command()
+    let mut package = crate::dovi_tools::mp4box_command();
+    package
         .args(&mp4box_args)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stderr(std::process::Stdio::piped());
+    let mp4box_output = crate::suspend::helper_output(&mut package)
         .await
-        .map_err(|e| format!("Failed to launch MP4Box: {e}"))?;
+        .map_err(|e| format!("Failed to run MP4Box: {e}"))?;
 
     drop(temp_dir); // clean up temp files before checking result
 

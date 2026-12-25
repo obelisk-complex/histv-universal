@@ -2128,7 +2128,7 @@
       // encode_single_file in encoder.rs): 10-bit H.264, which hardware cuts to
       // 8-bit, and AV1 sizes the hardware pads.
       const needsSoftware = {
-        h264: it => /p(9|10|12|14|16)(le|be)$/.test(it.pixFmt || ''),
+        h264: it => /(p(9|10|12|14|16)|p[024](10|12|16)|y2(10|12|16)|gray(9|10|12|14|16))(le|be)$/.test(it.pixFmt || ''),
         av1: (it, encoder) => !encoder.startsWith('lib') && !writesSize(encoder, it),
       };
       const opts = { compat: chkCompat.checked, preserveAv1: chkPreserveAv1.checked };
@@ -2576,6 +2576,12 @@
         if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
       });
       btnPause.addEventListener('click', togglePause);
+
+      // Unticking must also reach a batch that is already running.
+      chkDeleteSource.addEventListener('change', () => {
+        invoke('set_delete_source', { enabled: chkDeleteSource.checked })
+          .catch(e => console.error('Delete source update error:', e));
+      });
 
       // Browse output folder
       $('#btn-browse-output').addEventListener('click', async () => {

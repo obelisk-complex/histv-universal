@@ -90,6 +90,51 @@ pub struct BatchState {
     pub hw_fallback_offered: bool,
     pub overwrite_response: Option<String>,
     pub fallback_response: Option<String>,
+    /// The "Delete source" box was unticked. Follows the box, so it is not
+    /// reset when a batch starts.
+    pub delete_source_unticked: bool,
+}
+
+impl BatchState {
+    /// Mark a batch as running and reset what the last one left behind. A
+    /// second batch is refused, leaving the running one's flags alone.
+    pub fn start(&mut self, overwrite: bool) -> Result<(), String> {
+        if self.running {
+            return Err("A batch is already running.".into());
+        }
+        *self = BatchState {
+            running: true,
+            overwrite_always: overwrite,
+            delete_source_unticked: self.delete_source_unticked,
+            ..Default::default()
+        };
+        Ok(())
+    }
+}
+
+/// Held by the batch task: if it panics, the batch stops counting as running,
+/// so that another can be started, and `then` runs.
+pub struct ReleaseOnPanic<T: Send + Sync + 'static, F: Fn()> {
+    pub owner: std::sync::Arc<T>,
+    pub batch: fn(&T) -> &tokio::sync::Mutex<BatchState>,
+    pub then: F,
+}
+
+impl<T: Send + Sync + 'static, F: Fn()> Drop for ReleaseOnPanic<T, F> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let batch = self.batch;
+        match batch(&self.owner).try_lock() {
+            Ok(mut b) => b.running = false,
+            Err(_) => {
+                let owner = self.owner.clone();
+                tokio::spawn(async move { batch(&owner).lock().await.running = false });
+            }
+        }
+        (self.then)();
+    }
 }
 
 /// Result from add_paths_to_queue - includes the starting index so the
@@ -490,6 +535,40 @@ mod tests {
 
         add_paths_to_queue(&mut q, &[staging.to_string_lossy().into_owned()]);
         assert_eq!(q.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_batch_task_that_panics_does_not_block_the_next() {
+        let batch = std::sync::Arc::new(tokio::sync::Mutex::new(BatchState::default()));
+        for panics in [false, true] {
+            batch.lock().await.start(false).unwrap();
+            let held = batch.clone();
+            let task = tokio::spawn(async move {
+                let _release = ReleaseOnPanic {
+                    owner: held,
+                    batch: |b| b,
+                    then: || {},
+                };
+                assert!(!panics, "the batch task panics");
+            });
+            assert_eq!(task.await.is_err(), panics);
+            // A task that ends well releases the flag itself.
+            assert_eq!(batch.lock().await.running, !panics);
+            batch.lock().await.running = false;
+        }
+    }
+
+    #[test]
+    fn a_second_batch_is_refused_until_the_first_ends() {
+        let mut b = BatchState::default();
+        b.start(false).unwrap();
+        b.cancel_all = true;
+        assert!(b.start(true).is_err());
+        assert!(b.cancel_all && !b.overwrite_always);
+
+        b.running = false;
+        b.start(true).unwrap();
+        assert!(b.running && b.overwrite_always && !b.cancel_all);
     }
 
     #[test]

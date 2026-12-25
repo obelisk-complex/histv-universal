@@ -99,17 +99,17 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
 
 /// The size the first frame of video stream `n` of `path` decodes to, turned as
 /// it is shown. A header can declare another size: AMD's AV1 encoder pads the
-/// picture and the container still says the source's.
+/// picture and the container still says the source's. The caller limits how
+/// long this may take.
 pub async fn decoded_picture(path: &std::path::Path, n: usize) -> Option<(u32, u32)> {
     let mut cmd = ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
         .args(["-read_intervals", "%+#64", "-of", "json", "-show_entries"])
         .arg("frame=width,height:stream_side_data=rotation")
         .arg(path)
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    let out = crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(60)).await?;
+    let out = crate::suspend::helper_output(&mut cmd).await.ok()?;
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
     let (width, height) = size_of(json["frames"].get(0)?)?;
     let rotation = json["streams"][0]["side_data_list"]

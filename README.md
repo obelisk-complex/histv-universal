@@ -93,7 +93,7 @@ Changes on this branch that the 2.x line on `main` does not have.
 - **Auto-clear** - optionally clears finished items from the queue.
 - **Flatpak support** - available as a Flatpak bundle for Linux with host filesystem access so ffmpeg subprocesses can reach your files directly.
 - **Themes** - fourteen built-in themes: four Doublet pairings (Doublet, Doublet Dusk, Doublet Ember, Doublet Filigree), Default Dark, Default Light, Classic Dark, Classic Light, and six more palettes (Jessica Dark, Solarised Dark, Nord, Vempire, Creditor, Monokai). Create your own with just 6 colour values - the app derives everything else automatically. See [THEMES.md](THEMES.md).
-- **ffmpeg downloader** - offers to download ffmpeg for you if it's not installed. It fetches HISTV's own ffmpeg build first and checks it against a pinned SHA-256 before using it. If that download fails, it falls back to third-party static builds, which are not checksum-verified. A downloaded copy is used ahead of an ffmpeg in a system folder such as `/usr/bin`.
+- **ffmpeg downloader** - offers to download ffmpeg for you if it's not installed. It fetches only HISTV's own ffmpeg build and checks it against a pinned SHA-256 before using it. A downloaded copy is used ahead of an ffmpeg in a system folder such as `/usr/bin`.
 - **Saved settings** - kept in `config.json` in the platform's app data folder and restored on next launch.
 - **CLI version** - same engine as a command-line tool for servers and scripts. Shows a persistent queue table during encoding matching the GUI's columns. See [CLI-README.md](CLI-README.md).
 
@@ -392,7 +392,7 @@ Everything on `3.0.0-dev` that is not in `main`, from the commits since the bran
 - `hevc_parser` `=0.6.10` is a direct dependency behind the `dovi` feature, used by `hevc_utils.rs` to match dynamic metadata to frames in display order.
 
 **ffmpeg handling** (`src-tauri/src/ffmpeg.rs`)
-- `histv_release` pins the tag `ffmpeg-n8.1.3-histv.2` and one SHA-256 per platform; `download_urls` tries the HISTV archive first, then unverified third-party builds (4dc8bd0, 23e5c98, 17fdb38). A drop guard removes the partial archive on every failure path (2f30303), and a checksum mismatch is logged as one (5e73dad).
+- `histv_release` pins the tag `ffmpeg-n8.1.3-histv.2` and one SHA-256 per platform; `download_urls` names only the HISTV archive (4dc8bd0, 23e5c98, 17fdb38). A drop guard removes the partial archive on every failure path (2f30303), and a checksum mismatch is logged as one (5e73dad).
 - `resolve_binary` skips the executable's own directory when it is a system directory (`SYSTEM_EXE_DIRS`), through `sibling_binary` (4eba290, 81cb0a8).
 
 **Frontend and probing**

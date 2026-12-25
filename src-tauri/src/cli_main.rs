@@ -430,7 +430,7 @@ fn compute_decisions(
                 item.probe.video_bitrate_mbps,
                 args.bitrate,
                 &item.probe.video_codec,
-                &resolved.codec_family,
+                &resolved.source_family,
                 &rc,
                 args.peak_multiplier,
             );
@@ -1003,10 +1003,10 @@ fn run_batch(
 ) -> i32 {
     // ── Pre-batch setup ───────────────────────────────────────
 
-    // Create + probe output folder (only in "folder" mode). Shared helper (#4c)
-    // covers both create-if-missing and writable-probe; CLI translates the
-    // helper's human-readable error to an eprintln + exit(4).
-    if matches!(args.output_mode, cli::OutputMode::Folder) {
+    // Create the output folder (only in "folder" mode). One that exists is not
+    // probed here: a run whose outputs are all there only skips, and the
+    // encode loop reports any file it cannot write.
+    if matches!(args.output_mode, cli::OutputMode::Folder) && !args.output.is_dir() {
         if let Err(e) = histv_lib::encoder::validate_output_folder(&args.output) {
             eprintln!("ERROR: {e}");
             std::process::exit(4);

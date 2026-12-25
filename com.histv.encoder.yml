@@ -97,3 +97,10 @@ modules:
       # index.theme lives in the runtime at /usr/share/icons/hicolor,
       # not in /app/share/icons/hicolor where we install app icons.
       - gtk-update-icon-cache -f -t /app/share/icons/hicolor
+      # `flatpak info` reads the version from this. flatpak-builder's own step
+      # is off: older ones call a tool the SDK no longer has.
+      - >-
+        appstreamcli compose --no-net --prefix=/
+        --origin=com.histv.encoder --components=com.histv.encoder
+        --result-root=/app --data-dir=/app/share/app-info/xmls
+        --icons-dir=/app/share/app-info/icons/flatpak /app

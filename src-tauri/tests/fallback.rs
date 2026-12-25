@@ -78,7 +78,7 @@ async fn one_answer_to_the_software_fallback_covers_the_batch() {
     std::fs::create_dir_all(&media).unwrap();
     let stub = bin.join("ffmpeg");
     let script = r#"#!/bin/sh
-case "$*" in *BAD*|*HW*h264_nvenc*) exit 1 ;; *GOOD*|*HW*) ;; *) exit 0 ;; esac
+case "$*" in *LATE*h264_nvenc*) sleep 31; exit 1 ;; *BAD*|*HW*h264_nvenc*) exit 1 ;; *GOOD*|*HW*|*LATE*) ;; *) exit 0 ;; esac
 for last in "$@"; do :; done
 printf encoded > "$last"
 "#;
@@ -92,7 +92,14 @@ printf encoded > "$last"
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&out).unwrap();
         let mut queue = Vec::new();
-        for name in ["HW1.mkv", "HW2.mkv", "GOOD.mkv", "BAD.mkv"] {
+        // LATE's hardware encode fails after half a minute, which is offered
+        // the software encoder like any other.
+        let late: &[&str] = if answer == "yes" { &["LATE.mkv"] } else { &[] };
+        for name in ["HW1.mkv", "HW2.mkv", "GOOD.mkv"]
+            .iter()
+            .chain(late)
+            .chain(&["BAD.mkv"])
+        {
             let source = from.join(name);
             std::fs::write(&source, b"source").unwrap();
             add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
@@ -149,8 +156,8 @@ printf encoded > "$last"
         // both. BAD then fails in software too, which stops the batch.
         use QueueItemStatus::{Done, Failed, Pending};
         let (want, statuses) = match answer {
-            "yes" => ((3, 1), [Done, Done, Done, Failed]),
-            _ => ((0, 1), [Failed, Pending, Pending, Pending]),
+            "yes" => ((4, 1), vec![Done, Done, Done, Done, Failed]),
+            _ => ((0, 1), vec![Failed, Pending, Pending, Pending]),
         };
         assert_eq!((counts.0, counts.1), want, "{answer}\n{log}");
         for (item, status) in queue.iter().zip(statuses) {
