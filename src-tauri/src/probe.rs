@@ -97,19 +97,76 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
-/// Whether ffmpeg's pixel format `pix_fmt` holds more than 8 bits per sample.
-pub fn is_high_bit_depth(pix_fmt: &str) -> bool {
+/// Bits per sample of ffmpeg's pixel format `pix_fmt`. Anything of 8 bits or
+/// fewer, and any name not recognised, counts as 8.
+pub fn bit_depth(pix_fmt: &str) -> u8 {
     let name = pix_fmt.trim_end_matches("le").trim_end_matches("be");
-    // Planar formats end in their depth: yuv420p10, gbrp12.
-    ["p9", "p10", "p12", "p14", "p16"]
-        .iter()
-        .any(|depth| name.ends_with(depth))
-        || [
-            "gray9", "gray1", "p010", "p012", "p016", "p21", "p41", "y21", "xv3", "x2rgb10",
-            "x2bgr10", "rgb48", "bgr48", "rgba64", "bgra64", "gbrpf32", "gbrapf32",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+    let name = name.trim_end_matches("msb");
+    // Planar formats end in "p" and their depth, floats in "f" and theirs.
+    for (suffix, depth) in [
+        ("p9", 9),
+        ("p10", 10),
+        ("p12", 12),
+        ("p14", 14),
+        ("p16", 16),
+        ("p32", 32),
+        ("f16", 16),
+        ("f32", 32),
+    ] {
+        if name.ends_with(suffix) {
+            return depth;
+        }
+    }
+    // Grey, with or without alpha: gray12, ya16.
+    if let Some(digits) = name
+        .strip_prefix("gray")
+        .or_else(|| name.strip_prefix("ya"))
+    {
+        return digits.parse().map_or(8, |depth: u8| depth.max(8));
+    }
+    for (prefix, depth) in [
+        ("p010", 10),
+        ("p210", 10),
+        ("p410", 10),
+        ("y210", 10),
+        ("nv20", 10),
+        ("xv30", 10),
+        ("v30x", 10),
+        ("x2rgb10", 10),
+        ("x2bgr10", 10),
+        ("p012", 12),
+        ("p212", 12),
+        ("p412", 12),
+        ("y212", 12),
+        ("xv36", 12),
+        ("xyz12", 12),
+        ("p016", 16),
+        ("p216", 16),
+        ("p416", 16),
+        ("y216", 16),
+        ("xv48", 16),
+        ("ayuv64", 16),
+        ("rgb48", 16),
+        ("bgr48", 16),
+        ("rgba64", 16),
+        ("bgra64", 16),
+        ("rgb96", 32),
+        ("bgr96", 32),
+        ("rgba128", 32),
+    ] {
+        if name.starts_with(prefix) {
+            return depth;
+        }
+    }
+    if name.starts_with("bayer_") && name.ends_with("16") {
+        return 16;
+    }
+    8
+}
+
+/// Whether `pix_fmt` holds more than 8 bits per sample.
+pub fn is_high_bit_depth(pix_fmt: &str) -> bool {
+    bit_depth(pix_fmt) > 8
 }
 
 /// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
@@ -1195,29 +1252,57 @@ mod compat_tests {
         }
     }
 
+    /// Every format this machine's ffmpeg knows, against its own component
+    /// depths. Anything of 8 bits or fewer counts as 8.
     #[test]
     fn bit_depth_is_read_from_the_pixel_format() {
-        use super::is_high_bit_depth;
-        for deep in [
-            "yuv420p10le",
-            "yuv422p10le",
-            "yuv444p12le",
-            "yuva420p10le",
-            "p010le",
-            "p210le",
-            "gbrp10be",
-            "gray10le",
-            "rgb48be",
-            "x2rgb10le",
-            "y210le",
-        ] {
-            assert!(is_high_bit_depth(deep), "{deep}");
+        use super::bit_depth;
+        let out = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_pixel_formats", "-of", "compact"])
+            .output()
+            .expect("ffprobe");
+        let listed = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut wrong = Vec::new();
+        let mut checked = 0;
+        for format in listed.split("pixel_format|").skip(1) {
+            // A hardware surface has no components of its own, and ffmpeg
+            // describes 16-bit Bayer as 8-bit.
+            if format.contains("flags:hwaccel=1") || format.starts_with("name=bayer_") {
+                continue;
+            }
+            let name = format
+                .split('|')
+                .find_map(|f| f.strip_prefix("name="))
+                .expect("name");
+            let depth = format
+                .split(['|', '\n'])
+                .filter_map(|f| f.trim().strip_prefix("bit_depth="))
+                .map(|d| d.parse::<u8>().expect("depth"))
+                .max()
+                .expect("component");
+            checked += 1;
+            if bit_depth(name) != depth.max(8) {
+                wrong.push(format!("{name}: {} for {depth}", bit_depth(name)));
+            }
         }
-        for eight in [
-            "yuv420p", "yuvj420p", "yuv410p", "yuv411p", "nv12", "nv21", "gbrp", "gray", "rgb24",
-            "pal8", "yuyv422", "rgb565le", "",
+        assert!(checked > 100, "{checked} formats listed");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn bit_depth_of_formats_newer_than_the_local_ffmpeg() {
+        use super::bit_depth;
+        for (name, depth) in [
+            ("yuv444p10msble", 10),
+            ("v30xle", 10),
+            ("y216le", 16),
+            ("p412be", 12),
+            ("rgb96le", 32),
+            ("rgba128be", 32),
+            ("yaf16le", 16),
+            ("", 8),
         ] {
-            assert!(!is_high_bit_depth(eight), "{eight}");
+            assert_eq!(bit_depth(name), depth, "{name}");
         }
     }
 }

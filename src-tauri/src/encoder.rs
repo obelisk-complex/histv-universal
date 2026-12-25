@@ -388,9 +388,10 @@ pub struct HwArgs {
 /// encodes, so both exercise the same arguments.
 ///
 /// - VAAPI (Linux): 10-bit without tonemap decodes on the device
-///   (`-hwaccel vaapi` plus `scale_vaapi=format=p010`), because software
-///   P010 `hwupload` gives corrupt frames on AMD; otherwise `-vaapi_device`
-///   plus `format=nv12,hwupload`.
+///   (`-hwaccel vaapi` plus `scale_vaapi=format=p010`); otherwise
+///   `-vaapi_device` plus `format=nv12,hwupload`, or `format=p010,hwupload`
+///   for 10-bit frames made in software (tone-mapped, or from a source the
+///   device cannot decode).
 /// - QSV (Linux): `qsv=qs` device and `hwupload=extra_hw_frames=64`.
 /// - Vulkan: on Linux derived from the DRM render node so it lands on the
 ///   same GPU as VAAPI; on Windows the default device. No `-pix_fmt`,

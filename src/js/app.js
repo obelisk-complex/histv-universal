@@ -1504,9 +1504,11 @@
     function setupClipboardPaste() {
       document.addEventListener('keydown', async (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
-          // Only paste into the queue area
+          // Only paste into the queue area: a text field keeps its own paste.
           const active = document.activeElement;
-          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+          const typing = active && (active.tagName === 'TEXTAREA'
+            || (active.tagName === 'INPUT' && active.type !== 'checkbox' && active.type !== 'radio'));
+          if (typing) return;
           e.preventDefault();
           try {
             // WebKitGTK refuses navigator.clipboard here.
