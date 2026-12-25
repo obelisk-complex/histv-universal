@@ -56,7 +56,6 @@ dovi = ["dep:dolby_vision", "dep:hdr10plus", "dep:hevc_parser"]
 
 [dev-dependencies]
 proptest = "1"
-serial_test = "3"
 
 # tests/notify_dbus.rs replays the notification plugin's notify-rust calls.
 # Same version range and default features as tauri-plugin-notification, so the

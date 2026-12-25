@@ -316,7 +316,6 @@ impl WavePlanner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     // ── resolve_staging_dir ─────────────────────────────────────
 
@@ -327,8 +326,8 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn test_resolve_staging_dir_env_var() {
+        let _env = crate::test_helpers::env_lock();
         let orig = std::env::var("HISTV_TMP").ok();
         std::env::set_var("HISTV_TMP", "/tmp/histv-test-staging");
         let dir = resolve_staging_dir(None);
@@ -340,8 +339,8 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn test_resolve_staging_dir_empty_env() {
+        let _env = crate::test_helpers::env_lock();
         let orig = std::env::var("HISTV_TMP").ok();
         std::env::set_var("HISTV_TMP", "");
         let dir = resolve_staging_dir(None);
@@ -354,8 +353,8 @@ mod tests {
     }
 
     #[test]
-    #[serial]
     fn test_resolve_staging_dir_platform_default() {
+        let _env = crate::test_helpers::env_lock();
         let orig = std::env::var("HISTV_TMP").ok();
         std::env::remove_var("HISTV_TMP");
         let dir = resolve_staging_dir(None);
