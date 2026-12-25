@@ -267,3 +267,27 @@ fn a_compatibility_mode_plan_does_not_copy_hevc() {
     );
     assert!(!plan.contains("Copy"), "{plan}");
 }
+
+#[test]
+fn a_compatibility_mode_plan_does_not_copy_10_bit_h264() {
+    if !common::require_ffmpeg() {
+        eprintln!("skipped: ffmpeg not available");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("low.mp4");
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=d=2:s=160x120"])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p10le"])
+        .arg(&src)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let plan = cli(
+        home.path(),
+        &["--compat", "--dry-run", "--bitrate", "50"],
+        &src,
+    );
+    assert!(!plan.contains("Copy"), "{plan}");
+}

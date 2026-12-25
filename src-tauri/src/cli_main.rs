@@ -436,7 +436,9 @@ fn compute_decisions(
                 &rc,
                 args.peak_multiplier,
             );
-            if args.compat && item.probe.video_codec != "h264" {
+            if args.compat
+                && !histv_lib::probe::is_compat_video(std::path::Path::new(&item.full_path))
+            {
                 encoder::encode_instead_of_copy(decision, &rc)
             } else {
                 decision

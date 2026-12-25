@@ -1072,3 +1072,39 @@ fn a_small_mpeg4_video_is_copied_into_mp4() {
     assert_eq!(item.status, QueueItemStatus::Done, "{log}");
     assert_eq!(video_codec(&src), "mpeg4", "{log}");
 }
+
+fn pixel_format(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=pix_fmt", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn compatibility_mode_output_is_8_bit_420_however_small_the_source() {
+    if !setup() {
+        return;
+    }
+    // At the second quantiser the encode comes out larger than the source.
+    for (format, quantiser) in [("yuv420p10le", 30), ("yuv422p", 30), ("yuv420p10le", 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("h.mp4");
+        make(
+            &src,
+            VIDEO,
+            &[
+                "-c:v", "libx264", "-crf", "45", "-pix_fmt", format, "-c:a", "aac",
+            ],
+        );
+        assert_eq!(pixel_format(&src), format);
+        let mut s = settings("replace", dir.path(), COPY);
+        s.compatibility_mode = true;
+        (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{format}\n{log}");
+        assert_eq!(pixel_format(&src), "yuv420p", "{format}\n{log}");
+    }
+}
