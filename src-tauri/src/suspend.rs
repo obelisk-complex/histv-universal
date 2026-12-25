@@ -1,8 +1,59 @@
 //! Pause: the child process is suspended where it is, and continued later.
 
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::events::BatchControl;
+
+tokio::task_local! {
+    /// Set by `scope`: whether the helper tools it covers are to be suspended.
+    static HOLD: Arc<AtomicBool>;
+}
+
+/// Run `work`, keeping each tool it runs through `helper_output` suspended
+/// while the batch is paused. For steps that are not handed the control.
+pub async fn scope<T>(control: &dyn BatchControl, work: impl Future<Output = T>) -> T {
+    // A cancel lets the tool run on, so that the step can end.
+    let held =
+        || control.is_paused() && !control.should_cancel_current() && !control.should_cancel_all();
+    let hold = Arc::new(AtomicBool::new(held()));
+    let watch = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            hold.store(held(), SeqCst);
+        }
+    };
+    tokio::select! {
+        output = HOLD.scope(hold.clone(), work) => output,
+        _ = watch => unreachable!("the watch never ends"),
+    }
+}
+
+/// Run a helper tool to its end, suspended while the enclosing `scope` says
+/// so. Its stdout and stderr are as `cmd` sets them.
+pub async fn helper_output(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<std::process::Output> {
+    let hold = HOLD.try_with(Arc::clone).ok();
+    let child = cmd.stdin(std::process::Stdio::null()).spawn()?;
+    let pid = child.id();
+    let done = child.wait_with_output();
+    tokio::pin!(done);
+    // Declared after the child: see `Suspended`.
+    let mut suspended = None;
+    loop {
+        let wanted = hold.as_ref().is_some_and(|h| h.load(SeqCst));
+        if wanted != suspended.is_some() {
+            suspended = pid.filter(|_| wanted).map(Suspended::new);
+        }
+        tokio::select! {
+            output = &mut done => return output,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+}
 
 /// Keep the process suspended for as long as the batch is paused. Returns at
 /// once if it is not, and also on a cancel, so that the process can be stopped.
@@ -94,5 +145,54 @@ fn set(pid: u32, suspend: bool) {
             NtResumeProcess(process);
         }
         CloseHandle(process);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::test_helpers::CancellableBatchControl;
+
+    /// The letter the kernel gives the process's state: `T` is suspended.
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit(") ").next()?.chars().next()
+    }
+
+    async fn wait_for(what: &str, is: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if is() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{what}");
+    }
+
+    #[tokio::test]
+    async fn a_helper_tool_is_suspended_while_the_batch_is_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let control = CancellableBatchControl::new();
+        control.paused.store(true, SeqCst);
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "echo $$ > \"$0\"; sleep 0.1; exit 7"])
+            .arg(&pid_file)
+            .kill_on_drop(true);
+        let work = scope(&control, helper_output(&mut cmd));
+        let watch = async {
+            let pid = || std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok();
+            // The shell may be stopped before it has written its number.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let early: Option<u32> = pid();
+            assert!(
+                early.is_none_or(|p| state(p) == Some('T')),
+                "the tool ran while paused"
+            );
+            control.paused.store(false, SeqCst);
+            wait_for("resume did not continue the tool", || pid().is_some()).await;
+        };
+        let (output, ()) = tokio::join!(work, watch);
+        assert_eq!(output.unwrap().status.code(), Some(7));
     }
 }
