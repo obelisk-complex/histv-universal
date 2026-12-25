@@ -492,8 +492,8 @@ async fn sizes(
     Ok(found)
 }
 
-/// A decoded picture: width, height and pixel aspect.
-type Picture = (u32, u32, (u32, u32));
+/// A decoded picture: width, height, pixel aspect and bit depth.
+type Picture = (u32, u32, (u32, u32), u32);
 
 /// A frame on a line of ffprobe's `-of compact` output. An aspect that is not
 /// given is square.
@@ -504,7 +504,8 @@ fn picture(line: &str) -> Option<Picture> {
         let (x, y) = a.split_once(':')?;
         Some((x.parse().ok()?, y.parse().ok()?)).filter(|&(x, y)| x > 0 && y > 0)
     });
-    Some((width, height, aspect.unwrap_or((1, 1))))
+    let depth = crate::probe::bit_depth(field(line, "pix_fmt").unwrap_or_default());
+    Some((width, height, aspect.unwrap_or((1, 1)), depth))
 }
 
 /// Each picture `path` decodes to, listed once. Every frame is read: a new size
@@ -520,7 +521,7 @@ async fn pictures(
         .args(["-threads", &check.threads.to_string()])
         .args([
             "-show_entries",
-            "frame=width,height,sample_aspect_ratio,best_effort_timestamp_time",
+            "frame=width,height,pix_fmt,sample_aspect_ratio,best_effort_timestamp_time",
         ])
         .args(["-of", "compact"])
         .arg(path);
@@ -574,7 +575,7 @@ async fn coded_aspects(
     let mut found = Vec::new();
     run_fed(cmd, stream, check.low_priority, control, |line| {
         meter.frame(line);
-        if let Some((_, _, aspect)) = picture(line) {
+        if let Some((_, _, aspect, _)) = picture(line) {
             if !found.contains(&aspect) {
                 found.push(aspect);
             }
@@ -611,8 +612,20 @@ async fn same_picture_changes(
         {
             return lost("picture size");
         }
-        if had.iter().any(|a| !has.contains(a)) {
+        let shape = |p: &Picture| (p.0, p.1, p.2);
+        if had
+            .iter()
+            .any(|a| !has.iter().any(|b| shape(a) == shape(b)))
+        {
             return lost("pixel aspect");
+        }
+        // The header gives only the first depth, which a transcode keeps to.
+        let deepest = |pictures: &[Picture]| pictures.iter().map(|p| p.3).max().unwrap_or(0);
+        let (had, has) = (deepest(&had), deepest(&has));
+        if !check.compat && has < had {
+            return Err(format!(
+                "the output is {has}-bit and the original is {had}-bit partway"
+            ));
         }
     }
     // These containers state one aspect over whatever the bitstream says.
