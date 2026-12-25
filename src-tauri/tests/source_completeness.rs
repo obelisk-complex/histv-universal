@@ -736,3 +736,71 @@ fn an_mkv_cover_image_is_carried_over_as_an_attachment() {
         }
     }
 }
+
+/// An MP4 with cover art, chapters and a timecode, as cameras and taggers
+/// write them.
+fn make_tagged_mp4(path: &Path, cover: &Path) {
+    let movie = path.with_file_name("movie.mp4");
+    make(
+        &movie,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "aac", "-timecode", "01:02:03:04"],
+    );
+    let chapters = path.with_file_name("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=3\ntitle=one\n\
+         [CHAPTER]\nTIMEBASE=1/1\nSTART=3\nEND=6\ntitle=two\n",
+    )
+    .unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(&movie)
+        .arg("-i")
+        .arg(&chapters)
+        .arg("-i")
+        .arg(cover)
+        .args([
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-map",
+            "2:v",
+            "-map_chapters",
+            "1",
+        ])
+        .args(["-c", "copy", "-disposition:v:1", "attached_pic"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(movie).unwrap();
+    std::fs::remove_file(chapters).unwrap();
+}
+
+#[test]
+fn mp4_cover_art_is_carried_into_the_output() {
+    if !setup() {
+        return;
+    }
+    for (container, threshold) in [("auto", ENCODE), ("auto", COPY), ("mkv", ENCODE)] {
+        let dir = tempfile::tempdir().unwrap();
+        let cover = dir.path().join("cover.jpg");
+        picture(&cover);
+        let src = dir.path().join("c.mp4");
+        make_tagged_mp4(&src, &cover);
+        let mut s = settings("replace", dir.path(), threshold);
+        s.output_container = container.to_string();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{container}\n{log}");
+        let out = if container == "mkv" {
+            dir.path().join("c.mkv")
+        } else {
+            src
+        };
+        let got = layout(&out);
+        assert_eq!(got.matches("attached_pic=1").count(), 1, "{got}\n{log}");
+        assert_eq!(cover_bytes(&out), std::fs::read(&cover).unwrap(), "{got}");
+    }
+}

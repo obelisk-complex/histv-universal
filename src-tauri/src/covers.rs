@@ -20,6 +20,8 @@ struct Pictures {
     covers: Vec<Cover>,
     /// Attached files that are not pictures, such as fonts.
     attachments: usize,
+    /// Video tracks, cover images among them.
+    videos: usize,
 }
 
 async fn pictures(path: &Path, control: &dyn BatchControl) -> Result<Pictures, String> {
@@ -37,8 +39,10 @@ async fn pictures(path: &Path, control: &dyn BatchControl) -> Result<Pictures, S
                 .filter_map(|f| f.split_once('='))
                 .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then(|| v.to_string()))
         };
-        if field("codec_type").as_deref() == Some("attachment") {
-            found.attachments += 1;
+        match field("codec_type").as_deref() {
+            Some("attachment") => found.attachments += 1,
+            Some("video") => found.videos += 1,
+            _ => {}
         }
         if field("disposition:attached_pic").as_deref() != Some("1") {
             return;
@@ -80,12 +84,15 @@ pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> 
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    if !had.covers.is_empty() || ext != "mkv" {
+    let mkv = ext == "mkv";
+    if !had.covers.is_empty() || !(mkv || ext == "mp4") {
         return Ok(());
     }
 
+    // MKV takes each image as an attached file, MP4 as one more video track
+    // marked as a picture.
     let mut args: Vec<OsString> = vec!["-i".into(), output.into()];
-    args.extend(["-map", "0", "-c", "copy"].map(OsString::from));
+    let mut settings: Vec<OsString> = Vec::new();
     let mut images = Vec::new();
     for (n, cover) in wanted.covers.iter().enumerate() {
         let (suffix, mimetype) = match cover.codec.as_str() {
@@ -112,20 +119,42 @@ pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> 
         extract.push(image.as_os_str().into());
         ffmpeg(extract, control).await?;
 
+        images.push(guard);
+        if !mkv {
+            args.extend(["-i".into(), image.into_os_string()]);
+            settings.extend([
+                format!("-disposition:v:{}", had.videos + n).into(),
+                "attached_pic".into(),
+            ]);
+            continue;
+        }
         let at = had.attachments + n;
         let name = cover
             .filename
             .clone()
             .unwrap_or_else(|| format!("cover.{suffix}"));
-        args.extend(["-attach".into(), image.into_os_string()]);
-        args.extend([
+        settings.extend(["-attach".into(), image.into_os_string()]);
+        settings.extend([
             format!("-metadata:s:t:{at}").into(),
             format!("mimetype={}", cover.mimetype.as_ref().unwrap_or(&mimetype)).into(),
             format!("-metadata:s:t:{at}").into(),
             format!("filename={name}").into(),
         ]);
-        images.push(guard);
     }
+    if mkv {
+        args.extend(["-map", "0"].map(OsString::from));
+    } else {
+        // Not MP4's chapter and timecode tracks: ffmpeg writes those again
+        // from the chapters and tags.
+        args.extend(["-map", "0:v", "-map", "0:a?", "-map", "0:s?"].map(OsString::from));
+        for n in 0..images.len() {
+            args.extend(["-map".into(), format!("{}:v", n + 1).into()]);
+        }
+        // Keeps a Dolby Vision record, and the index at the front.
+        args.extend(["-strict", "unofficial", "-movflags", "+faststart"].map(OsString::from));
+    }
+    args.extend(["-c", "copy"].map(OsString::from));
+    args.append(&mut settings);
 
     let (rebuilt, _rebuilt_guard) = scratch(output, &ext);
     args.push(rebuilt.as_os_str().into());
