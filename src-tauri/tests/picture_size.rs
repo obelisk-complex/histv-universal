@@ -243,6 +243,7 @@ async fn replace(size: &str, encoders: &[EncoderInfo]) -> (QueueItemStatus, Stri
 #[tokio::test]
 async fn a_size_the_hardware_would_pad_goes_to_software() {
     if !common::require_ffmpeg() || !common::has_encoder("libsvtav1") {
+        common::skipped("no ffmpeg with libsvtav1");
         return;
     }
     let (status, size, log) = replace("854x480", &av1(true)).await;
