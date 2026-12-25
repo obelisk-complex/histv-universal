@@ -1851,7 +1851,7 @@
         let family = 'hevc';
         if (options.compat || source === 'h264') family = 'h264';
         else if (source === 'av1' && options.preserveAv1) family = 'av1';
-        const deep = !options.compat && /p(9|10|12|14|16)(le|be)$/.test(item.pixFmt || '');
+        const deep = !options.compat && /(p(9|10|12|14|16)|p[024](10|12|16)|y2(10|12|16)|gray(9|10|12|14|16))(le|be)$/.test(item.pixFmt || '');
         let name = family === 'h264' && deep ? software.h264 : hardware(family);
         // av1_vaapi on AMD pads a picture whose sides are not multiples of 64 and 16.
         if (family === 'av1' && encoders.some(e => e.name === name && e.padsSizes)) {
@@ -2714,6 +2714,9 @@
         const tbody = $('#preflight-table-body');
         tbody.innerHTML = '';
         const hasMissing = warnings.some(w => w.missingTool);
+        $('#modal-preflight-title').textContent = hasMissing
+          ? 'Some files need additional tools for best results'
+          : 'Some files will not be converted in full';
 
         for (const w of warnings) {
           const tr = document.createElement('tr');

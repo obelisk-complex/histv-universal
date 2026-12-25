@@ -57,15 +57,17 @@ pub async fn helper_output(
 
 /// Keep the process suspended for as long as the batch is paused. Returns at
 /// once if it is not, and also on a cancel, so that the process can be stopped.
-pub async fn while_paused(pid: Option<u32>, control: &dyn BatchControl) {
+/// True if it was suspended.
+pub async fn while_paused(pid: Option<u32>, control: &dyn BatchControl) -> bool {
     let cancelled = || control.should_cancel_current() || control.should_cancel_all();
     if !control.is_paused() || cancelled() {
-        return;
+        return false;
     }
     let _suspended = pid.map(Suspended::new);
     while control.is_paused() && !cancelled() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    true
 }
 
 /// `child`'s output once it exits, the child suspended while the batch is

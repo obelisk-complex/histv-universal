@@ -79,7 +79,8 @@ pub async fn verify(
     let output = scan(check.output, control).await?;
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.compat)?;
-    same_picture_size(check, &source).await?;
+    same_picture_size(check, &source, control).await?;
+    same_size_changes(check, control).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -312,10 +313,15 @@ impl Scan {
         first.unwrap_or(0.0)
     }
 
-    /// From the start of the file to the end of `stream`.
+    /// From the first picture or sound to the end of `stream`. Subtitles are
+    /// left out of the start: MP4 fills the time before a text track's first
+    /// line with an empty sample from zero, however late the film starts, and
+    /// the output has no such sample.
     fn length(&self, stream: &Stream) -> f64 {
+        let firsts = self.kind("video").chain(self.kind("audio"));
+        let start = firsts.filter_map(|s| s.first).reduce(f64::min);
         match stream.first {
-            Some(_) => stream.end - self.start(),
+            Some(_) => stream.end - start.unwrap_or(0.0),
             None => 0.0,
         }
     }
@@ -364,31 +370,109 @@ fn is_font(s: &Stream) -> bool {
         .any(|k| kind.contains(k))
 }
 
+/// How long reading the first picture may take.
+const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The ffprobe run that lists the sizes of the pictures `only` leaves in.
+fn size_probe(path: &Path, only: [&str; 2]) -> tokio::process::Command {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "V:0"])
+        .args(only)
+        .args(["-show_entries", "frame=width,height", "-of", "csv=p=0"])
+        .arg(path);
+    cmd
+}
+
+fn size(line: &str) -> Option<(u32, u32)> {
+    let mut sides = line.split(',').map(|side| side.trim().parse().ok());
+    Some((sides.next()??, sides.next()??))
+}
+
+/// The first two seconds' pictures.
+const FIRST: [&str; 2] = ["-read_intervals", "%+2"];
+
+/// Where a picture of a new size starts.
+const KEYFRAMES: [&str; 2] = ["-skip_frame", "nokey"];
+
 /// The size of the first picture `path` decodes to. A container can report
 /// another: a padded encode keeps the source's size there.
 pub(crate) async fn decoded_size(path: &Path) -> Option<(u32, u32)> {
-    let mut cmd = crate::ffmpeg::ffprobe_command();
-    cmd.args(["-v", "error", "-select_streams", "V:0"])
-        .args(["-read_intervals", "%+2", "-show_entries"])
-        .args(["frame=width,height", "-of", "csv=p=0"])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = cmd.output().await.ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|line| {
-            let mut sides = line.split(',').map(|side| side.trim().parse().ok());
-            Some((sides.next()??, sides.next()??))
-        })
+    let cmd = size_probe(path, FIRST);
+    let out = crate::encoder::output_with_timeout(cmd, FIRST_PICTURE_LIMIT).await?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(size)
+}
+
+/// Each size `path`'s pictures take, in the order they first appear. Stops
+/// when the batch is cancelled.
+async fn sizes(
+    path: &Path,
+    only: [&str; 2],
+    control: &dyn BatchControl,
+) -> Result<Vec<(u32, u32)>, String> {
+    let mut found = Vec::new();
+    run(size_probe(path, only), false, control, |line| {
+        if let Some(size) = size(line).filter(|s| !found.contains(s)) {
+            found.push(size);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+/// `Err` when the source's picture changes size partway and the output's does
+/// not: ffmpeg scales or crops the later pictures to the first size and exits
+/// 0. Only keyframes are read.
+async fn same_size_changes(check: &Check<'_>, control: &dyn BatchControl) -> Result<(), String> {
+    let had = sizes(check.source, KEYFRAMES, control).await?;
+    if had.len() < 2 {
+        return Ok(());
+    }
+    let has = sizes(check.output, KEYFRAMES, control).await?;
+    if had.iter().all(|size| has.contains(size)) {
+        Ok(())
+    } else {
+        Err("the original changes picture size partway and the output does not".into())
+    }
+}
+
+/// `work`, given up on after `limit`. Time the batch is paused does not count:
+/// `work`'s process is suspended for it.
+async fn within_unpaused<T>(
+    limit: Duration,
+    control: &dyn BatchControl,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    const TICK: Duration = Duration::from_millis(200);
+    tokio::pin!(work);
+    let mut left = limit;
+    while !left.is_zero() {
+        tokio::select! {
+            output = &mut work => return Some(output),
+            _ = tokio::time::sleep(TICK) => {
+                if !control.is_paused() {
+                    left = left.saturating_sub(TICK);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// `Err` unless the output's picture is the size of the source's. A quarter
 /// turn may have been made into pixels, and animations are padded to even.
-async fn same_picture_size(check: &Check<'_>, source: &Scan) -> Result<(), String> {
+async fn same_picture_size(
+    check: &Check<'_>,
+    source: &Scan,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
     let unreadable = || "the check could not run: no picture could be decoded".to_string();
-    let (w, h) = decoded_size(check.source).await.ok_or_else(unreadable)?;
-    let (ow, oh) = decoded_size(check.output).await.ok_or_else(unreadable)?;
+    let first = |path| async move {
+        let read = within_unpaused(FIRST_PICTURE_LIMIT, control, sizes(path, FIRST, control));
+        let found = read.await.ok_or_else(unreadable)??;
+        found.first().copied().ok_or_else(unreadable)
+    };
+    let (w, h) = first(check.source).await?;
+    let (ow, oh) = first(check.output).await?;
     let turned = crate::probe::read_layout(check.source)
         .await
         .is_some_and(|layout| layout.orientation.swaps_axes());
@@ -663,6 +747,38 @@ mod tests {
         let mut scan = Scan::default();
         lines.iter().for_each(|l| scan.read(l));
         scan
+    }
+
+    #[tokio::test]
+    async fn time_paused_does_not_count_towards_a_limit() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let control = crate::test_helpers::CancellableBatchControl::new();
+        let limit = Duration::from_millis(600);
+        let work = || tokio::time::sleep(Duration::from_millis(1600));
+        assert!(within_unpaused(limit, &control, work()).await.is_none());
+        control.paused.store(true, SeqCst);
+        assert!(within_unpaused(limit, &control, work()).await.is_some());
+    }
+
+    #[test]
+    fn a_text_tracks_filler_does_not_lengthen_the_picture() {
+        // Film from 10 to 16 s, subtitles from zero.
+        let source = scan(&[
+            "packet|stream_index=0|pts_time=10.0|duration_time=6.0",
+            "packet|stream_index=1|pts_time=0.0|duration_time=10.5",
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=subtitle",
+        ]);
+        let output = |secs: f64| {
+            scan(&[
+                &format!("packet|stream_index=0|pts_time=0.0|duration_time={secs}"),
+                "packet|stream_index=1|pts_time=0.5|duration_time=0.5",
+                "stream|index=0|codec_type=video",
+                "stream|index=1|codec_type=subtitle",
+            ])
+        };
+        assert!(compare(&source, &output(6.0), false).is_ok());
+        assert!(compare(&source, &output(4.0), false).is_err());
     }
 
     #[test]

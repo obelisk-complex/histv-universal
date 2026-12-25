@@ -432,7 +432,7 @@ fn compute_decisions(
                 item.probe.video_bitrate_mbps,
                 args.bitrate,
                 &item.probe.video_codec,
-                &resolved.codec_family,
+                &resolved.source_family,
                 &rc,
                 args.peak_multiplier,
             );

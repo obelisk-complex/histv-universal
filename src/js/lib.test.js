@@ -391,6 +391,17 @@ describe('encoderSummaryText', () => {
     assert.equal(encoderSummaryText(av1(1920, 1080), preserve, list(false)), hard);
   });
 
+  it('counts semi-planar and grey sources as deep', () => {
+    for (const pixFmt of ['p010le', 'p016le', 'p210le', 'gray10le', 'gray12be']) {
+      assert.equal(encoderSummaryText([{ videoCodec: 'h264', pixFmt }], preserve, encoders),
+        'Encoder: libx264 (SW) - H.264', pixFmt);
+    }
+    for (const pixFmt of ['nv12', 'gray', 'yuv420p', 'yuv410p']) {
+      assert.equal(encoderSummaryText([{ videoCodec: 'h264', pixFmt }], preserve, encoders),
+        'Encoder: h264_vaapi (HW) - H.264', pixFmt);
+    }
+  });
+
   it('names software H.264 for a 10-bit H.264 file, which hardware would cut to 8-bit', () => {
     const deep = [{ videoCodec: 'h264', pixFmt: 'yuv420p10le' }];
     assert.equal(encoderSummaryText(deep, preserve, encoders), 'Encoder: libx264 (SW) - H.264');
