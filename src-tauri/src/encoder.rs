@@ -1650,12 +1650,12 @@ async fn handle_post_encode(
                 .args(&remux_refs)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map(|child| child.wait_with_output())
-                .ok();
+                .spawn();
             let remux_status = match remux_output {
-                Some(fut) => fut.await.ok(),
-                None => None,
+                Ok(child) => crate::suspend::wait_with_output(child, batch_control)
+                    .await
+                    .ok(),
+                Err(_) => None,
             };
 
             match remux_status {

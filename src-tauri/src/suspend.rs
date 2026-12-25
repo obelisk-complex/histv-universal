@@ -17,6 +17,24 @@ pub async fn while_paused(pid: Option<u32>, control: &dyn BatchControl) {
     }
 }
 
+/// `child`'s output once it exits, the child suspended while the batch is
+/// paused.
+pub async fn wait_with_output(
+    child: tokio::process::Child,
+    control: &dyn BatchControl,
+) -> std::io::Result<std::process::Output> {
+    let pid = child.id();
+    let done = child.wait_with_output();
+    tokio::pin!(done);
+    loop {
+        while_paused(pid, control).await;
+        tokio::select! {
+            output = &mut done => return output,
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+    }
+}
+
 /// Suspended for as long as this lives. Declare it after the child, so that a
 /// dropped task continues the process before killing it.
 struct Suspended(u32);
