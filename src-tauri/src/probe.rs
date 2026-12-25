@@ -35,6 +35,57 @@ pub struct ProbeResult {
     pub subtitle_codecs: Vec<String>,
 }
 
+/// The start of an HDR10+ (SMPTE ST 2094-40) ITU-T T.35 message: country,
+/// provider, provider-oriented code and application identifier. HEVC SEIs,
+/// AV1 metadata OBUs and Matroska block additions all carry these bytes as
+/// they are (no zero pair, so no emulation prevention byte among them).
+const HDR10PLUS_T35: [u8; 6] = [0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04];
+
+/// How far into a file the queue probe looks for HDR10+. The encode reads the
+/// whole file, so this only decides what the queue shows beforehand.
+const HDR10PLUS_PROBE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read `path`, up to `limit` bytes, for HDR10+ metadata anywhere in it.
+/// `Ok(None)` when `stop` asked for the read to end.
+///
+/// The file's own bytes are searched, so no codec or ffmpeg version is
+/// needed. A compressed video track (Matroska zlib) hides the bytes.
+pub async fn scan_for_hdr10plus(
+    path: &std::path::Path,
+    limit: Option<u64>,
+    stop: impl Fn() -> bool,
+) -> std::io::Result<Option<bool>> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path)
+        .await?
+        .take(limit.unwrap_or(u64::MAX));
+    // The last bytes of each read are kept for a match across the boundary.
+    const KEEP: usize = HDR10PLUS_T35.len() - 1;
+    let mut buf = vec![0u8; KEEP + 4 * 1024 * 1024];
+    let mut held = 0;
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        let n = file.read(&mut buf[held..]).await?;
+        if n == 0 {
+            return Ok(Some(false));
+        }
+        let end = held + n;
+        if has_hdr10plus_bytes(&buf[..end]) {
+            return Ok(Some(true));
+        }
+        held = end.min(KEEP);
+        buf.copy_within(end - held..end, 0);
+    }
+}
+
+fn has_hdr10plus_bytes(data: &[u8]) -> bool {
+    data.iter()
+        .enumerate()
+        .any(|(i, &b)| b == HDR10PLUS_T35[0] && data[i..].starts_with(&HDR10PLUS_T35))
+}
+
 /// Run ffprobe with the given arguments and return trimmed stdout.
 async fn run_ffprobe(args: &[&str]) -> Result<String, String> {
     let output = ffmpeg::ffprobe_command()
@@ -419,6 +470,21 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
             has_hdr10plus = true;
             hdr10plus_profile = profile.to_string();
         }
+    }
+
+    // HDR10+ can start after the first picture, and ffprobe reports it for
+    // HEVC only here. A failed read is left to the encode, which reads again.
+    if !has_hdr10plus
+        && matches!(video_codec.as_str(), "hevc" | "av1" | "vp9")
+        && color_transfer == "smpte2084"
+    {
+        let found = scan_for_hdr10plus(
+            std::path::Path::new(file_path),
+            Some(HDR10PLUS_PROBE_BYTES),
+            || false,
+        )
+        .await;
+        has_hdr10plus = matches!(found, Ok(Some(true)));
     }
 
     let video_bitrate_mbps = video_bitrate_bps / 1_000_000.0;
@@ -895,5 +961,51 @@ mod tests {
     #[test]
     fn test_parse_numeric_negative_returns_none() {
         assert!(parse_numeric("-100").is_none());
+    }
+
+    // ── scan_for_hdr10plus ────────────────────────────────────────
+
+    async fn scan(bytes: &[u8], limit: Option<u64>) -> Option<bool> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, bytes).unwrap();
+        scan_for_hdr10plus(&path, limit, || false).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn scan_finds_hdr10plus_anywhere_in_the_file() {
+        // Across the 4 MiB read boundary, and at the very end.
+        for at in [0, 4 * 1024 * 1024 - 3, 4 * 1024 * 1024 + 2, 9_000_000] {
+            let mut bytes = vec![0xB5u8; at];
+            bytes.extend(HDR10PLUS_T35);
+            assert_eq!(scan(&bytes, None).await, Some(true), "at {at}");
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_reports_none_and_stops_at_the_limit() {
+        let mut bytes = vec![0u8; 100];
+        // Every byte but the application identifier.
+        bytes.extend([0xB5, 0x00, 0x3C, 0x00, 0x01, 0x05]);
+        assert_eq!(scan(&bytes, None).await, Some(false));
+        bytes.extend(HDR10PLUS_T35);
+        assert_eq!(scan(&bytes, Some(111)).await, Some(false));
+        assert_eq!(scan(&bytes, Some(112)).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn scan_errors_and_stops_are_not_a_no() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(scan_for_hdr10plus(&missing, None, || false).await.is_err());
+        assert!(scan_for_hdr10plus(dir.path(), None, || false)
+            .await
+            .is_err());
+        let file = dir.path().join("a.bin");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            scan_for_hdr10plus(&file, None, || true).await.unwrap(),
+            None
+        );
     }
 }
