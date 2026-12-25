@@ -101,7 +101,7 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
     requestAnimationFrame() {},
   });
   vm.runInContext(source, context);
-  vm.runInContext('setupModalButtons(); setupBottomButtons(); listenTauriEvents();', context);
+  vm.runInContext('setupModalButtons(); setupBottomButtons(); setupClipboardPaste(); listenTauriEvents();', context);
   // The queue table is not under test; the button states it refreshes are.
   context.renderQueue = () => context.updateBatchButtons();
   vm.runInContext(`encoderDetectionDone = true; queueData = ${JSON.stringify(queue)}; updateBatchButtons();`, context);
@@ -112,6 +112,7 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
     doc,
     settle,
     commands: () => calls.map(c => c.command),
+    calls,
     startCalls: () => calls.filter(c => c.command === 'start_batch'),
     dialogOpen: () => get('#modal-delete-confirm').classList.contains('visible'),
     async click(selector) { get(selector).click(); await settle(); },
@@ -325,5 +326,31 @@ describe('One start at a time', () => {
     app.$('#txt-output-folder').focus();
     await app.emit('batch-started');
     assert.equal(app.doc.activeElement, app.$('#txt-output-folder'));
+  });
+});
+
+describe('Ctrl+V in the queue', () => {
+  const paste = async app => {
+    app.doc.dispatch('keydown', { key: 'v', ctrlKey: true });
+    await app.settle();
+  };
+  // The webview refuses navigator.clipboard, so the app's own plugin reads it.
+  const clipboard = text => ({
+    'plugin:clipboard-manager|read_text': () => text,
+    add_files_to_queue: () => ({ startIndex: 0, count: 0 }),
+  });
+
+  it('adds the file paths on the clipboard', async () => {
+    const app = loadApp({ replies: clipboard('/media/a.mkv\n/media/b c.mp4\n') });
+    await paste(app);
+    const add = app.calls.find(c => c.command === 'add_files_to_queue');
+    assert.deepEqual(Array.from(add.args.paths), ['/media/a.mkv', '/media/b c.mp4']);
+  });
+
+  it('leaves a text field its own paste', async () => {
+    const app = loadApp({ replies: clipboard('/media/a.mkv') });
+    app.doc.activeElement = { tagName: 'INPUT' };
+    await paste(app);
+    assert.deepEqual(app.commands(), []);
   });
 });

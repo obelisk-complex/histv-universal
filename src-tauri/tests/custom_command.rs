@@ -2,7 +2,7 @@
 
 #![cfg(unix)]
 
-use histv_lib::encoder::{post_batch_wanted, run_custom_command};
+use histv_lib::encoder::{post_batch_wanted, run_custom_command, PostCommand};
 use histv_lib::events::EventSink;
 use histv_lib::queue::QueueItem;
 use std::sync::Mutex;
@@ -93,4 +93,26 @@ async fn a_cancel_stops_the_command_and_what_it_started() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     let log = sink.0.lock().unwrap().join("\n");
     assert!(log.contains("Command cancelled"), "{log}");
+}
+
+#[tokio::test]
+async fn closing_the_app_leaves_no_command_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = format!("sleep 2; touch '{}/shell'", dir.path().display());
+    let (sink, post) = (Sink::default(), PostCommand::default());
+    let start = std::time::Instant::now();
+    tokio::join!(post.run(&command, &sink), async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        post.stop().await;
+        // Back only once the command is dead.
+        assert!(sink
+            .0
+            .lock()
+            .unwrap()
+            .join("\n")
+            .contains("Command cancelled"));
+    });
+    assert!(start.elapsed().as_millis() < 1500);
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }

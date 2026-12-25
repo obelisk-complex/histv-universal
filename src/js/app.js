@@ -1259,7 +1259,8 @@
           if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
           e.preventDefault();
           try {
-            const text = await navigator.clipboard.readText();
+            // WebKitGTK refuses navigator.clipboard here.
+            const text = await invoke('plugin:clipboard-manager|read_text');
             if (text) {
               const paths = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
               if (paths.length > 0) await addFilesToQueue(paths);
@@ -1817,21 +1818,36 @@
     // The encoder line: what each queued file will be encoded with. Mirrors the
     // per-file codec choice in resolve_file_settings (encoder.rs).
     function encoderSummaryText(items, options, encoders) {
-      const families = new Set(items.map(item => {
-        const source = (item.videoCodec || '').toLowerCase();
-        if (options.compat || source === 'h264') return 'h264';
-        if (source === 'av1' && options.preserveAv1) return 'av1';
-        return 'hevc';
-      }));
-      if (families.size === 0) families.add(options.compat ? 'h264' : 'hevc');
       const software = { h264: 'libx264', hevc: 'libx265', av1: 'libsvtav1' };
       const labels = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1' };
-      const parts = Object.keys(labels).filter(f => families.has(f)).map(family => {
+      const hardware = family => {
         const found = encoders.filter(e => e.codecFamily === family);
         const match = found.find(e => e.isHardware) || found[0];
-        const name = options.precision || !match ? software[family] : match.name;
-        return `${name} (${name.startsWith('lib') ? 'SW' : 'HW'}) - ${labels[family]}`;
+        return options.precision || !match ? software[family] : match.name;
+      };
+      // More than 8 bits is kept outside compatibility mode, and no hardware H.264
+      // encoder writes it.
+      const uses = items.map(item => {
+        const source = (item.videoCodec || '').toLowerCase();
+        let family = 'hevc';
+        if (options.compat || source === 'h264') family = 'h264';
+        else if (source === 'av1' && options.preserveAv1) family = 'av1';
+        const deep = !options.compat && /p(9|10|12|14|16)(le|be)$/.test(item.pixFmt || '');
+        const name = family === 'h264' && deep ? software.h264 : hardware(family);
+        return { family, name };
       });
+      if (uses.length === 0) {
+        const family = options.compat ? 'h264' : 'hevc';
+        uses.push({ family, name: hardware(family) });
+      }
+      const parts = [];
+      for (const family of Object.keys(labels)) {
+        const names = new Set(uses.filter(u => u.family === family).map(u => u.name));
+        // Software first, so the order does not depend on the queue's.
+        for (const name of [...names].sort((a, b) => b.startsWith('lib') - a.startsWith('lib'))) {
+          parts.push(`${name} (${name.startsWith('lib') ? 'SW' : 'HW'}) - ${labels[family]}`);
+        }
+      }
       return `Encoder: ${parts.join(', ')}`;
     }
 

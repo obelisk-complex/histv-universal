@@ -101,11 +101,15 @@
   <releases>
     <release version="2.6.2" date="2026-12-25">
       <description>
+        <p>10-bit and 12-bit videos are no longer turned into 8-bit ones. Up to 2.6.1, a 10-bit source without HDR was written as 8-bit, and Replace mode or "Delete source after encode" then removed the original. HDR converted to SDR was also written as 8-bit. These files are now written as 10-bit (12-bit sources too). Compatibility mode still writes 8-bit H.264.</p>
+        <p>10-bit H.264 files are encoded with the software encoder, which is slower, because graphics cards write H.264 as 8-bit. If an output outside Compatibility mode still has only 8 bits, the original is kept and shows "Original kept".</p>
         <p>"Delete source after encode" now asks before it starts. From 2.3.5 to 2.6.1, pressing Start deleted originals after each successful encode without asking. Cancel now starts nothing and keeps your files.</p>
         <p>If you tick the box while a batch is running, you are asked before any files added during that batch are encoded.</p>
         <p>Start is now greyed out while a batch is starting, so pressing it again no longer starts a second batch over the same files.</p>
         <p>A download of ffmpeg or MP4Box that stops responding now ends with an error after about a minute, instead of waiting for ever. A slow download that is still moving is not cut off.</p>
-        <p>The queue now shows sizes and bitrates in full at the default window size.</p>
+        <p>The queue now shows sizes and bitrates in full at the default window size. The last VBR peak button is no longer cut off in a narrow window, and long file paths in the overwrite question wrap so that you can read the file name.</p>
+        <p>Pasting file paths into the queue with Ctrl+V now works on Linux.</p>
+        <p>Closing the window now stops a Custom Command that is still running.</p>
       </description>
     </release>
     <release version="2.6.1" date="2026-12-24">

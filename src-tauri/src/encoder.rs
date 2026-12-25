@@ -68,6 +68,9 @@ const AUDIO_ENCODERS: &[&str] = &["ac3", "eac3", "aac"];
 /// Defined as a static str to avoid per-file heap allocation.
 const TONEMAP_HABLE: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p";
+/// The same conversion for a source whose output stays above 8 bits.
+const TONEMAP_HABLE_10BIT: &str =
+    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
 
 /// Files within this fraction above the threshold that are already in the
 /// target codec are stream-copied rather than re-encoded. Avoids wasting
@@ -2184,6 +2187,15 @@ async fn encode_single_file(
             resolved.encoder_name = sw;
         }
     }
+    let item_pix_fmt = queue[idx].probe.pix_fmt.clone();
+    // More than 8 bits per sample is kept, except in compatibility mode.
+    let keeps_depth = !settings.compatibility_mode
+        && !is_image_source
+        && crate::probe::is_high_bit_depth(&item_pix_fmt);
+    if keeps_depth && resolved.encoder_name.starts_with("h264_") {
+        sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
+        resolved.encoder_name = software_fallback("h264").to_string();
+    }
     // Per-file pixel format and optional tonemap filter (#1, #2).
     // Compatibility mode forces SDR output — H.264 "compat" targets devices
     // that don't support 10-bit/HDR, so tonemap regardless of preserve_hdr.
@@ -2198,9 +2210,15 @@ async fn encode_single_file(
         ("p010le", None)
     } else if item_is_hdr && (!preserve_hdr || force_sdr) {
         // HDR source → SDR: tonemap via zscale + Hable curve
-        ("yuv420p", Some(TONEMAP_HABLE))
+        if keeps_depth {
+            ("p010le", Some(TONEMAP_HABLE_10BIT))
+        } else {
+            ("yuv420p", Some(TONEMAP_HABLE))
+        }
     } else if item_is_hdr {
         // HDR source, preserve HDR
+        ("p010le", None)
+    } else if keeps_depth {
         ("p010le", None)
     } else {
         // SDR source
@@ -2841,7 +2859,10 @@ async fn encode_single_file(
         let bsf_has_size = vaapi_hevc && hevc_metadata_has_size().await;
         // Frames decoded on the device cannot be padded, and ffmpeg neither
         // turns them nor keeps the display matrix for them.
-        let software_decode = (vaapi_hevc && !bsf_has_size) || !orientation.is_upright();
+        // A source VAAPI cannot decode is decoded in software and uploaded.
+        let software_decode = (vaapi_hevc && !bsf_has_size)
+            || !orientation.is_upright()
+            || !vaapi_decodes(&item_video_codec, &item_pix_fmt);
         let uses_vaapi_hwaccel_decode = is_vaapi_encoder(file_encoder)
             && file_pix_fmt == "p010le"
             && tonemap_filter.is_none()
@@ -4440,6 +4461,13 @@ struct ColourMetadata {
     range: &'static str,
 }
 
+/// Whether VAAPI can be trusted to decode a source on the device, for a 10-bit
+/// encode. An unknown format is left to the device.
+fn vaapi_decodes(codec: &str, pix_fmt: &str) -> bool {
+    !crate::probe::is_high_bit_depth(pix_fmt)
+        || (matches!(codec, "hevc" | "vp9" | "av1") && pix_fmt == "yuv420p10le")
+}
+
 /// Assemble the full ffmpeg argument list from its component parts.
 /// Used by both the primary encode and the software-fallback path
 /// to avoid duplicating the invocation pattern.
@@ -4492,8 +4520,7 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                 // When a tonemap filter is present, frames must come back
                 // to CPU for the tonemap. In that case hwaccel decode
                 // can't keep frames on GPU, so use hwupload after the
-                // tonemap filter (but only for 8-bit; 10-bit VAAPI encode
-                // with a tonemap is unreliable - fall back to software).
+                // tonemap filter, in the output's bit depth.
                 if parts.pix_fmt == "p010le"
                     && parts.tonemap_filter.is_none()
                     && !parts.software_decode
@@ -4515,13 +4542,11 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                     hw_upload_filter = Some("scale_vaapi=format=p010".into());
                 } else {
                     hw_device_init = vec!["-vaapi_device".into(), render_node];
-                    hw_upload_filter = Some(
-                        if parts.pix_fmt == "p010le" && parts.tonemap_filter.is_none() {
-                            "format=p010,hwupload".into()
-                        } else {
-                            "format=nv12,hwupload".into()
-                        },
-                    );
+                    hw_upload_filter = Some(if parts.pix_fmt == "p010le" {
+                        "format=p010,hwupload".into()
+                    } else {
+                        "format=nv12,hwupload".into()
+                    });
                     // The size-fix pad runs on software frames, before the upload.
                     if let Some(pad) = parts.vaapi_size_fix.and_then(|f| f.pad.as_deref()) {
                         hw_upload_filter = hw_upload_filter.map(|upload| format!("{pad},{upload}"));
@@ -4947,6 +4972,31 @@ pub async fn run_custom_command(command: &str, sink: &dyn EventSink, cancel: &to
         .unwrap_or_default();
     if !text.is_empty() {
         sink.log(&format!("[post-batch] Error output:\n{text}"));
+    }
+}
+
+/// The app's post-batch commands, so that they can be cancelled or stopped.
+#[derive(Default)]
+pub struct PostCommand {
+    cancel: tokio::sync::Notify,
+    /// Read-held by each running command.
+    running: tokio::sync::RwLock<()>,
+}
+
+impl PostCommand {
+    pub async fn run(&self, command: &str, sink: &dyn EventSink) {
+        let _running = self.running.read().await;
+        run_custom_command(command, sink, &self.cancel).await;
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.notify_waiters();
+    }
+
+    /// Cancel, and return once the commands are dead, as when the app closes.
+    pub async fn stop(&self) {
+        self.cancel();
+        drop(self.running.write().await);
     }
 }
 
