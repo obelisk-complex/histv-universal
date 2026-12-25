@@ -65,8 +65,8 @@ pub async fn verify(
         return Err(format!("read errors in the original: {error}"));
     }
     source.reaches_declared_length()?;
-    decode(check, source.declared(), control, sink).await?;
     let output = scan(check.output, control).await?;
+    decode(check, &source, &output, control, sink).await?;
     compare(&source, &output)
 }
 
@@ -114,6 +114,7 @@ struct Stream {
     index: u64,
     kind: String,
     cover_art: bool,
+    codec: String,
     declared: Option<f64>,
     first: Option<f64>,
     end: f64,
@@ -173,7 +174,9 @@ impl Scan {
                 let declared = field("duration")
                     .and_then(seconds)
                     .or_else(|| field("tag:DURATION").and_then(seconds));
+                let codec = field("codec_name").unwrap_or_default().to_string();
                 let stream = self.stream(i);
+                stream.codec = codec;
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
@@ -275,7 +278,7 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration:stream=index,codec_type,duration\
+            "format=format_name,duration:stream=index,codec_name,codec_type,duration\
              :stream_tags=DURATION:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time",
         )
@@ -291,10 +294,27 @@ async fn scan(path: &Path, control: &dyn BatchControl) -> Result<Scan, String> {
     Ok(scan)
 }
 
+/// Subtitles made of pictures. Every other kind is text.
+const BITMAP_SUBTITLES: [&str; 4] = ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
+
+/// The source's text subtitle tracks that the output holds in another format,
+/// numbered among the source's subtitle tracks.
+fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<usize> {
+    let mut had: Vec<&Stream> = source.kind("subtitle").collect();
+    had.sort_by_key(|s| s.index);
+    had.iter()
+        .zip(output.kind("subtitle"))
+        .enumerate()
+        .filter(|(_, (a, b))| a.codec != b.codec && !BITMAP_SUBTITLES.contains(&a.codec.as_str()))
+        .map(|(n, _)| n)
+        .collect()
+}
+
 /// Decode the whole source and throw the result away.
 async fn decode(
     check: &Check<'_>,
-    duration: Option<f64>,
+    source: &Scan,
+    output: &Scan,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
@@ -304,14 +324,20 @@ async fn decode(
         cmd.args(["-threads", &check.threads.to_string()]);
     }
     cmd.arg("-i").arg(check.source).args([
-        "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy", "-f", "null", "-",
+        "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy",
     ]);
+    // Text that was converted for the output is decoded here too: a line
+    // ffmpeg cannot read is left out of the output without failing it.
+    for n in converted_text_subtitles(source, output) {
+        cmd.args([format!("-c:s:{n}"), "ass".to_string()]);
+    }
+    cmd.args(["-f", "null", "-"]);
     #[cfg(windows)]
     if check.low_priority {
         // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
         cmd.creation_flags(0x0000_4000 | 0x0800_0000);
     }
-    let total = duration.unwrap_or(0.0);
+    let total = source.declared().unwrap_or(0.0);
     let error = run(cmd, check.low_priority, control, |line| {
         let done = line
             .strip_prefix("out_time_us=")
