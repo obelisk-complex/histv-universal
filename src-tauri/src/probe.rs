@@ -103,6 +103,27 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
+/// 4:2:0. `false` when that cannot be read.
+pub fn is_compat_video(path: &std::path::Path) -> bool {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    let output = cmd
+        .as_std_mut()
+        .args(["-v", "error", "-select_streams", "V:0"])
+        .args([
+            "-show_entries",
+            "stream=codec_name,pix_fmt",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output();
+    output.is_ok_and(|o| {
+        let shown = String::from_utf8_lossy(&o.stdout);
+        matches!(shown.trim(), "h264,yuv420p" | "h264,yuvj420p")
+    })
+}
+
 /// The size of `path`'s first decoded picture, which can differ from the size
 /// its header declares.
 pub async fn decoded_size(path: &std::path::Path) -> Option<(u32, u32)> {
