@@ -1348,3 +1348,33 @@ fn a_forced_av1_encoder_writes_mp4() {
     assert_eq!(item.status, QueueItemStatus::Done, "{log}");
     assert_eq!(video_codec(&out.join("f.mp4")).trim(), "av1", "{log}");
 }
+
+/// An MPEG-TS whose picture changes size halfway, as broadcasts do. ffmpeg
+/// scales or crops the second half to the first size and exits 0.
+#[test]
+fn a_picture_that_changes_size_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for sizes in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let parts: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|size| {
+                let part = dir.path().join(format!("{size}.ts"));
+                let video = format!("testsrc2=s={size}:r=24:d=6");
+                make(&part, &video, &["-c:v", "libx264", "-c:a", "aac"]);
+                let bytes = std::fs::read(&part).unwrap();
+                std::fs::remove_file(part).unwrap();
+                bytes
+            })
+            .collect();
+        let src = dir.path().join("r.ts");
+        std::fs::write(&src, parts.concat()).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("changes picture size"), "{log}");
+    }
+}

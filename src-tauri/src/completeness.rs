@@ -79,7 +79,8 @@ pub async fn verify(
     let output = scan(check.output, control).await?;
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.compat)?;
-    same_picture_size(check, &source).await?;
+    same_picture_size(check, &source, control).await?;
+    same_size_changes(check, control).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -364,31 +365,86 @@ fn is_font(s: &Stream) -> bool {
         .any(|k| kind.contains(k))
 }
 
+/// How long reading the first picture may take.
+const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The ffprobe run that lists the sizes of the pictures `only` leaves in.
+fn size_probe(path: &Path, only: [&str; 2]) -> tokio::process::Command {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "V:0"])
+        .args(only)
+        .args(["-show_entries", "frame=width,height", "-of", "csv=p=0"])
+        .arg(path);
+    cmd
+}
+
+fn size(line: &str) -> Option<(u32, u32)> {
+    let mut sides = line.split(',').map(|side| side.trim().parse().ok());
+    Some((sides.next()??, sides.next()??))
+}
+
+/// The first two seconds' pictures.
+const FIRST: [&str; 2] = ["-read_intervals", "%+2"];
+
+/// Where a picture of a new size starts.
+const KEYFRAMES: [&str; 2] = ["-skip_frame", "nokey"];
+
 /// The size of the first picture `path` decodes to. A container can report
 /// another: a padded encode keeps the source's size there.
 pub(crate) async fn decoded_size(path: &Path) -> Option<(u32, u32)> {
-    let mut cmd = crate::ffmpeg::ffprobe_command();
-    cmd.args(["-v", "error", "-select_streams", "V:0"])
-        .args(["-read_intervals", "%+2", "-show_entries"])
-        .args(["frame=width,height", "-of", "csv=p=0"])
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let out = cmd.output().await.ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|line| {
-            let mut sides = line.split(',').map(|side| side.trim().parse().ok());
-            Some((sides.next()??, sides.next()??))
-        })
+    let cmd = size_probe(path, FIRST);
+    let out = crate::encoder::output_with_timeout(cmd, FIRST_PICTURE_LIMIT).await?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(size)
+}
+
+/// Each size `path`'s pictures take, in the order they first appear. Stops
+/// when the batch is cancelled.
+async fn sizes(
+    path: &Path,
+    only: [&str; 2],
+    control: &dyn BatchControl,
+) -> Result<Vec<(u32, u32)>, String> {
+    let mut found = Vec::new();
+    run(size_probe(path, only), false, control, |line| {
+        if let Some(size) = size(line).filter(|s| !found.contains(s)) {
+            found.push(size);
+        }
+    })
+    .await?;
+    Ok(found)
+}
+
+/// `Err` when the source's picture changes size partway and the output's does
+/// not: ffmpeg scales or crops the later pictures to the first size and exits
+/// 0. Only keyframes are read.
+async fn same_size_changes(check: &Check<'_>, control: &dyn BatchControl) -> Result<(), String> {
+    let had = sizes(check.source, KEYFRAMES, control).await?;
+    if had.len() < 2 {
+        return Ok(());
+    }
+    let has = sizes(check.output, KEYFRAMES, control).await?;
+    if had.iter().all(|size| has.contains(size)) {
+        Ok(())
+    } else {
+        Err("the original changes picture size partway and the output does not".into())
+    }
 }
 
 /// `Err` unless the output's picture is the size of the source's. A quarter
 /// turn may have been made into pixels, and animations are padded to even.
-async fn same_picture_size(check: &Check<'_>, source: &Scan) -> Result<(), String> {
+async fn same_picture_size(
+    check: &Check<'_>,
+    source: &Scan,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
     let unreadable = || "the check could not run: no picture could be decoded".to_string();
-    let (w, h) = decoded_size(check.source).await.ok_or_else(unreadable)?;
-    let (ow, oh) = decoded_size(check.output).await.ok_or_else(unreadable)?;
+    let first = |path| async move {
+        let read = tokio::time::timeout(FIRST_PICTURE_LIMIT, sizes(path, FIRST, control));
+        let found = read.await.map_err(|_| unreadable())??;
+        found.first().copied().ok_or_else(unreadable)
+    };
+    let (w, h) = first(check.source).await?;
+    let (ow, oh) = first(check.output).await?;
     let turned = crate::probe::read_layout(check.source)
         .await
         .is_some_and(|layout| layout.orientation.swaps_axes());
