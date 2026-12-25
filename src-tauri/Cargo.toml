@@ -36,7 +36,6 @@ reqwest = { version = "0.13", optional = true }
 clap = { version = "4", features = ["derive"], optional = true }
 indicatif = { version = "0.18", optional = true }
 console = { version = "0.16", optional = true }
-ctrlc = { version = "3", optional = true }
 dolby_vision = { version = "~3.3.2", optional = true }
 sha2 = "0.10"
 tempfile = "3"
@@ -54,7 +53,7 @@ custom-protocol = [
     "dep:tauri-plugin-clipboard-manager",
 ]
 downloader = ["dep:reqwest"]
-cli = ["dep:clap", "dep:indicatif", "dep:ctrlc", "dep:console"]
+cli = ["dep:clap", "dep:indicatif", "dep:console", "tokio/signal"]
 dovi = ["dep:dolby_vision", "dep:hdr10plus", "dep:hevc_parser"]
 
 [dev-dependencies]

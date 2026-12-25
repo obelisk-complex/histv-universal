@@ -54,7 +54,7 @@ impl CliBatchControl {
 /// First press: sets `cancel_current`.
 /// Second press within 2 seconds: sets `cancel_all`.
 fn ctrlc_register(state: Arc<CliBatchControl>, last_sigint: Arc<AtomicU64>) {
-    let _ = ctrlc::set_handler(move || {
+    on_ctrl_c(move || {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -76,6 +76,54 @@ fn ctrlc_register(state: Arc<CliBatchControl>, last_sigint: Arc<AtomicU64>) {
             eprintln!("\nCancelling current file (press Ctrl+C again to cancel batch)...");
         }
     });
+}
+
+/// Call `pressed` for each Ctrl+C (and Ctrl+Break on Windows), from a thread
+/// of its own so that a busy encode or a waiting prompt cannot hold it up.
+/// Returns once presses are being caught. If they cannot be, Ctrl+C ends the
+/// program as usual.
+fn on_ctrl_c(mut pressed: impl FnMut() + Send + 'static) {
+    let (ready, caught) = std::sync::mpsc::channel::<()>();
+    let _ = std::thread::Builder::new()
+        .name("ctrl-c".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let Ok(mut presses) = signal(SignalKind::interrupt()) else {
+                        return;
+                    };
+                    let _ = ready.send(());
+                    while presses.recv().await.is_some() {
+                        pressed();
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    use tokio::signal::windows::{ctrl_break, ctrl_c};
+                    let (Ok(mut c), Ok(mut brk)) = (ctrl_c(), ctrl_break()) else {
+                        return;
+                    };
+                    let _ = ready.send(());
+                    loop {
+                        tokio::select! {
+                            Some(()) = c.recv() => pressed(),
+                            Some(()) = brk.recv() => pressed(),
+                            else => return,
+                        }
+                    }
+                }
+            });
+        });
+    // An error means the thread gave up; there is nothing to wait for.
+    let _ = caught.recv();
 }
 
 impl BatchControl for CliBatchControl {
@@ -197,9 +245,6 @@ mod tests {
     use histv_lib::events::BatchControl;
 
     // Helper: construct a CliBatchControl with given policies.
-    // The ctrlc handler may fail to register in test environments
-    // (already registered by another test) — that's fine, the
-    // atomic fields are what we're testing.
     fn make_ctrl(ow: OverwritePolicy, fb: FallbackPolicy) -> Arc<CliBatchControl> {
         CliBatchControl::new(ow, fb, Vec::new())
     }
