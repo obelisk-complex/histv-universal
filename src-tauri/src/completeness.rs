@@ -63,6 +63,15 @@ pub async fn verify(
     }
 
     let source = scan(check.source, control).await?;
+    // A transport stream declares no length, so a cut one shows only here.
+    if source.format.contains("mpegts") {
+        let whole = whole_packets(check.source).await.map_err(could_not_run)?;
+        match whole {
+            Some(true) => {}
+            Some(false) => return Err("the original ends partway through a packet".into()),
+            None => return Err("the packets of the original could not be found".into()),
+        }
+    }
     if let Some(error) = &source.error {
         return Err(format!("read errors in the original: {error}"));
     }
@@ -118,6 +127,31 @@ async fn is_whole(path: &Path) -> std::io::Result<bool> {
     Ok(match ext.as_str() {
         "gif" => tail.last() == Some(&0x3B),
         _ => tail.windows(4).any(|w| w == b"IEND"),
+    })
+}
+
+/// Whether an MPEG-TS file ends where one of its packets does. `None` when no
+/// packets are found. The size is read from the spacing of the sync bytes: 188
+/// bytes, 192 with a timestamp before each (M2TS), or 204 with a code after.
+async fn whole_packets(path: &Path) -> std::io::Result<Option<bool>> {
+    let file = tokio::fs::File::open(path).await?;
+    let len = file.metadata().await?.len();
+    let mut head = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut head).await?;
+    Ok(first_packet(&head).map(|(sync, size)| {
+        let before_sync = if size == 192 { 4 } else { 0 };
+        (len + before_sync - sync as u64).is_multiple_of(size as u64)
+    }))
+}
+
+/// Where the first sync byte of a run of packets is, and their size.
+fn first_packet(head: &[u8]) -> Option<(usize, usize)> {
+    const RUN: usize = 8;
+    (0..head.len()).find_map(|at| {
+        [188, 192, 204]
+            .into_iter()
+            .find(|size| (0..RUN).all(|n| head.get(at + n * size) == Some(&0x47)))
+            .map(|size| (at, size))
     })
 }
 
@@ -613,6 +647,14 @@ mod tests {
             "format|format_name=mov,mp4,m4a,3gp,3g2,mj2|start_time=9.976000|duration=16.024000",
         ]);
         assert!(file.reaches_declared_length().is_err());
+    }
+
+    #[test]
+    fn packets_with_error_correction_codes_are_204_bytes() {
+        let mut head = vec![0u8; 7 + 204 * 8];
+        head.iter_mut().skip(7).step_by(204).for_each(|b| *b = 0x47);
+        assert_eq!(first_packet(&head), Some((7, 204)));
+        assert_eq!(first_packet(&head[..100]), None);
     }
 
     #[test]

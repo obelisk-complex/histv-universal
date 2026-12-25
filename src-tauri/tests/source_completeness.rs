@@ -1204,3 +1204,49 @@ fn compatible_video_is_recognised_in_a_transport_stream() {
     make(&src, VIDEO, &["-c:v", "libx264", "-pix_fmt", "yuv420p"]);
     assert!(histv_lib::probe::is_compat_video(&src));
 }
+
+#[test]
+fn a_transport_stream_cut_inside_a_packet_is_kept() {
+    if !setup() {
+        return;
+    }
+    let std = ["-c:v", "libx264", "-c:a", "aac"];
+    let mut m2ts = std.to_vec();
+    m2ts.extend(["-f", "mpegts", "-mpegts_m2ts_mode", "1"]);
+    let mut pictures = std.to_vec();
+    pictures.extend(["-f", "mpegts"]);
+    // The name says nothing about the packet size.
+    for (name, args, packet) in [
+        ("a.ts", &std[..], 188),
+        ("a.m2ts", &m2ts, 192),
+        ("b.ts", &m2ts, 192),
+        ("c.mpg", &pictures, 188),
+    ] {
+        // Whole; starting inside a packet; with junk first; cut short.
+        for (label, skip, junk, cut) in [
+            ("healthy", 0, 0, 0),
+            ("starts mid-packet", 100, 0, 0),
+            ("leading junk", 0, 333, 0),
+            ("cut short", 0, 0, packet * 40 + 50),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join(name);
+            make(&src, VIDEO, args);
+            let mut bytes = std::fs::read(&src).unwrap();
+            assert_eq!(bytes.len() % packet, 0, "{name}");
+            bytes.truncate(bytes.len() - cut);
+            let mut damaged = vec![0xAA; junk];
+            damaged.extend(&bytes[skip..]);
+            std::fs::write(&src, &damaged).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+            let tag = format!("{name} {label}\n{log}");
+            if cut == 0 {
+                assert_eq!(item.status, QueueItemStatus::Done, "{tag}");
+            } else {
+                assert_eq!(item.status, QueueItemStatus::OriginalKept, "{tag}");
+                assert!(log.contains("partway through a packet"), "{tag}");
+                assert!(std::fs::read(&src).unwrap() == damaged, "{tag}");
+            }
+        }
+    }
+}
