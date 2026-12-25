@@ -256,19 +256,27 @@ fn compatibility_mode_writes_eight_bit() {
     assert_eq!(pix_fmt(&output_of(&run)), "yuv420p", "{}", run.log);
 }
 
+/// The hardware H.264 encoders cannot write 10-bit, so libx264 takes over,
+/// without the hardware being touched.
 #[test]
-fn an_encoder_without_ten_bit_does_not_replace_the_original() {
-    // Refused before the encoder is started, so no hardware is needed.
-    let run = encode(Case {
-        name: "replace-8bit-only",
-        encoder: "h264_vaapi",
-        family: "h264",
-        mode: "replace",
-        ..BASE
-    });
-    assert_eq!(run.status, QueueItemStatus::NotConverted, "{}", run.log);
-    assert_eq!(std::fs::read(&run.src).unwrap(), run.original);
-    assert!(run.log.contains("10-bit"), "{}", run.log);
+fn a_hardware_h264_choice_hands_a_ten_bit_source_to_libx264() {
+    for (name, mode) in [("h264-hw-folder", "folder"), ("h264-hw-replace", "replace")] {
+        let run = encode(Case {
+            name,
+            encoder: "h264_vaapi",
+            family: "h264",
+            mode,
+            ..BASE
+        });
+        assert_eq!(run.status, QueueItemStatus::Done, "{}", run.log);
+        let output = if mode == "replace" {
+            run.src.clone()
+        } else {
+            output_of(&run)
+        };
+        assert_eq!(pix_fmt(&output), "yuv420p10le", "{}", run.log);
+        assert!(run.log.contains("libx264"), "{}", run.log);
+    }
 }
 
 /// The encoder can write 10-bit and still did not: image sources are converted

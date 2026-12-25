@@ -112,7 +112,7 @@ const TONEMAP_HABLE_10: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
 
 /// Whether `encoder` can write 10-bit. The hardware H.264 encoders cannot; an
-/// encoder that silently writes 8-bit anyway is caught by reading its output.
+/// encoder that writes 8-bit anyway is caught by reading its output.
 fn writes_ten_bit(encoder: &str) -> bool {
     !encoder.starts_with("h264_")
 }
@@ -3459,6 +3459,16 @@ async fn encode_single_file(
         _ => {}
     }
 
+    // A 10-bit source stays 10-bit, tone-mapped or not, except for
+    // Compatibility mode.
+    let deep_source = crate::probe::bit_depth(&queue[idx].probe.pix_fmt) > 8;
+    let ten_bit = deep_source && !settings.compatibility_mode;
+    let needs_ten_bit_encoder = ten_bit && !writes_ten_bit(&resolved.encoder_name);
+    let eight_bit_encoder = needs_ten_bit_encoder.then(|| resolved.encoder_name.clone());
+    if needs_ten_bit_encoder {
+        resolved.encoder_name = software_fallback(&resolved.codec_family).to_string();
+    }
+
     // Tier 2: HDR10+ source + crate available → full metadata preservation
     #[cfg(feature = "dovi")]
     let item_dovi_bl_compat_id = queue[idx].probe.dovi_bl_compat_id;
@@ -3503,10 +3513,6 @@ async fn encode_single_file(
     // the probe's colour-transfer detection (some DV containers omit smpte2084
     // from container-level metadata).
     let force_sdr = settings.compatibility_mode;
-    // A 10-bit source stays 10-bit, tone-mapped or not, except for
-    // Compatibility mode.
-    let deep_source = crate::probe::bit_depth(&queue[idx].probe.pix_fmt) > 8;
-    let ten_bit = deep_source && !force_sdr && writes_ten_bit(file_encoder);
     let (file_pix_fmt, tonemap_filter): (&str, Option<&'static str>) = if keeps_dovi {
         if !item_is_hdr {
             sink.log("  Dolby Vision requires 10-bit output - forcing p010le (source container omitted HDR colour metadata)");
@@ -3953,8 +3959,10 @@ async fn encode_single_file(
     #[cfg(not(feature = "dovi"))]
     let extracted_hdr10plus: Option<()> = None;
 
-    if !is_copy && deep_source && !force_sdr && file_pix_fmt != "p010le" {
-        loss.bit_depth(format!("{file_encoder} cannot write 10-bit video"));
+    if let Some(chosen) = eight_bit_encoder.filter(|_| !is_copy) {
+        let msg = format!("  {chosen} cannot write 10-bit video - using {file_encoder}");
+        sink.log(&msg);
+        write_log(log_writer, &msg);
     }
 
     // Nothing would be replaced, so do not spend the encode.
