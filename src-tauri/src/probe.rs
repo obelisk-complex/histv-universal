@@ -104,8 +104,10 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
 pub async fn decoded_picture(path: &std::path::Path, n: usize) -> Option<(u32, u32)> {
     let mut cmd = ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
-        .args(["-read_intervals", "%+#64", "-of", "json", "-show_entries"])
-        .arg("frame=width,height:stream_side_data=rotation")
+        .args(["-read_intervals", "%+#64", "-of", "json"])
+        // The rotation comes with the whole stream: ffprobe 4.4 rejects a
+        // `stream_side_data` entry, and the command with it.
+        .args(["-show_entries", "frame=width,height", "-show_streams"])
         .arg(path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
@@ -119,6 +121,15 @@ pub async fn decoded_picture(path: &std::path::Path, n: usize) -> Option<(u32, u
         .find_map(|sd| sd["rotation"].as_f64())
         .map_or(0, |r| r.round() as i32);
     Some(displayed_size(width, height, rotation))
+}
+
+/// The `key=value` fields of a line of ffprobe's `-of compact`. ffprobe 4.4
+/// runs a side data section into the line with no separator
+/// (`channels=6side_data|`), so that word is cut from the end of a value.
+pub(crate) fn compact_fields(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    line.split('|')
+        .filter_map(|f| f.split_once('='))
+        .map(|(key, value)| (key, value.strip_suffix("side_data").unwrap_or(value)))
 }
 
 /// Bits per sample of ffmpeg's pixel format `pix_fmt`. Anything of 8 bits or
@@ -980,6 +991,16 @@ async fn packet_count_bitrate(file_path: &str, sink: &dyn EventSink) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_fields_read_the_value_before_a_glued_side_data_section() {
+        // ffprobe 4.4.2 on a transport stream.
+        let line = "frame|stream_index=1|channels=6side_data|";
+        assert_eq!(
+            compact_fields(line).collect::<Vec<_>>(),
+            [("stream_index", "1"), ("channels", "6")]
+        );
+    }
 
     #[test]
     fn packet_span_end_apng_ten_frames() {

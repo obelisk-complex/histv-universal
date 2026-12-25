@@ -97,9 +97,7 @@ impl<'a> Meter<'a> {
 
 /// The value of `key` on a line of ffprobe's `-of compact` output.
 fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    line.split('|')
-        .filter_map(|f| f.split_once('='))
-        .find_map(|(k, v)| (k == key).then_some(v))
+    crate::probe::compact_fields(line).find_map(|(k, v)| (k == key).then_some(v))
 }
 
 /// `Ok` when the output carries all of the source. `Err` says why the source
@@ -267,12 +265,10 @@ struct Scan {
 
 /// The timecode tag on a line of ffprobe's output, however it is capitalised.
 fn timecode(line: &str) -> Option<String> {
-    line.split('|')
-        .filter_map(|f| f.split_once('='))
-        .find_map(|(k, v)| {
-            k.eq_ignore_ascii_case("tag:timecode")
-                .then(|| v.to_string())
-        })
+    crate::probe::compact_fields(line).find_map(|(k, v)| {
+        k.eq_ignore_ascii_case("tag:timecode")
+            .then(|| v.to_string())
+    })
 }
 
 /// "8.5" or "00:00:08.500000000".
@@ -694,7 +690,7 @@ async fn shapes(
         if let Some(shape) = shape(line).filter(|s| !found.contains(s)) {
             found.push(shape);
         }
-        if let Some(pix_fmt) = line.split('|').find_map(|f| f.strip_prefix("pix_fmt=")) {
+        if let Some(pix_fmt) = field(line, "pix_fmt") {
             deepest = deepest.max(crate::probe::bit_depth(pix_fmt));
         }
     })
@@ -769,14 +765,9 @@ type Shape = (u64, u64, u64, u64);
 /// Width, height and pixel shape, in lowest terms, on a line of ffprobe's
 /// output. An unstated shape is square.
 fn shape(line: &str) -> Option<Shape> {
-    let field = |key: &str| {
-        line.split('|')
-            .filter_map(|f| f.split_once('='))
-            .find_map(|(k, v)| (k == key).then_some(v))
-    };
-    let width = field("width")?.parse().ok()?;
-    let height = field("height")?.parse().ok()?;
-    let (num, den) = field("sample_aspect_ratio")
+    let width = field(line, "width")?.parse().ok()?;
+    let height = field(line, "height")?.parse().ok()?;
+    let (num, den) = field(line, "sample_aspect_ratio")
         .and_then(|r| r.split_once(':'))
         .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
         .filter(|&(a, b)| a > 0 && b > 0)

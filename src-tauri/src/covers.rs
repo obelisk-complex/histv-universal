@@ -35,8 +35,7 @@ async fn pictures(path: &Path, control: &dyn BatchControl) -> Result<Pictures, S
     let mut found = Pictures::default();
     run(cmd, false, control, |line| {
         let field = |key: &str| {
-            line.split('|')
-                .filter_map(|f| f.split_once('='))
+            crate::probe::compact_fields(line)
                 .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then(|| v.to_string()))
         };
         match field("codec_type").as_deref() {
