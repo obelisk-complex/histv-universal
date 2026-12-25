@@ -4274,7 +4274,7 @@ async fn run_ffmpeg_with_progress(
             .map(|m| (m.len(), m.modified().ok()))
     };
     let mut mark = (0.0, 0, written());
-    let mut moved_at = std::time::Instant::now();
+    let mut idle = crate::stall::Stall::new(stall, std::time::Instant::now());
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -4284,8 +4284,8 @@ async fn run_ffmpeg_with_progress(
         let now_mark = (progress.secs(), progress.frames(), written());
         if now_mark != mark {
             mark = now_mark;
-            moved_at = std::time::Instant::now();
-        } else if moved_at.elapsed() >= stall {
+            idle.reset(std::time::Instant::now());
+        } else if idle.is_stuck(std::time::Instant::now(), || crate::stall::cpu_time(&child)) {
             // SIGKILL: a stuck ffmpeg ignores "q" and SIGTERM.
             let _ = child.kill().await;
             ctx.sink.log(&format!(
@@ -4310,7 +4310,7 @@ async fn run_ffmpeg_with_progress(
 
         // Time spent paused is not a stall.
         if crate::suspend::while_paused(child.id(), ctx.batch_control).await {
-            moved_at = std::time::Instant::now();
+            idle.reset(std::time::Instant::now());
         }
 
         if file_duration > 0.0 {

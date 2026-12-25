@@ -16,6 +16,7 @@ pub mod probe;
 pub mod queue;
 pub mod remote;
 pub mod staging;
+mod stall;
 pub mod subtitles;
 pub mod suspend;
 pub mod webp_decode;
