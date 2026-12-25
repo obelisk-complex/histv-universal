@@ -274,11 +274,7 @@ impl LiveDisplay {
 
         // ── Warning line (if present) ────────────────────────
         if let Some(ref warning) = self.last_warning {
-            let truncated = if warning.len() > term_width - 2 {
-                format!("{}...", &warning[..term_width.saturating_sub(5)])
-            } else {
-                warning.clone()
-            };
+            let truncated = crate::truncate_filename(warning, term_width - 2);
             buf.push_str(&format!("  \x1b[33m{}\x1b[0m\x1b[K\n", truncated));
             lines += 1;
         }
@@ -820,5 +816,29 @@ fn format_duration(secs: f64) -> String {
         format!("{:02}:{:02}:{:02}", h, m, s)
     } else {
         format!("{:02}:{:02}", m, s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_non_ascii_warning_is_shortened_without_a_panic() {
+        let mut display = LiveDisplay::new(vec![DisplayItem {
+            file_name: "a.mkv".into(),
+            source_size: String::new(),
+            estimated_size: String::new(),
+            resolution: String::new(),
+            hdr_label: "",
+            source_br: String::new(),
+            target_br: String::new(),
+            status: DisplayStatus::Pending,
+        }]);
+        display.last_warning = Some("é".repeat(200));
+        let shown = display.draw(false);
+        // 120 columns, less the two-space indent.
+        let line = format!("{}...", "é".repeat(115));
+        assert!(shown.contains(&line), "{shown}");
     }
 }
