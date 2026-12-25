@@ -124,7 +124,7 @@ jobs:
         run: cargo clippy --features dovi,cli -- -D warnings
 
       - name: Frontend JS tests
-        run: node --test src/js/lib.test.js
+        run: node --test src/js/lib.test.js src/js/app.test.js
 
   # Cross-platform compile check and tests
   check-platforms:

@@ -283,7 +283,8 @@ People with many video files of mixed sizes and formats who want to shrink the l
 │   │   ├── app.js
 │   │   ├── ui-style.js         # Doublet / Classic style: first paint and live switch
 │   │   ├── lib.js              # Pure helpers shared with app.js
-│   │   └── lib.test.js         # Unit tests for lib.js
+│   │   ├── lib.test.js         # Unit tests for lib.js
+│   │   └── app.test.js         # Start, delete-source and dialog tests for app.js
 │   └── css/
 │       ├── app.css             # Doublet style
 │       ├── app-classic.css     # Classic style

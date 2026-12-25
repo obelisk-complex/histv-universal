@@ -470,10 +470,7 @@ pub async fn download_mp4box(sink: &dyn EventSink) -> Result<(), String> {
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Could not create directory {}: {e}", target_dir.display()))?;
 
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {e}"))?;
+    let client = crate::ffmpeg::download_client()?;
 
     // Try GitHub API first, then fall back to hardcoded URLs.
     let info = match discover_gpac_release(&client, sink).await {
