@@ -34,6 +34,7 @@ impl EventSink for Sink {
 struct Control {
     answer: &'static str,
     offered: std::sync::atomic::AtomicBool,
+    prompts: std::sync::atomic::AtomicU32,
 }
 
 impl BatchControl for Control {
@@ -62,6 +63,8 @@ impl BatchControl for Control {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     fn fallback_prompt(&self, _: &str) -> String {
+        self.prompts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.answer.into()
     }
 }
@@ -75,7 +78,7 @@ async fn a_failed_fallback_fails_that_file_and_the_batch_goes_on() {
     std::fs::create_dir_all(&media).unwrap();
     let stub = bin.join("ffmpeg");
     let script = r#"#!/bin/sh
-case "$*" in *BAD*) exit 1 ;; *GOOD*) ;; *) exit 0 ;; esac
+case "$*" in *BAD*|*HW*h264_nvenc*) exit 1 ;; *GOOD*|*HW*) ;; *) exit 0 ;; esac
 for last in "$@"; do :; done
 printf encoded > "$last"
 "#;
@@ -89,7 +92,7 @@ printf encoded > "$last"
         std::fs::create_dir_all(&from).unwrap();
         std::fs::create_dir_all(&out).unwrap();
         let mut queue = Vec::new();
-        for name in ["BAD.mkv", "GOOD.mkv"] {
+        for name in ["BAD.mkv", "HW1.mkv", "HW2.mkv", "GOOD.mkv"] {
             let source = from.join(name);
             std::fs::write(&source, b"source").unwrap();
             add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
@@ -133,16 +136,27 @@ printf encoded > "$last"
         let control = Control {
             answer,
             offered: Default::default(),
+            prompts: Default::default(),
         };
         let counts = run_encode_loop(
             &sink, &control, &mut queue, &settings, &encoders, None, None,
         )
         .await;
         let log = sink.0.lock().unwrap().join("\n");
-        assert_eq!(counts, (1, 1, 0, false), "{answer}\n{log}");
+        // HW1 and HW2 fail on the hardware encoder only: the one answer covers
+        // both, and they are encoded in software after "yes".
+        let (done, hw) = match answer {
+            "yes" => ((3, 1), QueueItemStatus::Done),
+            _ => ((1, 3), QueueItemStatus::Failed),
+        };
+        assert_eq!(counts, (done.0, done.1, 0, false), "{answer}\n{log}");
         assert_eq!(queue[0].status, QueueItemStatus::Failed, "{log}");
-        assert_eq!(queue[1].status, QueueItemStatus::Done, "{log}");
+        assert_eq!(queue[1].status, hw, "{log}");
+        assert_eq!(queue[2].status, hw, "{log}");
+        assert_eq!(queue[3].status, QueueItemStatus::Done, "{log}");
+        assert_eq!(control.prompts.into_inner(), 1, "{log}");
         assert!(!log.to_lowercase().contains("stopping batch"), "{log}");
-        assert!(log.contains("Batch done. Done: 1, Failed: 1"), "{log}");
+        let summary = format!("Batch done. Done: {}, Failed: {}", done.0, done.1);
+        assert!(log.contains(&summary), "{log}");
     }
 }

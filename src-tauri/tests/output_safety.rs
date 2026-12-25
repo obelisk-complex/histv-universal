@@ -97,6 +97,7 @@ struct Control {
     fallback_offered: AtomicBool,
     /// Answer to every overwrite prompt; `None` answers "yes".
     answer: Option<&'static str>,
+    decline_fallback: bool,
 }
 
 impl BatchControl for Control {
@@ -124,7 +125,7 @@ impl BatchControl for Control {
         self.fallback_offered.store(true, Ordering::SeqCst)
     }
     fn fallback_prompt(&self, _: &str) -> String {
-        "yes".to_string()
+        if self.decline_fallback { "no" } else { "yes" }.to_string()
     }
 }
 
@@ -244,7 +245,7 @@ fn local_plan(n: usize) -> Option<Vec<WaveItem>> {
 }
 
 /// Two files whose hardware encode fails at once, with the software fallback
-/// accepted. The offer is made once per batch, so the second file only fails.
+/// declined. The one answer covers both.
 fn second_hardware_failure(mode: &str, delete_source: bool) {
     setup();
     let dir = tempfile::tempdir().unwrap();
@@ -255,16 +256,19 @@ fn second_hardware_failure(mode: &str, delete_source: bool) {
     let mut queue = vec![source(&first), source(&second)];
 
     let sink = Sink::default();
-    let ctrl = Control::default();
+    let ctrl = Control {
+        decline_fallback: true,
+        ..Control::default()
+    };
     let mut s = settings(mode, &out, "h264_nvenc", "h264");
     s.delete_source = delete_source;
     let (done, failed, _, _) = run(&sink, &ctrl, &mut queue, &s, local_plan(2));
 
-    assert_eq!((done, failed), (1, 1));
+    assert_eq!((done, failed), (0, 2));
     assert_eq!(queue[1].status, QueueItemStatus::Failed);
     assert_eq!(std::fs::read(&second).unwrap(), vec![b's'; 1000]);
     if mode == "folder" {
-        assert_eq!(names(&out), vec!["STUBSRC-HWFAIL-1.mkv"]);
+        assert_eq!(names(&out), Vec::<String>::new());
     } else {
         assert_eq!(
             names(dir.path()),
