@@ -84,21 +84,136 @@ const PROBE_SEEK_POINTS: [f64; 3] = [0.25, 0.50, 0.75];
 /// Duration of each CRF probe sample in seconds.
 const PROBE_SAMPLE_DURATION_SECS: f64 = 10.0;
 
-/// `hevc_metadata` filter that sets the SPS conformance window of a
-/// `hevc_vaapi` encode to the picture size. Hardware-decoded frames are not
-/// rotated, so this is the source's coded size. None when
-/// `bsf_help` lists no size options (ffmpeg 6.1 and older) or the size is odd:
-/// the padding then shows, and no picture is cropped. A fixed `crop_bottom`
-/// cuts real rows from 720 and 2160 line pictures.
-fn vaapi_size_bsf(bsf_help: &str, width: u32, height: u32) -> Option<String> {
-    let has = |option: &str| {
-        bsf_help
-            .lines()
+/// How an `hevc_vaapi` encode is made to decode at the picture size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HevcVaapiSizeFix {
+    /// Filter to run on software frames before the hardware upload.
+    pad: Option<String>,
+    /// `-bsf:v` value.
+    bsf: String,
+}
+
+/// Mesa radeonsi codes the picture at its own alignment (width to 64, height
+/// to 16) and writes that size into the in-band SPS while keeping ffmpeg's
+/// crop offsets, so decoders show the padding: 1920x1080 decodes as
+/// 1920x1088. ffmpeg's out-of-band SPS has the right size, so a fixed crop is
+/// right for one SPS and wrong for the other.
+///
+/// - `bsf_has_size` (`hevc_metadata` has `width`/`height`; ffmpeg 6.1 and
+///   older do not): the filter computes each SPS's crop from its own coded
+///   size.
+/// - Otherwise pad the software frames to 64x64 multiples before the upload,
+///   so both SPSs carry the same coded size, then crop the padding.
+///
+/// `width` and `height` are the picture size; odd sizes cannot be expressed in
+/// 4:2:0 crop units.
+fn hevc_vaapi_size_fix(width: u32, height: u32, bsf_has_size: bool) -> Option<HevcVaapiSizeFix> {
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return None;
+    }
+    if bsf_has_size {
+        return Some(HevcVaapiSizeFix {
+            pad: None,
+            bsf: format!("hevc_metadata=width={width}:height={height}"),
+        });
+    }
+    let (pw, ph) = (width.next_multiple_of(64), height.next_multiple_of(64));
+    if (pw, ph) == (width, height) {
+        return None;
+    }
+    Some(HevcVaapiSizeFix {
+        pad: Some(format!("pad={pw}:{ph}")),
+        bsf: format!(
+            "hevc_metadata=crop_right={}:crop_bottom={}",
+            pw - width,
+            ph - height
+        ),
+    })
+}
+
+/// Whether `ffmpeg -h bsf=hevc_metadata` lists the size options.
+fn bsf_help_has_size(help: &str) -> bool {
+    ["-width", "-height"].iter().all(|option| {
+        help.lines()
             .any(|l| l.split_whitespace().next() == Some(option))
-    };
-    let even = |v: u32| v > 0 && v.is_multiple_of(2);
-    (has("-width") && has("-height") && even(width) && even(height))
-        .then(|| format!("hevc_metadata=width={width}:height={height}"))
+    })
+}
+
+async fn hevc_metadata_has_size() -> bool {
+    let mut cmd = ffbin::ffmpeg_command();
+    cmd.args(["-hide_banner", "-h", "bsf=hevc_metadata"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    output_with_timeout(cmd, std::time::Duration::from_secs(30))
+        .await
+        .is_some_and(|o| bsf_help_has_size(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// The size `probe`'s picture is shown at.
+fn shown_size(probe: &crate::probe::ProbeResult) -> (u32, u32) {
+    let (w, h) = (probe.video_width, probe.video_height);
+    if probe.orientation.swaps_axes() {
+        (h, w)
+    } else {
+        (w, h)
+    }
+}
+
+/// The MP4 tag for `hevc_vaapi`. From ffmpeg 8 the `hvc1` tag drops the
+/// parameter sets from the stream, and the container's copy of them is not
+/// what the driver encoded with (AMD/Mesa), so the picture decodes as
+/// garbage. `hev1` keeps them in the stream. Unknown versions are new builds.
+fn vaapi_hevc_tag(ffmpeg_major: Option<u32>) -> &'static str {
+    if ffmpeg_major.is_none_or(|m| m >= 8) {
+        "hev1"
+    } else {
+        "hvc1"
+    }
+}
+
+/// Why re-encoding cannot turn a picture with this orientation into pixels.
+fn cannot_turn(
+    orientation: crate::probe::Orientation,
+    ffmpeg_major: Option<u32>,
+) -> Option<&'static str> {
+    if !orientation.is_right_angled() {
+        Some("the source is rotated by an angle that would cut off the corners")
+    } else if orientation.is_mirrored() && ffmpeg_major.is_some_and(|m| m < 5) {
+        // Older releases rotate a mirrored picture and drop the mirroring.
+        Some("this ffmpeg cannot mirror the picture as the source asks")
+    } else {
+        None
+    }
+}
+
+/// Whether `output` shows its picture the way `source` does. A copied stream
+/// keeps the display matrix; a re-encode has turned the pixels instead, which
+/// exchanges the sides for a quarter turn. Sides within 64 pixels match, as a
+/// VAAPI header can differ from the picture by the padding.
+fn shows_as_source(
+    source: &crate::probe::ProbeResult,
+    output: crate::probe::VideoLayout,
+    copied: bool,
+) -> bool {
+    if copied {
+        return output.orientation == source.orientation;
+    }
+    let (w, h) = shown_size(source);
+    output.orientation.is_upright()
+        && output.width.abs_diff(w) < 64
+        && output.height.abs_diff(h) < 64
+}
+
+/// The major version of the ffmpeg in use.
+async fn ffmpeg_major() -> Option<u32> {
+    let version = ffbin::ffmpeg_command()
+        .arg("-version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await;
+    version
+        .ok()
+        .and_then(|o| parse_ffmpeg_major(&String::from_utf8_lossy(&o.stdout)))
 }
 
 /// Per-encoder flag mapping for VBR mode.
@@ -878,18 +993,7 @@ pub fn vaapi_remux_unsafe(encoder: &str, ffmpeg_major: Option<u32>) -> bool {
 
 /// [`vaapi_remux_unsafe`] against the ffmpeg in use.
 pub async fn vaapi_hdr10plus_refused(encoder: &str) -> bool {
-    if encoder != "hevc_vaapi" {
-        return false;
-    }
-    let version = ffbin::ffmpeg_command()
-        .arg("-version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await;
-    let major = version
-        .ok()
-        .and_then(|o| parse_ffmpeg_major(&String::from_utf8_lossy(&o.stdout)));
-    vaapi_remux_unsafe(encoder, major)
+    encoder == "hevc_vaapi" && vaapi_remux_unsafe(encoder, ffmpeg_major().await)
 }
 
 /// Add a pre-flight row for each HDR10+ file that `encoder` cannot keep the
@@ -1414,6 +1518,8 @@ async fn handle_post_encode(
     // Skip for Copy decisions: the output is just a remux of the source, so
     // a "remux source instead" fallback would produce the same file again.
     let is_copy = matches!(decision, EncodeDecision::Copy);
+    // Whether the output's video is the source's own stream.
+    let mut copied = is_copy;
     if temp_output_file.exists() {
         let src_size = std::fs::metadata(item_full_path)
             .map(|m| m.len())
@@ -1439,6 +1545,7 @@ async fn handle_post_encode(
                 dst_size as f64 / 1_000_000.0, src_size as f64 / 1_000_000.0,
             ));
             write_log(log_writer, "  Output larger than source - remuxing");
+            copied = true;
             let _ = std::fs::remove_file(temp_output_file);
 
             // Remux with audio-strategy-aware stream mapping: use the same
@@ -1533,6 +1640,23 @@ async fn handle_post_encode(
                     sink.queue_item_updated(idx, "Failed");
                     return false;
                 }
+            }
+        }
+
+        let source_probe = &queue[idx].probe;
+        if !source_probe.orientation.is_upright() {
+            let shown = crate::probe::read_layout(temp_output_file)
+                .await
+                .is_some_and(|out| shows_as_source(source_probe, out, copied));
+            if !shown {
+                let msg = "  ERROR: Not converted, original kept: the output would not be \
+                           rotated or mirrored as the source is";
+                sink.log(msg);
+                write_log(log_writer, msg);
+                let _ = std::fs::remove_file(temp_output_file);
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return false;
             }
         }
 
@@ -1887,26 +2011,6 @@ async fn encode_single_file(
             resolved.encoder_name = sw;
         }
     }
-    let file_encoder = &resolved.encoder_name;
-    let file_codec_family = &resolved.codec_family;
-    #[cfg(feature = "dovi")]
-    let vaapi_refused = is_hdr10plus_tier2 && vaapi_hdr10plus_refused(file_encoder).await;
-    #[cfg(feature = "dovi")]
-    let is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
-    #[cfg(not(feature = "dovi"))]
-    let vaapi_refused = false;
-    // Override container for DV Tier 1. DV requires MP4 container for
-    // proper signaling. For copies this is typically a no-op (DV sources
-    // are already MP4). For re-encodes, MP4Box will set the DV flags.
-    let file_ext =
-        resolve_output_ext(&item_full_path, item_dovi_profile, settings, preserve_hdr).to_string();
-    if is_dovi_tier1 && file_ext != resolved.container_ext {
-        sink.log("  Dolby Vision requires MP4 container - output set to MP4 for this file");
-    }
-    let sw_fallback = software_fallback(file_codec_family).to_string();
-    let is_sw = file_encoder.starts_with("lib");
-    let target_codec = file_codec_family.as_str();
-
     // Per-file pixel format and optional tonemap filter (#1, #2).
     // Compatibility mode forces SDR output — H.264 "compat" targets devices
     // that don't support 10-bit/HDR, so tonemap regardless of preserve_hdr.
@@ -1929,6 +2033,27 @@ async fn encode_single_file(
         // SDR source
         ("yuv420p", None)
     };
+
+    let orientation = queue[idx].probe.orientation;
+    let file_encoder = &resolved.encoder_name;
+    let file_codec_family = &resolved.codec_family;
+    #[cfg(feature = "dovi")]
+    let vaapi_refused = is_hdr10plus_tier2 && vaapi_hdr10plus_refused(file_encoder).await;
+    #[cfg(feature = "dovi")]
+    let is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
+    #[cfg(not(feature = "dovi"))]
+    let vaapi_refused = false;
+    // Override container for DV Tier 1. DV requires MP4 container for
+    // proper signaling. For copies this is typically a no-op (DV sources
+    // are already MP4). For re-encodes, MP4Box will set the DV flags.
+    let file_ext =
+        resolve_output_ext(&item_full_path, item_dovi_profile, settings, preserve_hdr).to_string();
+    if is_dovi_tier1 && file_ext != resolved.container_ext {
+        sink.log("  Dolby Vision requires MP4 container - output set to MP4 for this file");
+    }
+    let sw_fallback = software_fallback(file_codec_family).to_string();
+    let is_sw = file_encoder.starts_with("lib");
+    let target_codec = file_codec_family.as_str();
 
     sink.batch_status(&format!("[{}/{}] {}", file_counter, total, item_file_name));
 
@@ -2213,6 +2338,17 @@ async fn encode_single_file(
         return EncodeFileResult::Failed;
     }
 
+    if !matches!(decision, EncodeDecision::Copy) && !orientation.is_upright() {
+        if let Some(why) = cannot_turn(orientation, ffmpeg_major().await) {
+            let msg = format!("  ERROR: Not encoded, original kept: {why}");
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::Failed;
+            sink.queue_item_updated(idx, "Failed");
+            return EncodeFileResult::Failed;
+        }
+    }
+
     // Build video args from the decision
     let mut video_args: Vec<String> = if matches!(decision, EncodeDecision::Copy) {
         let mut copy_args: Vec<String> = vec!["-c:v".into(), "copy".into()];
@@ -2489,8 +2625,15 @@ async fn encode_single_file(
         // around high-contrast text: the flags force a VUI into the SPS that
         // triggers player tone mapping, creating edge overshoot on PQ content
         // that was previously displayed without mapping.
-        let uses_vaapi_hwaccel_decode =
-            is_vaapi_encoder(file_encoder) && file_pix_fmt == "p010le" && tonemap_filter.is_none();
+        let vaapi_hevc = file_encoder == "hevc_vaapi" && !is_copy;
+        let bsf_has_size = vaapi_hevc && hevc_metadata_has_size().await;
+        // Frames decoded on the device cannot be padded, and ffmpeg neither
+        // turns them nor keeps the display matrix for them.
+        let software_decode = (vaapi_hevc && !bsf_has_size) || !orientation.is_upright();
+        let uses_vaapi_hwaccel_decode = is_vaapi_encoder(file_encoder)
+            && file_pix_fmt == "p010le"
+            && tonemap_filter.is_none()
+            && !software_decode;
         let colour_metadata = if uses_vaapi_hwaccel_decode
             && (is_dovi_tier1 || (item_is_hdr && preserve_hdr && !force_sdr))
         {
@@ -2522,27 +2665,16 @@ async fn encode_single_file(
             None
         };
 
-        // VAAPI 10-bit HEVC: the driver can write its padded coded size into
-        // the SPS, so declare the real picture size.
-        let vaapi_hevc_bsf = if uses_vaapi_hwaccel_decode && target_codec == "hevc" {
-            let mut cmd = ffbin::ffmpeg_command();
-            cmd.args(["-hide_banner", "-h", "bsf=hevc_metadata"])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null());
-            let help = output_with_timeout(cmd, std::time::Duration::from_secs(30))
-                .await
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            vaapi_size_bsf(
-                &help,
-                queue[idx].probe.video_width,
-                queue[idx].probe.video_height,
-            )
+        // hevc_vaapi: the driver can code a padded picture. See
+        // `hevc_vaapi_size_fix`.
+        let size_fix = if vaapi_hevc && !is_image_source {
+            let (w, h) = shown_size(&queue[idx].probe);
+            hevc_vaapi_size_fix(w, h, bsf_has_size)
         } else {
             None
         };
 
-        let ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+        let mut ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: &item_full_path,
             output_path: &output_str,
             video_args: &video_arg_refs,
@@ -2554,8 +2686,15 @@ async fn encode_single_file(
             tonemap_filter,
             codec_family: target_codec,
             colour_metadata,
-            vaapi_hevc_bsf: vaapi_hevc_bsf.as_deref(),
+            vaapi_size_fix: size_fix.as_ref(),
+            software_decode,
         });
+        if vaapi_hevc && ext == "mp4" {
+            let tag = vaapi_hevc_tag(ffmpeg_major().await);
+            if let Some(hvc1) = ffmpeg_args.iter_mut().find(|a| *a == "hvc1") {
+                *hvc1 = tag.to_string();
+            }
+        }
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
         sink.batch_command(&cmd_line);
@@ -2802,7 +2941,8 @@ async fn encode_single_file(
                     tonemap_filter,
                     codec_family: target_codec,
                     colour_metadata: None, // SW encode propagates from input
-                    vaapi_hevc_bsf: None,  // SW encode doesn't need VAAPI crop fix
+                    vaapi_size_fix: None,
+                    software_decode: false,
                 });
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
@@ -4031,9 +4171,11 @@ struct FfmpegAssemblyParts<'a> {
     /// for the VAAPI hwaccel decode path; other paths propagate
     /// automatically and explicit flags cause haloing on PQ content.
     colour_metadata: Option<ColourMetadata>,
-    /// `hevc_metadata` filter declaring the picture size of a 10-bit
-    /// `hevc_vaapi` encode (`vaapi_size_bsf`). None for other encoders.
-    vaapi_hevc_bsf: Option<&'a str>,
+    /// Size fix for a `hevc_vaapi` encode (`hevc_vaapi_size_fix`). None for
+    /// other encoders.
+    vaapi_size_fix: Option<&'a HevcVaapiSizeFix>,
+    /// Decode in software even where VAAPI could decode on the device.
+    software_decode: bool,
 }
 
 /// Colour metadata to embed in the ffmpeg output. Only needed for
@@ -4102,7 +4244,10 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                 // can't keep frames on GPU, so use hwupload after the
                 // tonemap filter (but only for 8-bit; 10-bit VAAPI encode
                 // with a tonemap is unreliable - fall back to software).
-                if parts.pix_fmt == "p010le" && parts.tonemap_filter.is_none() {
+                if parts.pix_fmt == "p010le"
+                    && parts.tonemap_filter.is_none()
+                    && !parts.software_decode
+                {
                     hw_device_init = vec![
                         "-hwaccel".into(),
                         "vaapi".into(),
@@ -4120,7 +4265,17 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                     hw_upload_filter = Some("scale_vaapi=format=p010".into());
                 } else {
                     hw_device_init = vec!["-vaapi_device".into(), render_node];
-                    hw_upload_filter = Some("format=nv12,hwupload".into());
+                    hw_upload_filter = Some(
+                        if parts.pix_fmt == "p010le" && parts.tonemap_filter.is_none() {
+                            "format=p010,hwupload".into()
+                        } else {
+                            "format=nv12,hwupload".into()
+                        },
+                    );
+                    // The size-fix pad runs on software frames, before the upload.
+                    if let Some(pad) = parts.vaapi_size_fix.and_then(|f| f.pad.as_deref()) {
+                        hw_upload_filter = hw_upload_filter.map(|upload| format!("{pad},{upload}"));
+                    }
                 }
             } else {
                 // No render node found - VAAPI cannot work without one.
@@ -4289,11 +4444,9 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
         ]);
     }
 
-    // VAAPI 10-bit HEVC: patch the conformance window in the SPS to crop
-    // the 8-pixel green bar that AMD VCN produces at the bottom of 1080-line
-    // content (it encodes to 1088 lines without declaring a crop window).
-    if let Some(bsf) = parts.vaapi_hevc_bsf {
-        args.extend(vec!["-bsf:v".into(), bsf.into()]);
+    // hevc_vaapi: set the SPS conformance window to the picture.
+    if let Some(fix) = parts.vaapi_size_fix {
+        args.extend(vec!["-bsf:v".into(), fix.bsf.clone()]);
     }
 
     args.push(parts.output_path.to_string());
@@ -5827,7 +5980,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(args.contains(&"-tag:v".to_string()));
         assert!(args.contains(&"hvc1".to_string()));
@@ -5849,7 +6003,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "h264",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(!args.contains(&"-tag:v".to_string()));
         assert!(!args.contains(&"hvc1".to_string()));
@@ -5872,7 +6027,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(!args.contains(&"-tag:v".to_string()));
         assert!(!args.contains(&"hvc1".to_string()));
@@ -5894,7 +6050,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(args.contains(&"-c:s".to_string()));
         assert!(args.contains(&"mov_text".to_string()));
@@ -5924,7 +6081,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(args.contains(&"-c:s".to_string()));
         assert!(args.contains(&"copy".to_string()));
@@ -5950,7 +6108,8 @@ mod tests {
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(args.contains(&"-vf".to_string()));
         assert!(args.iter().any(|a| a.contains("tonemap=hable")));
@@ -5981,7 +6140,8 @@ mod tests {
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "h264",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
     }
 
@@ -6355,7 +6515,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         // hw_device_init args must precede -i
@@ -6394,7 +6555,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
         assert!(
             args.iter().any(|a| a == "-init_hw_device"),
@@ -6434,7 +6596,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         // -vaapi_device must precede -i
@@ -6473,7 +6636,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         // VAAPI must always have -vaapi_device in args. If the render
@@ -6509,7 +6673,8 @@ mod tests {
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         // When tonemap is present, can't use hwaccel decode (tonemap is CPU)
@@ -6545,7 +6710,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         assert!(!args.iter().any(|a| a == "-vaapi_device"));
@@ -6571,7 +6737,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         assert!(!args.iter().any(|a| a == "-vaapi_device"));
@@ -6603,7 +6770,8 @@ mod tests {
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -6645,7 +6813,8 @@ mod tests {
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -6689,7 +6858,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         // Must use hwaccel decode for 10-bit VAAPI
@@ -6750,7 +6920,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -6784,7 +6955,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -6822,7 +6994,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -6864,7 +7037,8 @@ mod tests {
                 matrix: "bt2020nc",
                 range: "tv",
             }),
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         assert!(
@@ -6903,7 +7077,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         assert!(
@@ -6943,7 +7118,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         assert!(
@@ -6952,35 +7128,91 @@ mod tests {
         );
     }
 
-    /// The declared size is the picture's own, never a fixed
-    /// crop: 8 rows off 720 or 2160 lines would cut real picture.
+    /// With the size options the size is declared; without them the frames
+    /// are padded to 64 multiples and the padding cropped. Never a fixed crop.
     #[test]
-    fn vaapi_size_bsf_declares_the_picture_size() {
-        let help = "hevc_metadata_bsf AVOptions:\n  -width <int>\n  -height <int>\n";
-        for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
-            assert_eq!(
-                vaapi_size_bsf(help, w, h),
-                Some(format!("hevc_metadata=width={w}:height={h}"))
-            );
+    fn hevc_vaapi_size_fix_decision() {
+        let fix = |w, h, has| hevc_vaapi_size_fix(w, h, has).map(|f| (f.pad, f.bsf));
+        let new = |bsf: &str| Some((None, bsf.to_string()));
+        let old = |pad: &str, bsf: &str| Some((Some(pad.to_string()), bsf.to_string()));
+        assert_eq!(
+            fix(1280, 720, true),
+            new("hevc_metadata=width=1280:height=720")
+        );
+        assert_eq!(
+            fix(1920, 1080, false),
+            old("pad=1920:1088", "hevc_metadata=crop_right=0:crop_bottom=8")
+        );
+        assert_eq!(
+            fix(1000, 562, false),
+            old("pad=1024:576", "hevc_metadata=crop_right=24:crop_bottom=14")
+        );
+        assert_eq!(fix(1280, 640, false), None);
+        for has in [true, false] {
+            assert_eq!(fix(1279, 720, has), None);
+            assert_eq!(fix(1280, 0, has), None);
         }
+        assert!(bsf_help_has_size("  -width <int>\n  -height <int>\n"));
+        assert!(!bsf_help_has_size("  -crop_bottom <int>\n"));
     }
 
-    /// Without the options, or for sizes 4:2:0 cannot express, nothing is
-    /// cropped.
     #[test]
-    fn vaapi_size_bsf_crops_nothing_when_the_size_cannot_be_declared() {
-        let old = "hevc_metadata_bsf AVOptions:\n  -crop_bottom <int>\n";
-        assert_eq!(vaapi_size_bsf(old, 1280, 720), None);
-        let help = "  -width <int>\n  -height <int>\n";
-        assert_eq!(vaapi_size_bsf(help, 1279, 720), None);
-        assert_eq!(vaapi_size_bsf(help, 1280, 0), None);
+    fn vaapi_hevc_keeps_parameter_sets_in_the_stream_from_ffmpeg_8() {
+        assert_eq!(vaapi_hevc_tag(Some(4)), "hvc1");
+        assert_eq!(vaapi_hevc_tag(Some(7)), "hvc1");
+        assert_eq!(vaapi_hevc_tag(Some(8)), "hev1");
+        assert_eq!(vaapi_hevc_tag(None), "hev1");
+    }
+
+    #[test]
+    fn output_must_be_turned_as_the_source_is() {
+        use crate::probe::{Orientation, VideoLayout};
+        let source = crate::probe::ProbeResult {
+            video_width: 1920,
+            video_height: 1080,
+            orientation: Orientation([0, -1, 1, 0]),
+            ..Default::default()
+        };
+        let out = |width, height, orientation| VideoLayout {
+            width,
+            height,
+            orientation,
+        };
+        let upright = Orientation::default();
+        assert!(shows_as_source(&source, out(1080, 1920, upright), false));
+        assert!(shows_as_source(&source, out(1088, 1920, upright), false));
+        // The matrix was dropped with the pixels unturned.
+        assert!(!shows_as_source(&source, out(1920, 1080, upright), false));
+        assert!(!shows_as_source(&source, out(1920, 1080, upright), true));
+        // A copy keeps the matrix; a re-encode that kept it turns twice.
+        assert!(shows_as_source(
+            &source,
+            out(1920, 1080, source.orientation),
+            true
+        ));
+        assert!(!shows_as_source(
+            &source,
+            out(1080, 1920, source.orientation),
+            false
+        ));
+    }
+
+    #[test]
+    fn pictures_ffmpeg_cannot_turn_are_not_encoded() {
+        use crate::probe::Orientation;
+        let mirrored = Orientation([-1, 0, 0, 1]);
+        assert!(cannot_turn(mirrored, Some(4)).is_some());
+        assert!(cannot_turn(mirrored, Some(6)).is_none());
+        assert!(cannot_turn(Orientation([0, -1, 1, 0]), Some(4)).is_none());
+        assert!(cannot_turn(Orientation([1, -1, 1, 1]), Some(8)).is_some());
     }
 
     /// The size filter reaches the command line.
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_vaapi_hevc_bsf_crop_for_10bit() {
+    fn vaapi_size_fix_reaches_the_command_line() {
         let empty: &[String] = &[];
+        let fix = hevc_vaapi_size_fix(1920, 1080, true);
         let args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: "input.mkv",
             output_path: "output.mp4",
@@ -6993,7 +7225,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: Some("hevc_metadata=width=1920:height=1080"),
+            vaapi_size_fix: fix.as_ref(),
+            software_decode: false,
         });
 
         assert!(
@@ -7023,7 +7256,8 @@ mod tests {
             tonemap_filter: None,
             codec_family: "hevc",
             colour_metadata: None,
-            vaapi_hevc_bsf: None,
+            vaapi_size_fix: None,
+            software_decode: false,
         });
 
         assert!(

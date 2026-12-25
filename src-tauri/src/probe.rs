@@ -4,6 +4,112 @@ use crate::events::EventSink;
 use crate::ffmpeg;
 use crate::queue::AudioStreamInfo;
 
+/// How a video stream asks to be shown: the signs of the 2x2 part of its
+/// display matrix, `[a, b, c, d]`, with x' = ax + cy and y' = bx + dy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Orientation(pub [i8; 4]);
+
+impl Default for Orientation {
+    fn default() -> Self {
+        Self([1, 0, 0, 1])
+    }
+}
+
+impl Orientation {
+    pub fn is_upright(self) -> bool {
+        self == Self::default()
+    }
+
+    /// The picture is shown with its width and height exchanged.
+    pub fn swaps_axes(self) -> bool {
+        let [a, _, _, d] = self.0;
+        a == 0 && d == 0
+    }
+
+    pub fn is_mirrored(self) -> bool {
+        let [a, b, c, d] = self.0;
+        a * d - b * c < 0
+    }
+
+    /// Turned by a multiple of 90 degrees, mirrored or not.
+    pub fn is_right_angled(self) -> bool {
+        let [a, b, c, d] = self.0;
+        (b == 0 && c == 0) || (a == 0 && d == 0)
+    }
+
+    /// The display matrix of one ffprobe `-of json` stream; upright without
+    /// one.
+    fn from_stream(stream: &serde_json::Value) -> Self {
+        stream["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|sd| Self::parse(sd["displaymatrix"].as_str()?))
+            .unwrap_or_default()
+    }
+
+    /// ffprobe prints the matrix as three "offset: x y z" rows.
+    fn parse(dump: &str) -> Option<Self> {
+        let mut rows = dump.lines().filter_map(|line| {
+            let mut values = line.split_once(':')?.1.split_whitespace();
+            let mut next = || Some(values.next()?.parse::<i64>().ok()?.signum() as i8);
+            Some([next()?, next()?])
+        });
+        let ([a, b], [c, d]) = (rows.next()?, rows.next()?);
+        Some(Self([a, b, c, d]))
+    }
+}
+
+/// The stored size of a video stream and how it is to be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoLayout {
+    pub width: u32,
+    pub height: u32,
+    pub orientation: Orientation,
+}
+
+/// Run ffprobe on the first video stream of `path` and return the first entry
+/// of the JSON list `key`.
+async fn first_video_entry(
+    path: &std::path::Path,
+    extra: &[&str],
+    key: &str,
+) -> Option<serde_json::Value> {
+    let mut cmd = ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "v:0", "-of", "json"])
+        .args(extra)
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(60)).await?;
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    json[key].get(0).cloned()
+}
+
+fn size_of(entry: &serde_json::Value) -> Option<(u32, u32)> {
+    let side = |key: &str| u32::try_from(entry[key].as_u64()?).ok();
+    Some((side("width")?, side("height")?))
+}
+
+/// The layout `path`'s header declares.
+pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
+    let stream = first_video_entry(path, &["-show_streams"], "streams").await?;
+    let (width, height) = size_of(&stream)?;
+    Some(VideoLayout {
+        width,
+        height,
+        orientation: Orientation::from_stream(&stream),
+    })
+}
+
+/// The size of `path`'s first decoded picture, which can differ from the size
+/// its header declares.
+pub async fn decoded_size(path: &std::path::Path) -> Option<(u32, u32)> {
+    let args = ["-read_intervals", "%+#1", "-show_frames"];
+    size_of(&first_video_entry(path, &args, "frames").await?)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeResult {
@@ -21,6 +127,8 @@ pub struct ProbeResult {
     pub has_hdr10plus: bool,
     pub video_fps: f64,
     pub subtitle_stream_count: u32,
+    #[serde(default)]
+    pub orientation: Orientation,
 }
 
 /// The start of an HDR10+ (SMPTE ST 2094-40) ITU-T T.35 message: country,
@@ -157,6 +265,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                     30.0
                 },
                 subtitle_stream_count: 0,
+                orientation: Orientation::default(),
             });
         }
         // Fall through to normal probe if RIFF parse fails
@@ -199,6 +308,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     let mut has_hdr10plus = false;
     let mut video_fps: f64 = 0.0;
     let mut subtitle_stream_count: u32 = 0;
+    let mut orientation = Orientation::default();
 
     if let Some(streams_arr) = streams {
         for s in streams_arr {
@@ -229,6 +339,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                         }
                     }
                 }
+                orientation = Orientation::from_stream(s);
                 video_codec = s["codec_name"].as_str().unwrap_or("").to_string();
                 video_width = s["width"].as_u64().unwrap_or(0) as u32;
                 video_height = s["height"].as_u64().unwrap_or(0) as u32;
@@ -476,6 +587,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         has_hdr10plus,
         video_fps,
         subtitle_stream_count,
+        orientation,
     })
 }
 
@@ -806,5 +918,26 @@ mod tests {
             scan_for_hdr10plus(&file, None, || true).await.unwrap(),
             None
         );
+    }
+
+    /// ffprobe 4.4 to 8 print the display matrix this way.
+    #[test]
+    fn orientation_is_read_from_the_display_matrix() {
+        let stream = |dump: &str| {
+            Orientation::from_stream(&serde_json::json!({
+                "side_data_list": [{ "displaymatrix": dump }]
+            }))
+        };
+        let quarter = "\n00000000:            0      -65536           0\n\
+                       00000001:        65536           0           0\n\
+                       00000002:            0    70778880  1073741824\n";
+        assert_eq!(stream(quarter), Orientation([0, -1, 1, 0]));
+        assert!(stream(quarter).swaps_axes());
+        assert!(!stream(quarter).is_mirrored());
+        let mirrored = "\n00000000:       -65536           0           0\n\
+                        00000001:            0       65536           0\n";
+        assert_eq!(stream(mirrored), Orientation([-1, 0, 0, 1]));
+        assert!(stream(mirrored).is_mirrored());
+        assert!(Orientation::from_stream(&serde_json::json!({})).is_upright());
     }
 }
