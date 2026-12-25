@@ -131,6 +131,7 @@ printf encoded > "$last"
             name: "h264_nvenc".into(),
             codec_family: "h264".into(),
             is_hardware: true,
+            pads_sizes: false,
         }];
         let sink = Sink::default();
         let control = Control {

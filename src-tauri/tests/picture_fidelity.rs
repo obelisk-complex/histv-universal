@@ -363,6 +363,7 @@ fn software() -> Vec<EncoderInfo> {
         name: "libx265".into(),
         codec_family: "hevc".into(),
         is_hardware: false,
+        pads_sizes: false,
     }]
 }
 

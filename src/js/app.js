@@ -1251,6 +1251,22 @@
     }
 
     // ── Clipboard paste (§5.1 / §15.4) ──
+    // A file manager may put files on the clipboard as file:// URIs, and some
+    // head the list with two lines of their own.
+    function clipboardPaths(text) {
+      let lines = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+      if (lines[0] === 'x-special/nautilus-clipboard') lines = lines.slice(2);
+      return lines.map(line => {
+        const uri = /^file:\/\/(localhost)?(\/.*)$/.exec(line);
+        if (!uri) return line;
+        try {
+          return decodeURIComponent(uri[2]);
+        } catch {
+          return uri[2];
+        }
+      });
+    }
+
     function setupClipboardPaste() {
       document.addEventListener('keydown', async (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
@@ -1265,7 +1281,7 @@
             // WebKitGTK refuses navigator.clipboard here.
             const text = await invoke('plugin:clipboard-manager|read_text');
             if (text) {
-              const paths = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+              const paths = clipboardPaths(text);
               if (paths.length > 0) await addFilesToQueue(paths);
             }
           } catch (err) {
@@ -1836,7 +1852,14 @@
         if (options.compat || source === 'h264') family = 'h264';
         else if (source === 'av1' && options.preserveAv1) family = 'av1';
         const deep = !options.compat && /p(9|10|12|14|16)(le|be)$/.test(item.pixFmt || '');
-        const name = family === 'h264' && deep ? software.h264 : hardware(family);
+        let name = family === 'h264' && deep ? software.h264 : hardware(family);
+        // av1_vaapi on AMD pads a picture whose sides are not multiples of 64 and 16.
+        if (family === 'av1' && encoders.some(e => e.name === name && e.padsSizes)) {
+          const turned = item.orientation?.[0] === 0 && item.orientation?.[3] === 0;
+          const sides = [item.videoWidth, item.videoHeight];
+          const [w, h] = turned ? sides.reverse() : sides;
+          if (w % 64 || h % 16) name = software.av1;
+        }
         return { family, name };
       });
       if (uses.length === 0) {

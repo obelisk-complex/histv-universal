@@ -126,7 +126,14 @@ function encoderSummaryText(items, options, encoders) {
     if (options.compat || source === 'h264') family = 'h264';
     else if (source === 'av1' && options.preserveAv1) family = 'av1';
     const deep = !options.compat && /p(9|10|12|14|16)(le|be)$/.test(item.pixFmt || '');
-    const name = family === 'h264' && deep ? software.h264 : hardware(family);
+    let name = family === 'h264' && deep ? software.h264 : hardware(family);
+    // av1_vaapi on AMD pads a picture whose sides are not multiples of 64 and 16.
+    if (family === 'av1' && encoders.some(e => e.name === name && e.padsSizes)) {
+      const turned = item.orientation?.[0] === 0 && item.orientation?.[3] === 0;
+      const sides = [item.videoWidth, item.videoHeight];
+      const [w, h] = turned ? sides.reverse() : sides;
+      if (w % 64 || h % 16) name = software.av1;
+    }
     return { family, name };
   });
   if (uses.length === 0) {

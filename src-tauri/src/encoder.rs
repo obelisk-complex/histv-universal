@@ -30,6 +30,9 @@ pub struct EncoderInfo {
     pub name: String,
     pub codec_family: String, // "hevc", "h264", or "av1"
     pub is_hardware: bool,
+    /// Writes a padded picture unless its sides are multiples of 64 and 16.
+    #[serde(default)]
+    pub pads_sizes: bool,
 }
 
 /// Encoder priority tables per platform (§8.2).
@@ -536,6 +539,7 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
                 name: enc_name.to_string(),
                 codec_family: family.to_string(),
                 is_hardware: false,
+                pads_sizes: false,
             });
             continue;
         }
@@ -552,13 +556,15 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
     // encoding sessions (e.g. AMD AMF), causing all candidates to be
     // rejected even though they work individually.
     for candidate in &hw_candidates {
-        let ok = test_encode(candidate.name).await;
+        let ok = test_encode(candidate.name, "256x256").await.is_some();
         if ok {
+            let pads_sizes = candidate.name == "av1_vaapi" && pads_sizes(candidate.name).await;
             sink.log(&format!("[detect] {} (HW) - works", candidate.name));
             video_encoders.push(EncoderInfo {
                 name: candidate.name.to_string(),
                 codec_family: candidate.family.to_string(),
                 is_hardware: true,
+                pads_sizes,
             });
         } else {
             sink.log(&format!(
@@ -611,9 +617,18 @@ pub(crate) async fn output_with_timeout(
         .ok()
 }
 
-/// Test a hardware encoder by encoding a single black frame to a temp file.
-/// Returns true if the encoder produced output successfully.
-async fn test_encode(encoder_name: &str) -> bool {
+/// Whether `encoder_name` pads a picture whose sides are not multiples of 64
+/// and 16. A test that cannot be read counts as padding.
+async fn pads_sizes(encoder_name: &str) -> bool {
+    let Some(file) = test_encode(encoder_name, "1366x766").await else {
+        return true;
+    };
+    crate::completeness::decoded_size(file.path()).await != Some((1366, 766))
+}
+
+/// Test a hardware encoder by encoding a single black frame of `size` to a
+/// temp file. `None` if the encoder did not produce it.
+async fn test_encode(encoder_name: &str, size: &str) -> Option<tempfile::NamedTempFile> {
     // Use a temp file - some hardware encoders fail with -f null.
     // NamedTempFile auto-deletes on drop.
     let tmp_file = match tempfile::Builder::new()
@@ -622,7 +637,7 @@ async fn test_encode(encoder_name: &str) -> bool {
         .tempfile()
     {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let tmp_str = tmp_file.path().to_string_lossy().to_string();
 
@@ -636,7 +651,7 @@ async fn test_encode(encoder_name: &str) -> bool {
         if let Some(render_node) = find_dri_render_node() {
             args.extend(["-vaapi_device".into(), render_node]);
         } else {
-            return false;
+            return None;
         }
     }
     #[cfg(target_os = "linux")]
@@ -651,7 +666,7 @@ async fn test_encode(encoder_name: &str) -> bool {
                 render_node,
             ]);
         } else {
-            return false;
+            return None;
         }
     }
 
@@ -662,7 +677,7 @@ async fn test_encode(encoder_name: &str) -> bool {
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
-        "color=black:s=256x256:d=0.04:r=25".into(),
+        format!("color=black:s={size}:d=0.04:r=25"),
         "-frames:v".into(),
         "1".into(),
     ]);
@@ -691,14 +706,14 @@ async fn test_encode(encoder_name: &str) -> bool {
         .stderr(std::process::Stdio::piped())
         .spawn();
 
-    match result {
+    let done = match result {
         Ok(child) => child
             .wait_with_output()
             .await
-            .map(|o| o.status.success())
-            .unwrap_or(false),
+            .is_ok_and(|o| o.status.success()),
         Err(_) => false,
-    }
+    };
+    done.then_some(tmp_file)
 }
 
 #[cfg(target_os = "linux")]
@@ -734,6 +749,7 @@ fn ensure_fallback(encoders: &mut Vec<EncoderInfo>, name: &str, family: &str) {
             name: name.to_string(),
             codec_family: family.to_string(),
             is_hardware: false,
+            pads_sizes: false,
         });
     }
 }
@@ -745,16 +761,19 @@ fn fallback_encoders() -> (Vec<EncoderInfo>, Vec<String>) {
                 name: "libx265".into(),
                 codec_family: "hevc".into(),
                 is_hardware: false,
+                pads_sizes: false,
             },
             EncoderInfo {
                 name: "libx264".into(),
                 codec_family: "h264".into(),
                 is_hardware: false,
+                pads_sizes: false,
             },
             EncoderInfo {
                 name: "libsvtav1".into(),
                 codec_family: "av1".into(),
                 is_hardware: false,
+                pads_sizes: false,
             },
         ],
         vec!["ac3".into()],
@@ -2195,6 +2214,21 @@ async fn encode_single_file(
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
         sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
         resolved.encoder_name = software_fallback("h264").to_string();
+    }
+    // AMD's AV1 encoder codes only some sizes exactly. One that was forced
+    // without passing detection is assumed to be such a one.
+    if resolved.encoder_name == "av1_vaapi" {
+        let pads = detected_encoders
+            .iter()
+            .find(|e| e.name == "av1_vaapi")
+            .is_none_or(|e| e.pads_sizes);
+        let (w, h) = shown_size(&queue[idx].probe);
+        if pads && !(w.is_multiple_of(64) && h.is_multiple_of(16)) {
+            sink.log(&format!(
+                "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
+            ));
+            resolved.encoder_name = software_fallback("av1").to_string();
+        }
     }
     // Per-file pixel format and optional tonemap filter (#1, #2).
     // Compatibility mode forces SDR output — H.264 "compat" targets devices

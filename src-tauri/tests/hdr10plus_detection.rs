@@ -203,6 +203,7 @@ fn hdr10plus_starting_at_picture_10_is_found_and_the_source_kept() {
         name: "libx265".into(),
         codec_family: "hevc".into(),
         is_hardware: false,
+        pads_sizes: false,
     }];
     let (done, failed, _, _) = rt.block_on(run_encode_loop(
         &Sink,

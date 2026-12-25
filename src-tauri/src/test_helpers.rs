@@ -249,16 +249,19 @@ pub fn default_encoders() -> Vec<EncoderInfo> {
             name: "hevc_nvenc".to_string(),
             codec_family: "hevc".to_string(),
             is_hardware: true,
+            pads_sizes: false,
         },
         EncoderInfo {
             name: "h264_nvenc".to_string(),
             codec_family: "h264".to_string(),
             is_hardware: true,
+            pads_sizes: false,
         },
         EncoderInfo {
             name: "libsvtav1".to_string(),
             codec_family: "av1".to_string(),
             is_hardware: false,
+            pads_sizes: false,
         },
     ]
 }

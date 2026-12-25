@@ -79,6 +79,7 @@ pub async fn verify(
     let output = scan(check.output, control).await?;
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.compat)?;
+    same_picture_size(check, &source).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -361,6 +362,51 @@ fn is_font(s: &Stream) -> bool {
     ["font", "truetype", "opentype", "ttf", "otf"]
         .iter()
         .any(|k| kind.contains(k))
+}
+
+/// The size of the first picture `path` decodes to. A container can report
+/// another: a padded encode keeps the source's size there.
+pub(crate) async fn decoded_size(path: &Path) -> Option<(u32, u32)> {
+    let mut cmd = crate::ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "V:0"])
+        .args(["-read_intervals", "%+2", "-show_entries"])
+        .args(["frame=width,height", "-of", "csv=p=0"])
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = cmd.output().await.ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            let mut sides = line.split(',').map(|side| side.trim().parse().ok());
+            Some((sides.next()??, sides.next()??))
+        })
+}
+
+/// `Err` unless the output's picture is the size of the source's. A quarter
+/// turn may have been made into pixels, and animations are padded to even.
+async fn same_picture_size(check: &Check<'_>, source: &Scan) -> Result<(), String> {
+    let unreadable = || "the check could not run: no picture could be decoded".to_string();
+    let (w, h) = decoded_size(check.source).await.ok_or_else(unreadable)?;
+    let (ow, oh) = decoded_size(check.output).await.ok_or_else(unreadable)?;
+    let turned = crate::probe::read_layout(check.source)
+        .await
+        .is_some_and(|layout| layout.orientation.swaps_axes());
+    let animation = source
+        .kind("video")
+        .next()
+        .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "mjpeg" | "webp"));
+    let fits = |w: u32, h: u32| {
+        (ow, oh) == (w, h)
+            || animation && (ow, oh) == (w.next_multiple_of(2), h.next_multiple_of(2))
+    };
+    if fits(w, h) || turned && fits(h, w) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the output's picture is {ow}x{oh} and the original's is {w}x{h}"
+        ))
+    }
 }
 
 fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {

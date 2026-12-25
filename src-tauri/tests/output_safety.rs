@@ -163,11 +163,13 @@ fn encoders() -> Vec<EncoderInfo> {
             name: "libx264".into(),
             codec_family: "h264".into(),
             is_hardware: false,
+            pads_sizes: false,
         },
         EncoderInfo {
             name: "h264_nvenc".into(),
             codec_family: "h264".into(),
             is_hardware: true,
+            pads_sizes: false,
         },
     ]
 }

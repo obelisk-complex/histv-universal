@@ -1407,11 +1407,13 @@ mod tests {
                 name: "libx265".to_string(),
                 codec_family: "hevc".to_string(),
                 is_hardware: false,
+                pads_sizes: false,
             },
             EncoderInfo {
                 name: "libx264".to_string(),
                 codec_family: "h264".to_string(),
                 is_hardware: false,
+                pads_sizes: false,
             },
         ]
     }
