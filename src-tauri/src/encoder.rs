@@ -1407,8 +1407,8 @@ fn swap_in_dv_output(
 /// Post-encode processing: DV/HDR10+ metadata injection, size check, MKV tag
 /// patching, and source replacement/deletion.
 ///
-/// Returns `true` if the file was completed successfully, `false` on failure.
-/// On failure the queue item is marked as `Failed`.
+/// Returns `true` if the file was completed successfully, `false` otherwise,
+/// with the queue item marked as `Failed`, `OriginalKept` or `Cancelled`.
 #[allow(clippy::too_many_arguments)]
 async fn handle_post_encode(
     idx: usize,
@@ -1821,6 +1821,14 @@ async fn handle_post_encode(
         } else {
             None
         };
+        // A check the user stopped says nothing about the output.
+        let cancelled = batch_control.should_cancel_current() || batch_control.should_cancel_all();
+        if incomplete.is_some() && cancelled {
+            let _ = std::fs::remove_file(temp_output_file);
+            queue[idx].status = QueueItemStatus::Cancelled;
+            sink.queue_item_updated(idx, "Cancelled");
+            return false;
+        }
         // A staged output is delivered under another name by the wave loop.
         if deliver_later {
             loss.incomplete = incomplete;
@@ -3245,6 +3253,12 @@ async fn encode_single_file(
 
     if success {
         EncodeFileResult::Done
+    } else if queue[idx].status == QueueItemStatus::Cancelled {
+        if batch_control.should_cancel_all() {
+            EncodeFileResult::CancelledAll
+        } else {
+            EncodeFileResult::CancelledCurrent
+        }
     } else {
         EncodeFileResult::Failed
     }
