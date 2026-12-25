@@ -1685,9 +1685,17 @@ async fn handle_post_encode(
                 .stderr(std::process::Stdio::piped())
                 .spawn();
             let remux_status = match remux_output {
-                Ok(child) => crate::suspend::wait_with_output(child, batch_control)
-                    .await
-                    .ok(),
+                Ok(child) => {
+                    match crate::suspend::output_unless_cancelled(child, batch_control).await {
+                        Some(output) => output.ok(),
+                        None => {
+                            let _ = std::fs::remove_file(temp_output_file);
+                            queue[idx].status = QueueItemStatus::Cancelled;
+                            sink.queue_item_updated(idx, "Cancelled");
+                            return false;
+                        }
+                    }
+                }
                 Err(_) => None,
             };
 
