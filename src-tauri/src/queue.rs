@@ -106,6 +106,31 @@ impl BatchState {
     }
 }
 
+/// Held by the batch task, so that a panic in it does not leave `running` set,
+/// which would refuse every later batch. `then` tells the interface.
+pub struct ReleaseOnPanic<'a, F: FnMut()> {
+    pub batch: &'a tokio::sync::Mutex<BatchState>,
+    pub then: F,
+}
+
+impl<F: FnMut()> Drop for ReleaseOnPanic<'_, F> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // Commands hold the lock only to set a field, and waiting for it here
+        // would mean blocking a runtime thread.
+        for _ in 0..1000 {
+            if let Ok(mut batch) = self.batch.try_lock() {
+                batch.running = false;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        (self.then)();
+    }
+}
+
 /// Result from add_paths_to_queue - includes the starting index so the
 /// frontend can probe by index range without O(N*M) path lookups (#2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -580,5 +605,26 @@ mod tests {
         move_item(&mut queue, 3, 1);
         let names: Vec<&str> = queue.iter().map(|i| i.file_name.as_str()).collect();
         assert_eq!(names, vec!["A", "D", "B", "C"]);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_batch_task_that_panics_lets_the_next_batch_start() {
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(BatchState::default()));
+        state.lock().await.start(false).unwrap();
+        let held = state.clone();
+        let task = tokio::spawn(async move {
+            let _release = ReleaseOnPanic {
+                batch: &held,
+                then: || {},
+            };
+            panic!("in the batch");
+        });
+        assert!(task.await.is_err());
+        state.lock().await.start(false).unwrap();
     }
 }

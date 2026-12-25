@@ -694,6 +694,13 @@ mod gui_commands {
         });
 
         let task = tokio::spawn(async move {
+            let _release = queue::ReleaseOnPanic {
+                batch: &state_for_task.batch,
+                then: || {
+                    mapping_sink.batch_finished(0, 0, 0, "");
+                    let _ = app_for_task.emit("queue-sync-complete", ());
+                },
+            };
             let (done, failed, skipped, was_cancelled) = encoder::run_encode_loop(
                 mapping_sink.as_ref(),
                 batch_ctrl.as_ref(),
