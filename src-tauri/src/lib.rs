@@ -62,9 +62,8 @@ pub struct AppState {
     /// The running batch, to stop it when the app closes.
     #[cfg(feature = "custom-protocol")]
     pub batch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Stops the running post-batch command.
     #[cfg(feature = "custom-protocol")]
-    pub command_cancel: tokio::sync::Notify,
+    pub post_command: encoder::PostCommand,
 }
 
 // ── Tauri commands ──────────────────────────────────────────────
@@ -815,7 +814,7 @@ mod gui_commands {
         command: String,
     ) -> Result<(), String> {
         let sink = tauri_sink::TauriSink::new(app);
-        encoder::run_custom_command(&command, &sink, &state.command_cancel).await;
+        state.post_command.run(&command, &sink).await;
         Ok(())
     }
 
@@ -823,7 +822,7 @@ mod gui_commands {
     pub async fn cancel_custom_command(
         state: tauri::State<'_, Arc<AppState>>,
     ) -> Result<(), String> {
-        state.command_cancel.notify_waiters();
+        state.post_command.cancel();
         Ok(())
     }
 
@@ -930,7 +929,7 @@ pub fn run() {
         ffmpeg_missing: AtomicBool::new(false),
         themes: RwLock::new(Vec::new()),
         batch_task: std::sync::Mutex::new(None),
-        command_cancel: tokio::sync::Notify::new(),
+        post_command: Default::default(),
     });
     let state_for_exit = app_state.clone();
 
@@ -1047,9 +1046,17 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(move |_, event| {
-            // Closing the window or quitting must not leave ffmpeg running.
+            // Closing the window or quitting must not leave ffmpeg, or the
+            // user's post-batch command, running.
             if let tauri::RunEvent::Exit = event {
                 stop_running_batch(&state_for_exit);
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        state_for_exit.post_command.stop(),
+                    )
+                    .await;
+                });
             }
         });
 }

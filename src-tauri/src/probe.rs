@@ -103,6 +103,21 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// Whether ffmpeg's pixel format `pix_fmt` holds more than 8 bits per sample.
+pub fn is_high_bit_depth(pix_fmt: &str) -> bool {
+    let name = pix_fmt.trim_end_matches("le").trim_end_matches("be");
+    // Planar formats end in their depth: yuv420p10, gbrp12.
+    ["p9", "p10", "p12", "p14", "p16"]
+        .iter()
+        .any(|depth| name.ends_with(depth))
+        || [
+            "gray9", "gray1", "p010", "p012", "p016", "p21", "p41", "y21", "xv3", "x2rgb10",
+            "x2bgr10", "rgb48", "bgr48", "rgba64", "bgra64", "gbrpf32", "gbrapf32",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
 /// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
 /// 4:2:0. `false` when that cannot be read.
 pub fn is_compat_video(path: &std::path::Path) -> bool {
@@ -989,6 +1004,32 @@ mod compat_tests {
         }
         for shown in ["", "hevc,yuv420p\n", "h264,yuv420p10le,\n"] {
             assert!(!shows_compat_video(shown), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn bit_depth_is_read_from_the_pixel_format() {
+        use super::is_high_bit_depth;
+        for deep in [
+            "yuv420p10le",
+            "yuv422p10le",
+            "yuv444p12le",
+            "yuva420p10le",
+            "p010le",
+            "p210le",
+            "gbrp10be",
+            "gray10le",
+            "rgb48be",
+            "x2rgb10le",
+            "y210le",
+        ] {
+            assert!(is_high_bit_depth(deep), "{deep}");
+        }
+        for eight in [
+            "yuv420p", "yuvj420p", "yuv410p", "yuv411p", "nv12", "nv21", "gbrp", "gray", "rgb24",
+            "pal8", "yuyv422", "rgb565le", "",
+        ] {
+            assert!(!is_high_bit_depth(eight), "{eight}");
         }
     }
 }

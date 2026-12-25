@@ -239,6 +239,8 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
   font-family: var(--font-mono); font-size: 11px; font-weight: 600; color: var(--text-muted);
   background: var(--glass-toggle-bg); border: none; cursor: pointer; transition: background var(--ease), color var(--ease);
 }
+/* Four choices have to fit the narrow rail. */
+#peak-toggle button { padding: 0 9px; }
 .rc-toggle button:not(:last-child) { border-right: 1px solid var(--glass-border); }
 .rc-toggle button:hover:not(.active) { background: var(--glass-hover); color: var(--text); }
 .rc-toggle button.active { background: var(--primary); color: var(--text-on-primary); }
@@ -473,7 +475,9 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 .modal-wide { max-width: 680px; }
 @keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
 .modal-title { font-size: 16px; font-weight: 700; margin-bottom: var(--s3); color: var(--text); }
-.modal-body { font-size: 13px; color: var(--text-muted); line-height: 1.55; margin-bottom: var(--s4); }
+.modal-body { font-size: 13px; color: var(--text-muted); line-height: 1.55; margin-bottom: var(--s4); overflow-wrap: anywhere; }
+/* A path goes on its own line, and wraps so that the file name stays in view. */
+#overwrite-body, #fallback-body { white-space: pre-line; }
 .modal-buttons { display: flex; gap: var(--s2); justify-content: flex-end; flex-wrap: wrap; }
 .preflight-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: var(--s1); }
 .preflight-table thead tr { border-bottom: 1px solid var(--glass-border); }

@@ -373,6 +373,15 @@ describe('encoderSummaryText', () => {
     assert.equal(encoderSummaryText(files('h264'), { precision: true }, encoders),
       'Encoder: libx264 (SW) - H.264');
   });
+
+  it('names software H.264 for a 10-bit H.264 file, which hardware would cut to 8-bit', () => {
+    const deep = [{ videoCodec: 'h264', pixFmt: 'yuv420p10le' }];
+    assert.equal(encoderSummaryText(deep, preserve, encoders), 'Encoder: libx264 (SW) - H.264');
+    assert.equal(encoderSummaryText([...deep, ...files('h264')], preserve, encoders),
+      'Encoder: libx264 (SW) - H.264, h264_vaapi (HW) - H.264');
+    assert.equal(encoderSummaryText(deep, { compat: true }, encoders),
+      'Encoder: h264_vaapi (HW) - H.264');
+  });
 });
 
 // ── Post-batch custom command ──────────────────────────────────
