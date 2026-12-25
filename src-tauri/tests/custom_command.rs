@@ -66,6 +66,9 @@ async fn a_program_left_running_does_not_hold_up_the_report() {
 #[test]
 fn nothing_runs_after_a_cancelled_batch() {
     assert!(post_batch_wanted("Custom Command", false));
-    assert!(!post_batch_wanted("Custom Command", true));
+    for action in ["Shutdown", "Sleep", "Log Out", "Custom Command"] {
+        assert!(post_batch_wanted(action, false), "{action}");
+        assert!(!post_batch_wanted(action, true), "{action}");
+    }
     assert!(!post_batch_wanted("None", false));
 }
