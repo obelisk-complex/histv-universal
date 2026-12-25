@@ -264,6 +264,11 @@ pub struct ProbeResult {
     /// `subrip`, ...).
     #[serde(default)]
     pub subtitle_codecs: Vec<String>,
+    /// Dolby Vision that libx265 cannot code natively: the output would be
+    /// profile 8.1, for which x265 requires mastering display metadata, and
+    /// the source has none.
+    #[serde(default)]
+    pub x265_refuses_dovi: bool,
 }
 
 /// The start of an HDR10+ (SMPTE ST 2094-40) ITU-T T.35 message: country,
@@ -405,6 +410,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                 },
                 subtitle_stream_count: 0,
                 subtitle_codecs: Vec::new(),
+                x265_refuses_dovi: false,
             });
         }
         // Fall through to normal probe if RIFF parse fails
@@ -445,6 +451,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     let mut audio_index: u32 = 0;
     let mut dovi_profile: Option<u8> = None;
     let mut dovi_bl_compat_id: Option<u8> = None;
+    let mut has_mastering_display = false;
     let mut has_hdr10plus = false;
     let mut hdr10plus_profile = String::new();
     let mut video_rotation: i32 = 0;
@@ -475,6 +482,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                                 .as_u64()
                                 .and_then(|v| u8::try_from(v).ok());
                         }
+                        has_mastering_display |= sd_type == MASTERING_DISPLAY;
                         if sd_type.contains("HDR10+")
                             || sd_type.contains("SMPTE2094-40")
                             || sd_type.contains("HDR Dynamic Metadata")
@@ -679,8 +687,12 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     }
 
     // HDR10+ is per-frame side data, which -show_streams never reports.
-    // Read the first frame of PQ HEVC sources to find it.
-    if !has_hdr10plus && video_codec == "hevc" && color_transfer == "smpte2084" {
+    // Read the first frame of PQ HEVC sources to find it. The same frame
+    // shows the mastering display metadata libx265 needs for DV 8.1.
+    let find_hdr10plus = !has_hdr10plus && video_codec == "hevc" && color_transfer == "smpte2084";
+    let makes_dovi_81 = matches!(dovi_profile, Some(8 | 10))
+        && (dovi_bl_compat_id == Some(1) || color_transfer == "smpte2084");
+    if find_hdr10plus || (makes_dovi_81 && !has_mastering_display) {
         let mut cmd = ffmpeg::ffprobe_command();
         cmd.args([
             "-v",
@@ -703,7 +715,9 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                 .await
                 .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
                 .unwrap_or_default();
-        if let Some(profile) = frames_json_hdr10plus_profile(&frame_json) {
+        has_mastering_display |= frames_json_has_mastering_display(&frame_json);
+        if let Some(profile) = frames_json_hdr10plus_profile(&frame_json).filter(|_| find_hdr10plus)
+        {
             has_hdr10plus = true;
             hdr10plus_profile = profile.to_string();
         }
@@ -746,6 +760,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         video_fps,
         subtitle_stream_count,
         subtitle_codecs,
+        x265_refuses_dovi: makes_dovi_81 && !has_mastering_display,
     })
 }
 
@@ -778,6 +793,22 @@ pub fn displayed_size(width: u32, height: u32, rotation: i32) -> (u32, u32) {
     } else {
         (width, height)
     }
+}
+
+/// ffprobe's `side_data_type` for SMPTE ST 2086 mastering display metadata.
+const MASTERING_DISPLAY: &str = "Mastering display metadata";
+
+/// Whether a frame in ffprobe `-show_frames -of json` output carries
+/// mastering display metadata.
+fn frames_json_has_mastering_display(json: &str) -> bool {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    v["frames"].as_array().into_iter().flatten().any(|f| {
+        f["side_data_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|sd| sd["side_data_type"] == MASTERING_DISPLAY)
+    })
 }
 
 pub fn frames_json_hdr10plus_profile(json: &str) -> Option<&'static str> {

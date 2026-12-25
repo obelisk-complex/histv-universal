@@ -467,6 +467,7 @@ fn sidecar_warning_lines(
                 &settings,
                 !args.no_hdr,
                 detected_encoders,
+                item.probe.x265_refuses_dovi,
             );
             histv_lib::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
         })
@@ -494,6 +495,7 @@ fn audio_note_lines(
                 &settings,
                 !args.no_hdr,
                 detected_encoders,
+                item.probe.x265_refuses_dovi,
             );
             let source_ext = std::path::Path::new(&item.full_path)
                 .extension()
@@ -535,6 +537,7 @@ fn replaced_file_warning_lines(
                 &settings,
                 !args.no_hdr,
                 detected_encoders,
+                item.probe.x265_refuses_dovi,
             );
             let source = std::path::Path::new(&item.full_path);
             let name = format!("{}.{}", item.base_name, ext);
@@ -728,11 +731,15 @@ fn print_dry_run_plan(
     {
         let caps = histv_lib::dovi_tools::capabilities();
         let ff_caps = encoder::ffmpeg_caps();
-        let dv_items: Vec<(u8, bool)> = probed_items
+        let dv_items: Vec<(u8, bool, bool)> = probed_items
             .iter()
             .zip(decisions.iter())
             .filter_map(|(item, d)| {
-                Some((item.probe.dovi_profile?, matches!(d, EncodeDecision::Copy)))
+                Some((
+                    item.probe.dovi_profile?,
+                    matches!(d, EncodeDecision::Copy),
+                    item.probe.x265_refuses_dovi,
+                ))
             })
             .collect();
         let dv_lines = dovi_warning_lines(
@@ -781,7 +788,7 @@ fn print_dry_run_plan(
                 let dovi = item.probe.dovi_profile.is_some_and(|p| {
                     sdr || encoder::dovi_preflight_issue(
                         p,
-                        &ff_caps,
+                        &encoder::ffmpeg_caps_for(item.probe.x265_refuses_dovi),
                         caps.can_process_dovi,
                         caps.can_package_dovi_mp4,
                     )
@@ -1230,10 +1237,11 @@ fn kept_originals_line(files: usize, replace: bool, delete_source: bool) -> Opti
 }
 
 /// The Dolby Vision warnings of the dry-run plan, one line per distinct
-/// outcome. `items` holds each Dolby Vision file's profile and whether its
-/// video stream is copied (a copy keeps Dolby Vision whatever the settings).
+/// outcome. `items` holds each Dolby Vision file's profile, whether its video
+/// stream is copied (a copy keeps Dolby Vision whatever the settings) and
+/// its `x265_refuses_dovi`.
 fn dovi_warning_lines(
-    items: &[(u8, bool)],
+    items: &[(u8, bool, bool)],
     ff_caps: &encoder::FfmpegCaps,
     rust_dovi: bool,
     mp4box_dvp: bool,
@@ -1241,7 +1249,9 @@ fn dovi_warning_lines(
 ) -> Vec<String> {
     use std::collections::BTreeMap;
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
-    for &(profile, is_copy) in items {
+    for &(profile, is_copy, x265_refuses) in items {
+        let mut ff_caps = *ff_caps;
+        ff_caps.dovi_x265 &= !x265_refuses;
         let outcome = if let Some(issue) = encoder::dovi_sdr_issue(profile, out, true) {
             // A copy keeps Dolby Vision, so nothing is converted.
             if is_copy {
@@ -1249,7 +1259,7 @@ fn dovi_warning_lines(
             }
             format!("will be converted to SDR ({issue})")
         } else if let Some((reason, _)) =
-            encoder::dovi_preflight_issue(profile, ff_caps, rust_dovi, mp4box_dvp)
+            encoder::dovi_preflight_issue(profile, &ff_caps, rust_dovi, mp4box_dvp)
         {
             format!("will fall back to HDR10 ({reason})")
         } else {
@@ -1996,7 +2006,7 @@ mod tests {
     fn dry_run_warns_once_per_reason_for_profile5_converted_to_sdr() {
         let caps = encoder::FfmpegCaps::default();
         let lines = dovi_warning_lines(
-            &[(5, false), (5, false), (8, false)],
+            &[(5, false, false), (5, false, false), (8, false, false)],
             &caps,
             true,
             true,
@@ -2010,10 +2020,34 @@ mod tests {
         );
     }
 
+    /// x265 cannot code 8.1 without mastering display metadata, so without
+    /// MP4Box such a file loses Dolby Vision whatever ffmpeg can do.
+    #[test]
+    fn dry_run_needs_mp4box_where_x265_refuses() {
+        let caps = encoder::FfmpegCaps {
+            dovi_x265: true,
+            ..Default::default()
+        };
+        let lines = |refused| {
+            dovi_warning_lines(
+                &[(8, false, refused)],
+                &caps,
+                true,
+                false,
+                range(false, true),
+            )
+        };
+        assert!(lines(false).is_empty());
+        assert_eq!(
+            lines(true),
+            ["1 Dolby Vision file will fall back to HDR10 (MP4Box not found)"]
+        );
+    }
+
     #[test]
     fn dry_run_names_no_hdr_and_both_flags() {
         let caps = encoder::FfmpegCaps::default();
-        let one = |out| dovi_warning_lines(&[(5, false)], &caps, true, true, out);
+        let one = |out| dovi_warning_lines(&[(5, false, false)], &caps, true, true, out);
         assert!(one(range(false, false))[0].ends_with("; drop --no-hdr)"));
         assert!(one(range(true, false))[0].ends_with("; drop --compat and --no-hdr)"));
         assert!(one(range(true, false))[0].starts_with("1 Dolby Vision file will"));
@@ -2022,17 +2056,17 @@ mod tests {
     #[test]
     fn dry_run_has_no_sdr_warning_for_other_profiles_copies_or_kept_hdr() {
         let caps = encoder::FfmpegCaps::default();
-        let sdr = |items: &[(u8, bool)], out| {
+        let sdr = |items: &[(u8, bool, bool)], out| {
             dovi_warning_lines(items, &caps, true, true, out)
                 .iter()
                 .any(|l| l.contains("converted to SDR"))
         };
         assert!(!sdr(
-            &[(8, false), (7, false), (10, false)],
+            &[(8, false, false), (7, false, false), (10, false, false)],
             range(true, true)
         ));
-        assert!(!sdr(&[(5, true)], range(false, false)));
-        assert!(!sdr(&[(5, false)], range(false, true)));
+        assert!(!sdr(&[(5, true, false)], range(false, false)));
+        assert!(!sdr(&[(5, false, false)], range(false, true)));
     }
 
     #[test]
@@ -2040,7 +2074,7 @@ mod tests {
         // No native Dolby Vision, HDR kept: profile 5 and 8 fall back.
         let caps = encoder::FfmpegCaps::default();
         let lines = dovi_warning_lines(
-            &[(5, false), (8, false)],
+            &[(5, false, false), (8, false, false)],
             &caps,
             false,
             false,
@@ -2054,7 +2088,7 @@ mod tests {
             .iter()
             .any(|l| l.contains("profile 5 has no HDR10 layer")));
         // Profile 8 under Compatibility mode keeps the line it had.
-        let p8 = dovi_warning_lines(&[(8, false)], &caps, false, false, range(true, true));
+        let p8 = dovi_warning_lines(&[(8, false, false)], &caps, false, false, range(true, true));
         assert_eq!(
             p8,
             vec!["1 Dolby Vision file will fall back to HDR10 (this ffmpeg has no native Dolby Vision coding)"]

@@ -12,10 +12,14 @@
 
 #![cfg(all(unix, feature = "dovi"))]
 
-use histv_lib::encoder::{detect_encoders, run_encode_loop, BatchSettings, EncoderInfo};
+mod common;
+
+use histv_lib::encoder::{
+    detect_encoders, ffmpeg_caps, run_encode_loop, BatchSettings, EncoderInfo,
+};
 use histv_lib::events::{BatchControl, EventSink};
 use histv_lib::hdr10plus_pipeline::{inject_hdr10plus, ExtractedHdr10Plus};
-use histv_lib::probe::ProbeResult;
+use histv_lib::probe::{probe_file, ProbeResult};
 use histv_lib::queue::{AudioStreamInfo, QueueItem, QueueItemStatus};
 use histv_lib::staging::WaveItem;
 use std::path::{Path, PathBuf};
@@ -189,6 +193,14 @@ fn metadata_nal(meta: Meta, n: usize) -> Vec<u8> {
     }
 }
 
+fn source_max_pq(nal: &[u8]) -> u16 {
+    dolby_vision::rpu::dovi_rpu::DoviRpu::parse_unspec62_nalu(nal)
+        .unwrap()
+        .vdr_dm_data
+        .unwrap()
+        .source_max_pq
+}
+
 /// Byte ranges of the NAL units of an Annex B stream, start codes left out.
 fn nals(stream: &[u8]) -> Vec<std::ops::Range<usize>> {
     let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
@@ -276,6 +288,8 @@ fn codecs(video: &Path) -> Vec<String> {
     let mut codecs: Vec<String> = String::from_utf8_lossy(&out)
         .lines()
         .map(|l| l.trim_end_matches(',').to_string())
+        // 4.4 writes a blank line per side data section.
+        .filter(|l| !l.is_empty())
         .collect();
     codecs.sort();
     codecs
@@ -308,6 +322,12 @@ fn pictures(video: &Path) -> Vec<Vec<u8>> {
 fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> f64) {
     let raw = path.with_extension("raw.h265");
     let input = format!("testsrc2=s=320x240:r=30000/1001:d=2,trim=end_frame={FRAMES}");
+    let mut params = "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc".to_string();
+    if path.file_stem().is_some_and(|s| s == "MDCV") {
+        params.push_str(
+            ":master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1)",
+        );
+    }
     ffmpeg(&[
         "-f",
         "lavfi",
@@ -320,7 +340,7 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         "-crf",
         "4",
         "-x265-params",
-        "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+        &params,
         "-f",
         "hevc",
         text(&raw),
@@ -356,13 +376,22 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
     for r in nals(&stream) {
         let body = &stream[r];
         let is_vcl = (body[0] >> 1) & 0x3f < 32;
-        if is_vcl && body[2] & 0x80 != 0 {
+        // One slice a picture. The HDR10+ SEI goes before it; an RPU ends
+        // the access unit, where ffmpeg's decoder looks for it.
+        let first = is_vcl && body[2] & 0x80 != 0;
+        let nal = first.then(|| metadata_nal(meta, shown[picture]));
+        let (before, after) = match meta {
+            Meta::Hdr10Plus => (nal, None),
+            Meta::Dovi => (None, nal),
+        };
+        for unit in [before.as_deref(), Some(body), after.as_deref()]
+            .into_iter()
+            .flatten()
+        {
             with_meta.extend([0, 0, 0, 1]);
-            with_meta.extend(metadata_nal(meta, shown[picture]));
-            picture += 1;
+            with_meta.extend_from_slice(unit);
         }
-        with_meta.extend([0, 0, 0, 1]);
-        with_meta.extend_from_slice(body);
+        picture += usize::from(first);
     }
     assert_eq!(picture, FRAMES);
     std::fs::write(&raw, with_meta).unwrap();
@@ -514,6 +543,7 @@ fn replace_clip(
             video_fps: 29.97,
             subtitle_stream_count: 0,
             subtitle_codecs: Vec::new(),
+            x265_refuses_dovi: matches!(meta, Meta::Dovi) && name != "MDCV",
         },
     };
     let settings = BatchSettings {
@@ -636,12 +666,17 @@ impl Job {
         sorted.sort_unstable();
         let carried = stream_metadata(&output, meta);
         assert_eq!(carried.len(), FRAMES, "{}", self.log());
+        // ffmpeg writes its own RPU bytes when it codes DV, so there the
+        // picture is told by the number the source's RPU carries.
+        let recoded = self.log().contains("native RPU coding");
         for (decode, nal) in carried.iter().enumerate() {
             let shown = sorted.binary_search(&pts[decode]).unwrap();
-            assert!(
-                *nal == metadata_nal(meta, shown),
-                "picture {shown} carries another picture's metadata"
-            );
+            let same = if recoded {
+                source_max_pq(nal) == source_max_pq(&metadata_nal(meta, shown))
+            } else {
+                *nal == metadata_nal(meta, shown)
+            };
+            assert!(same, "picture {shown} carries another picture's metadata");
         }
     }
 
@@ -832,7 +867,7 @@ fn has_mp4box() -> bool {
     setup();
     let found = histv_lib::dovi_tools::capabilities().can_package_dovi_mp4;
     if !found {
-        eprintln!("skipped: MP4Box with Dolby Vision support not found");
+        common::skipped("MP4Box with Dolby Vision support not found");
     }
     found
 }
@@ -840,7 +875,60 @@ fn has_mp4box() -> bool {
 #[test]
 fn dolby_vision_plays_in_order_with_its_own_metadata() {
     if has_x265() && has_mp4box() {
-        replace(Meta::Dovi, "mp4", &constant).assert_converted_in_time(Meta::Dovi);
+        let job = replace(Meta::Dovi, "mp4", &constant);
+        job.assert_converted_in_time(Meta::Dovi);
+        // x265 refuses 8.1 without mastering display metadata.
+        if ffmpeg_caps().dovi_x265 {
+            assert!(
+                job.log().contains("using the RPU pipeline"),
+                "{}",
+                job.log()
+            );
+        }
+    }
+}
+
+#[test]
+fn dolby_vision_with_mastering_display_is_coded_by_x265_where_it_can() {
+    if has_x265() && has_mp4box() {
+        let job = replace_clip("MDCV", Meta::Dovi, "mp4", "aac", &constant);
+        job.assert_converted_in_time(Meta::Dovi);
+        assert_eq!(
+            job.log().contains("native RPU coding"),
+            ffmpeg_caps().dovi_x265,
+            "{}",
+            job.log()
+        );
+    }
+}
+
+#[test]
+fn probe_finds_dolby_vision_that_x265_would_refuse() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, refused) in [("bare", true), ("MDCV", false)] {
+        let clip = dir.path().join(format!("{name}.mp4"));
+        source_clip(&clip, Meta::Dovi, "aac", &constant);
+        let raw = dir.path().join(format!("{name}.h265"));
+        ffmpeg(&["-i", text(&clip), "-c:v", "copy", "-an", text(&raw)]);
+        let dovi = dir.path().join(format!("{name}-dv.mp4"));
+        output_of(
+            "MP4Box",
+            &[
+                "-add",
+                &format!("{}:dvp=8.1:colr=nclc,9,16,9", text(&raw)),
+                "-new",
+                text(&dovi),
+            ],
+        );
+        let probe = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(probe_file(text(&dovi), &Sink::default()))
+            .unwrap();
+        assert_eq!(probe.dovi_profile, Some(8), "{name}");
+        assert_eq!(probe.x265_refuses_dovi, refused, "{name}");
     }
 }
 

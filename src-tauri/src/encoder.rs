@@ -809,6 +809,31 @@ pub fn ffmpeg_caps() -> FfmpegCaps {
     FFMPEG_CAPS.read().map(|c| *c).unwrap_or_default()
 }
 
+/// `ffmpeg_caps` for choosing the route of one source: native libx265 DV is
+/// no option where x265 would refuse it (`ProbeResult::x265_refuses_dovi`).
+pub fn ffmpeg_caps_for(x265_refuses_dovi: bool) -> FfmpegCaps {
+    let mut caps = ffmpeg_caps();
+    caps.dovi_x265 &= !x265_refuses_dovi;
+    caps
+}
+
+/// `-dolbyvision 0` for a libx265 encode of a Dolby Vision source that does
+/// not code DV natively. ffmpeg's default codes it anyway, which x265 refuses
+/// without VBV (and, for 8.1, mastering display metadata), and which would
+/// double the RPUs the pipeline injects.
+fn dovi_off_args(
+    encoder: &str,
+    dovi_source: bool,
+    native_route: bool,
+    caps: &FfmpegCaps,
+) -> Vec<String> {
+    if encoder == "libx265" && dovi_source && !native_route && caps.dovi_x265 {
+        vec!["-dolbyvision".into(), "0".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Whether `ffmpeg -h encoder=X` output lists the `dolbyvision` option.
 pub fn help_has_dolbyvision(help_stdout: &str) -> bool {
     help_stdout
@@ -1929,6 +1954,7 @@ pub fn resolve_output_ext(
     settings: &BatchSettings,
     preserve_hdr: bool,
     detected_encoders: &[EncoderInfo],
+    x265_refuses_dovi: bool,
 ) -> &'static str {
     resolve_output_ext_with(
         source_path,
@@ -1937,7 +1963,7 @@ pub fn resolve_output_ext(
         settings,
         preserve_hdr,
         detected_encoders,
-        &ffmpeg_caps(),
+        &ffmpeg_caps_for(x265_refuses_dovi),
         rpu_pipeline_available(),
         vaapi_dv_env_allowed(),
     )
@@ -2191,7 +2217,6 @@ pub fn preflight_scan(
     out: OutputRange,
 ) -> Vec<PreflightWarning> {
     let caps = crate::dovi_tools::capabilities();
-    let ff_caps = ffmpeg_caps();
     let mut warnings = Vec::new();
 
     for item in queue {
@@ -2212,7 +2237,7 @@ pub fn preflight_scan(
                 });
             } else if let Some((reason, tool)) = dovi_preflight_issue(
                 profile,
-                &ff_caps,
+                &ffmpeg_caps_for(item.probe.x265_refuses_dovi),
                 caps.can_process_dovi,
                 caps.can_package_dovi_mp4,
             ) {
@@ -2333,6 +2358,7 @@ pub fn sidecar_preflight(
                 settings,
                 settings.pix_fmt == "p010le",
                 detected_encoders,
+                item.probe.x265_refuses_dovi,
             );
             crate::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
         })
@@ -3496,13 +3522,15 @@ async fn encode_single_file(
     // accounts for the VAAPI swap). Compatibility mode tonemaps to SDR
     // H.264, so it never keeps DV.
     let allow_vaapi_dv = vaapi_dv_env_allowed();
+    let x265_refuses_dovi = queue[idx].probe.x265_refuses_dovi;
+    let route_caps = ffmpeg_caps_for(x265_refuses_dovi);
     let dovi_route_kind = item_dovi_profile.map(|profile| {
         dovi_route_for_encoder(
             profile,
             &resolved.encoder_name,
             &resolved.codec_family,
             detected_encoders,
-            &ffmpeg_caps(),
+            &route_caps,
             caps.can_process_dovi && caps.can_package_dovi_mp4,
             preserve_hdr && !settings.compatibility_mode,
             allow_vaapi_dv,
@@ -3534,9 +3562,9 @@ async fn encode_single_file(
             // AMD VAAPI 10-bit HEVC encoding previously produced visible
             // artifacts. Fall back to libx265 unless HISTV_ALLOW_VAAPI_DV=1
             // is set, which permits VAAPI for the RPU pipeline (testing).
-            // Only profile 7 and an ffmpeg without native DV reach this swap:
-            // otherwise `dovi_route_for_encoder` has already chosen the
-            // native libx265 route.
+            // Only profile 7, an ffmpeg without native DV and a source x265
+            // refuses reach this swap: otherwise `dovi_route_for_encoder` has
+            // already chosen the native libx265 route.
             if cfg!(target_os = "linux") && is_vaapi_encoder(&resolved.encoder_name) {
                 if allow_vaapi_dv {
                     sink.log(
@@ -3555,12 +3583,15 @@ async fn encode_single_file(
         Some(DoviRoute::Hdr10) if preserve_hdr && !settings.compatibility_mode => {
             sink.log(&dovi_hdr10_log_line(
                 item_dovi_profile.unwrap_or_default(),
-                &ffmpeg_caps(),
+                &route_caps,
                 caps.can_process_dovi,
                 caps.can_package_dovi_mp4,
             ));
         }
         _ => {}
+    }
+    if x265_refuses_dovi && keeps_dovi && ffmpeg_caps().dovi_x265 && is_dovi_rpu_pipeline {
+        sink.log("  Dolby Vision: no mastering display metadata, which libx265 needs to code DV itself - using the RPU pipeline");
     }
 
     let item_pix_fmt = queue[idx].probe.pix_fmt.clone();
@@ -3617,6 +3648,7 @@ async fn encode_single_file(
         settings,
         preserve_hdr,
         detected_encoders,
+        x265_refuses_dovi,
     )
     .to_string();
     if is_dovi_rpu_pipeline && file_ext != resolved.container_ext {
@@ -3940,7 +3972,7 @@ async fn encode_single_file(
         } else {
             let reason = dovi_preflight_issue(
                 item_dovi_profile.unwrap_or_default(),
-                &ffmpeg_caps(),
+                &route_caps,
                 caps.can_process_dovi,
                 caps.can_package_dovi_mp4,
             )
@@ -4150,6 +4182,13 @@ async fn encode_single_file(
             );
         }
     }
+    let dovi_off = dovi_off_args(
+        file_encoder,
+        item_dovi_profile.is_some() && !matches!(decision, EncodeDecision::Copy),
+        is_dovi_native,
+        &ffmpeg_caps(),
+    );
+    video_args.extend(dovi_off.clone());
 
     // ── Precision mode: CRF viability probe + lookahead + maxrate ──
     // Only applies to CRF decisions with software encoders.
@@ -4205,6 +4244,7 @@ async fn encode_single_file(
                 // Rebuild video args as CQP
                 video_args = vec!["-c:v".into(), file_encoder.clone()];
                 video_args.extend(cqp_flags(file_encoder, qi_str, qp_str));
+                video_args.extend(dovi_off.clone());
                 mode_desc = format!(
                     "  Video: {:.2}Mbps [{}] {}x{} - CQP ({}/{}) (precision fallback)",
                     item_video_bitrate_mbps,
@@ -4775,7 +4815,13 @@ async fn encode_single_file(
                 if !plan.keep_injection {
                     x265_hdr10plus_frames = extracted_hdr10plus.take().map(|m| m.metadata.len());
                 }
-                let sw_video_args = plan.video_args;
+                let mut sw_video_args = plan.video_args;
+                sw_video_args.extend(dovi_off_args(
+                    &sw_fallback,
+                    item_dovi_profile.is_some(),
+                    false,
+                    &ffmpeg_caps(),
+                ));
 
                 // Reuse audio args from the primary encode - inputs haven't changed
                 let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
@@ -5084,6 +5130,7 @@ async fn deliver_staged_output(
         settings,
         preserve_hdr,
         detected_encoders,
+        item.probe.x265_refuses_dovi,
     );
     let file_name = format!("{}.{}", base_name, ext);
     let local_output = out_dir.join(&file_name);
@@ -11312,6 +11359,20 @@ mod tests {
             ),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn dovi_is_turned_off_for_x265_encodes_off_the_native_route() {
+        let off = |encoder, dovi, native, caps| dovi_off_args(encoder, dovi, native, caps);
+        assert_eq!(
+            off("libx265", true, false, &CAPS_ALL),
+            ["-dolbyvision", "0"]
+        );
+        assert!(off("libx265", true, true, &CAPS_ALL).is_empty());
+        assert!(off("libx265", false, false, &CAPS_ALL).is_empty());
+        assert!(off("hevc_nvenc", true, false, &CAPS_ALL).is_empty());
+        // An ffmpeg without the option would reject it.
+        assert!(off("libx265", true, false, &CAPS_NONE).is_empty());
     }
 
     #[test]
