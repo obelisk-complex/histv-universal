@@ -242,6 +242,14 @@ describe('Replace source confirmation', () => {
     assert.equal(app.$('#replace-confirm-files').textContent, 'holiday.mkv');
   });
 
+  it('names files that are still being probed', async () => {
+    const app = replacing();
+    app.run("queueData.push({ fileName: 'late.mkv', status: 'probing' })");
+    await app.click('#btn-start');
+    assert.equal(app.$('#modal-replace-title').textContent, 'Replace 2 source files?');
+    assert.equal(app.$('#replace-confirm-files').textContent, 'holiday.mkv\nlate.mkv');
+  });
+
   it('puts keyboard focus on Cancel', async () => {
     const app = replacing();
     await app.click('#btn-start');
