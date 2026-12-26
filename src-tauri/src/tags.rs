@@ -312,6 +312,10 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
             }
         }
     }
+    let (had, has) = (source.chapters.len(), output.chapters.len());
+    if has < had {
+        return Err(format!("the output has {has} of {had} chapters"));
+    }
     for (n, (had, has)) in source.chapters.iter().zip(&output.chapters).enumerate() {
         if !had.trim().is_empty() && had.trim() != has.trim() {
             return Err(format!("the output loses the title of chapter {}", n + 1));
@@ -493,5 +497,16 @@ mod tests {
                 "{key} {had}"
             );
         }
+    }
+
+    #[test]
+    fn an_output_without_every_chapter_is_refused() {
+        let two = tags(r#"{"chapters":[{"id":0},{"id":1}]}"#);
+        let one = tags(r#"{"chapters":[{"id":0}]}"#);
+        assert_eq!(
+            survive(&two, &one),
+            Err("the output has 1 of 2 chapters".to_string())
+        );
+        assert_eq!(survive(&one, &two), Ok(()));
     }
 }
