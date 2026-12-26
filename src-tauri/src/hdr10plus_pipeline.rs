@@ -275,8 +275,8 @@ pub async fn inject_hdr10plus(
 
 // ── Helpers ───────────────────────────────────────────────────────
 
-/// ffmpeg arguments that remux the injected raw HEVC with the audio and
-/// subtitle tracks of the encoded file.
+/// ffmpeg arguments that remux the injected raw HEVC with the audio,
+/// subtitle and attachment tracks of the encoded file.
 #[cfg(feature = "dovi")]
 fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
@@ -291,6 +291,9 @@ fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::O
         "1:a?".into(),
         "-map".into(),
         "1:s?".into(),
+        // Attached files, such as the fonts subtitles use.
+        "-map".into(),
+        "1:t?".into(),
         "-c".into(),
         "copy".into(),
     ];
