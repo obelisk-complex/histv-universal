@@ -856,26 +856,47 @@ pub fn resolve_container(
 }
 
 /// Resolve the final output container extension for a file, applying the exact
-/// rules `encode_single_file` uses: Dolby Vision Tier 1 and compatibility mode
-/// both force MP4, otherwise the container is derived from the configured
-/// setting / source extension. Centralised so the encode path and every
+/// rules `encode_single_file` uses: a Dolby Vision Tier 1 re-encode and
+/// compatibility mode both force MP4, otherwise the container is derived from
+/// the configured setting / source extension. A stream copy keeps the
+/// configured container. Centralised so the encode path and every
 /// remote-staging back-copy path resolve the extension identically and cannot
 /// drift apart (the back-copy must look for the file the encode actually wrote).
 pub fn resolve_output_ext(
     source_path: &str,
-    dovi_profile: Option<u8>,
+    probe: &crate::probe::ProbeResult,
     settings: &BatchSettings,
     preserve_hdr: bool,
 ) -> &'static str {
     let caps = crate::dovi_tools::capabilities();
-    let is_dovi_tier1 = dovi_profile.is_some()
+    let is_dovi_tier1 = probe.dovi_profile.is_some()
         && caps.can_process_dovi
         && caps.can_package_dovi_mp4
         && preserve_hdr;
-    if is_dovi_tier1 || settings.compatibility_mode {
+    let encodes_dovi = is_dovi_tier1 && !copies_video(probe, settings);
+    if encodes_dovi || settings.compatibility_mode {
         return "mp4";
     }
     resolve_container(source_path, &settings.output_container, false)
+}
+
+/// Whether the video of a Dolby Vision file is stream-copied when its HDR is
+/// kept. The RPU pipeline writes HEVC, so that is what it is judged as.
+fn copies_video(probe: &crate::probe::ProbeResult, settings: &BatchSettings) -> bool {
+    let decision = decide_encode_strategy(
+        probe.video_bitrate_mbps,
+        settings.threshold,
+        &probe.video_codec,
+        "hevc",
+        &RateControlParams {
+            mode: &settings.rate_control_mode,
+            qp_i: settings.qp_i,
+            qp_p: settings.qp_p,
+            crf_val: settings.crf_val,
+        },
+        settings.peak_multiplier,
+    );
+    matches!(decision, EncodeDecision::Copy)
 }
 
 /// Determine codec, encoder, container, and audio strategy for a single file
@@ -1428,6 +1449,35 @@ fn refuse_replace(
     sink.queue_item_updated(idx, "NotConverted");
 }
 
+/// Leave a Dolby Vision file as it is because a copy of it would not do.
+fn refuse_copy(
+    idx: usize,
+    queue: &mut [QueueItem],
+    why: &str,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) {
+    let msg = format!(
+        "  WARNING: {}: Not converted, original kept: {why}",
+        queue[idx].file_name
+    );
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::NotConverted;
+    sink.queue_item_updated(idx, "NotConverted");
+}
+
+/// Matroska refuses the `dvh1` and `dvhe` tags a Dolby Vision stream copied
+/// from MP4 brings with it, and stores no tag itself.
+fn mkv_dovi_tag_args(ext: &str, dovi_hevc_copy: bool) -> Vec<String> {
+    if dovi_hevc_copy && ext == "mkv" {
+        vec!["-tag:v".into(), "hvc1".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Result of encoding a single file, returned by `encode_single_file`.
 /// The caller accumulates counters and decides whether to break the outer loop.
 enum EncodeFileResult {
@@ -1671,6 +1721,22 @@ async fn handle_post_encode(
             && !is_copy
             && keeps_source_video
         {
+            // The MP4 was for the encode. A copy of a Dolby Vision file goes
+            // in the container asked for, or the file is left as it is.
+            if queue[idx].probe.dovi_profile.is_some()
+                && ext != resolve_container(item_full_path, &settings.output_container, false)
+            {
+                let _ = std::fs::remove_file(temp_output_file);
+                refuse_copy(
+                    idx,
+                    queue,
+                    "the encode was larger than the source, and only an encode needs MP4 for Dolby Vision",
+                    log_writer,
+                    write_log,
+                    sink,
+                );
+                return false;
+            }
             sink.log(&format!(
                 "  WARNING: Output ({:.1}MB) larger than source ({:.1}MB) - remuxing source instead",
                 dst_size as f64 / 1_000_000.0, src_size as f64 / 1_000_000.0,
@@ -1730,6 +1796,10 @@ async fn handle_post_encode(
                 // Keep the source's DV configuration record (movenc drops it otherwise).
                 remux_args.extend(["-strict".into(), "unofficial".into()]);
             }
+            remux_args.extend(mkv_dovi_tag_args(
+                ext,
+                queue[idx].probe.dovi_profile.is_some() && queue[idx].probe.video_codec == "hevc",
+            ));
             remux_args.push(output_str.into());
             if ext == "mp4" {
                 if let Ok(pictures) = crate::subtitles::picture_tracks(
@@ -1862,6 +1932,19 @@ async fn handle_post_encode(
                 let _ = std::fs::remove_file(temp_output_file);
                 queue[idx].status = QueueItemStatus::Failed;
                 sink.queue_item_updated(idx, "Failed");
+                return false;
+            }
+        }
+
+        if let Some(profile) = queue[idx].probe.dovi_profile.filter(|_| copied) {
+            let record = (Some(profile), queue[idx].probe.dovi_bl_compat_id);
+            if crate::probe::dovi_record_of(temp_output_file).await != record {
+                let _ = std::fs::remove_file(temp_output_file);
+                let why = format!(
+                    "the copy would lose its Dolby Vision record, which this ffmpeg did not write into {}",
+                    ext.to_uppercase()
+                );
+                refuse_copy(idx, queue, &why, log_writer, write_log, sink);
                 return false;
             }
         }
@@ -2124,7 +2207,7 @@ fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::Pa
         .unwrap_or_else(|| std::path::Path::new("."));
     let ext = resolve_output_ext(
         &item.full_path,
-        item.probe.dovi_profile,
+        &item.probe,
         settings,
         settings.pix_fmt == "p010le",
     );
@@ -2363,11 +2446,9 @@ async fn encode_single_file(
     let is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
     #[cfg(not(feature = "dovi"))]
     let vaapi_refused = false;
-    // Override container for DV Tier 1. DV requires MP4 container for
-    // proper signaling. For copies this is typically a no-op (DV sources
-    // are already MP4). For re-encodes, MP4Box will set the DV flags.
+    // A DV Tier 1 re-encode goes in MP4, where MP4Box sets the DV flags.
     let file_ext =
-        resolve_output_ext(&item_full_path, item_dovi_profile, settings, preserve_hdr).to_string();
+        resolve_output_ext(&item_full_path, &queue[idx].probe, settings, preserve_hdr).to_string();
     if is_dovi_tier1 && file_ext != resolved.container_ext {
         sink.log("  Dolby Vision requires MP4 container - output set to MP4 for this file");
     }
@@ -2722,6 +2803,10 @@ async fn encode_single_file(
             // Keep the source's DV configuration record (movenc drops it otherwise).
             copy_args.extend(["-strict".into(), "unofficial".into()]);
         }
+        copy_args.extend(mkv_dovi_tag_args(
+            ext,
+            item_dovi_profile.is_some() && item_video_codec == "hevc",
+        ));
         copy_args
     } else {
         vec!["-c:v".into(), file_encoder.to_string()]

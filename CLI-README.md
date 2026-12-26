@@ -90,7 +90,7 @@ When `--hdr` is active (the default for HDR sources), the CLI automatically pres
 
 | Source | Tools needed | Result |
 |--------|-------------|--------|
-| Dolby Vision (any profile) | MP4Box on PATH | Full DV preservation. Output forced to MP4. |
+| Dolby Vision (any profile) | MP4Box on PATH | Full DV preservation. A re-encode is written as MP4; a copy keeps its container. |
 | HDR10+ | None | Full dynamic metadata preservation. |
 | DV without MP4Box | None | Falls back to HDR10 base layer. Warning logged. |
 | HDR10 / HLG | None | Preserved as-is. |

@@ -186,7 +186,7 @@ When "Preserve HDR" is ticked, the app automatically detects Dolby Vision and HD
 
 | Source | Tools needed | Result |
 |--------|-------------|--------|
-| Dolby Vision (any profile) | MP4Box | Full DV preservation. Output forced to MP4. |
+| Dolby Vision (any profile) | MP4Box | Full DV preservation. A re-encode is written as MP4; a copy keeps its container. |
 | HDR10+ | None | Full dynamic metadata preservation. |
 | DV without tools | None | Falls back to HDR10 base layer. |
 | HDR10 / HLG | None | Preserved as-is (existing behaviour). |
