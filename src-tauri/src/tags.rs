@@ -332,7 +332,7 @@ fn same_value(key: &str, had: &str, has: &str) -> bool {
         "location" | "location-eng" => point(had)
             .zip(point(has))
             .is_some_and(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001)),
-        "track" | "disc" => {
+        "track" | "disc" | "season_number" | "episode_sort" => {
             let numbers = |v: &str| {
                 v.split('/')
                     .map(|n| n.trim().parse::<u32>().ok())
@@ -606,5 +606,16 @@ mod tests {
             "episode_sort":"5","compilation":"true"}}}"#,
         );
         assert_eq!(mp4box_tags(&source), "episode=5\n");
+    }
+
+    #[test]
+    fn a_padded_season_or_episode_number_is_not_lost() {
+        let of = |season: &str, episode: &str| {
+            tags(&format!(
+                r#"{{"format":{{"tags":{{"season_number":"{season}","episode_sort":"{episode}"}}}}}}"#
+            ))
+        };
+        assert_eq!(survive(&of("01", "05"), &of("1", "5")), Ok(()));
+        assert!(survive(&of("01", "05"), &of("1", "6")).is_err());
     }
 }
