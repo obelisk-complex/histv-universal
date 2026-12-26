@@ -4872,8 +4872,11 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                 "0:s?".into(),
                 "-c:s".into(),
                 "copy".into(),
+                // Keep every subtitle track's flags as in the source. Any
+                // -disposition option stops ffmpeg marking the first track
+                // "default" when none is, and "+0" changes no flag.
                 "-disposition:s:0".into(),
-                "default".into(),
+                "+0".into(),
                 // Attached files, such as the fonts subtitles use.
                 "-map".into(),
                 "0:t?".into(),
