@@ -255,7 +255,9 @@ fn a_dolby_vision_file_with_a_custom_tag_is_kept() {
     let Some(c) = case() else { return };
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
     let src = tagged(c.dir.path(), &fixture, "film.mp4", IMDB, 1);
-    if !has_mp4box() {
+    // ffmpeg 4.4 cannot make the fixture: it loses the Dolby Vision record,
+    // and the file then takes the ordinary route, which holds the tag.
+    if !has_mp4box() || !has_dovi_record(&src) {
         return;
     }
     c.keeps(&src, ENCODE);
@@ -303,6 +305,14 @@ fn rewritten_subtitles_leave_the_other_tracks_their_tags() {
         text(&src),
     ]);
     c.converts(&src, &["--compat"], "mp4");
+}
+
+fn has_dovi_record(video: &Path) -> bool {
+    let out = run(
+        "ffprobe",
+        &["-v", "error", "-show_streams", "-of", "flat", text(video)],
+    );
+    out.contains("DOVI configuration record")
 }
 
 fn has_mp4box() -> bool {
