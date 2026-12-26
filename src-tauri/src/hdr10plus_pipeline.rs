@@ -329,6 +329,10 @@ fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::O
         // proper interleaving instead.
         args.push("-max_interleave_delta".into());
         args.push("0".into());
+        // Keep the flags of the encoded file; ffmpeg would mark the first
+        // subtitle track "default" when none is.
+        args.push("-disposition:s:0".into());
+        args.push("+0".into());
     }
     args.push(output.into());
     args
@@ -465,6 +469,8 @@ mod tests {
             Path::new("out.MKV"),
         );
         assert!(has_pair(&args, "-max_interleave_delta", "0"), "{args:?}");
+        // ffmpeg would otherwise mark the first subtitle track default.
+        assert!(has_pair(&args, "-disposition:s:0", "+0"), "{args:?}");
         assert_eq!(args.last().unwrap(), "out.MKV", "output path comes last");
     }
 
