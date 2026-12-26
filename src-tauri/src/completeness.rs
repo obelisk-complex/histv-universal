@@ -8,6 +8,7 @@
 //! - the whole source decodes without an error, copied streams included;
 //! - its packets reach the length its container declares;
 //! - the output has as many video, audio and subtitle tracks;
+//! - each forced subtitle track is forced in the output (`subtitles::keep_forced`);
 //! - each video and audio track of the output is as long as the source's.
 //!
 //! Anything that cannot be read or measured keeps the source.

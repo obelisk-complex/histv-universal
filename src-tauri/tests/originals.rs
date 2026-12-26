@@ -86,6 +86,40 @@ fn replace_keeps_the_subtitle_flags_in_matroska() {
     assert_eq!(subtitle_flags(&src), before, "{log}");
 }
 
+/// ffmpeg 4.4 writes no forced flag into MP4, and reads none back, so the
+/// file's own mark is looked for. Without MP4Box to write it, the original
+/// stays.
+#[test]
+fn replace_keeps_the_forced_flag_in_mp4() {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let subtitles = dir.path().join("a.srt");
+    std::fs::write(&subtitles, "1\n00:00:00,100 --> 00:00:00,900\nhello\n").unwrap();
+    let src = dir.path().join("film.mkv");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=1",
+        "-i", text(&subtitles), "-map", "0:v", "-map", "1", "-c:v", "libx264",
+        "-c:s", "srt", "-disposition:s:0", "forced", text(&src),
+    ]);
+
+    let original = std::fs::read(&src).unwrap();
+
+    let log = replace(home.path(), &["-b", "50", "--container", "mp4"], &src);
+
+    let Ok(mp4) = std::fs::read(dir.path().join("film.mp4")) else {
+        assert!(std::fs::read(&src).unwrap() == original, "{log}");
+        assert!(log.contains("forced subtitle"), "{log}");
+        return;
+    };
+    let mark = b"urn:mpeg:dash:role:2011\0forced-subtitle";
+    assert!(mp4.windows(mark.len()).any(|w| w == mark), "{log}");
+}
+
 // ── Dolby Vision in Matroska ────────────────────────────────────
 
 /// One second of profile 8.1 with DTS sound and a forced subtitle track.
