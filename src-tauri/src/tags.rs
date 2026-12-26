@@ -483,7 +483,7 @@ pub fn mp4box_tags(tags: &Tags) -> String {
                 ("compilation", "1") => "yes",
                 ("compilation", "0") => "no",
                 ("compilation", _) => return None,
-                ("season" | "episode", v) if v.parse::<u32>().is_err() => return None,
+                ("season" | "episode", v) if v.parse::<u8>().is_err() => return None,
                 _ => value,
             };
             Some(format!("{name}={}\n", value.replace(['\r', '\n'], " ")))
@@ -617,5 +617,12 @@ mod tests {
         };
         assert_eq!(survive(&of("01", "05"), &of("1", "5")), Ok(()));
         assert!(survive(&of("01", "05"), &of("1", "6")).is_err());
+    }
+
+    /// MP4Box holds a season or episode in one byte.
+    #[test]
+    fn mp4box_is_given_no_number_above_a_byte() {
+        let source = tags(r#"{"format":{"tags":{"season_number":"2020","episode_sort":"255"}}}"#);
+        assert_eq!(mp4box_tags(&source), "episode=255\n");
     }
 }
