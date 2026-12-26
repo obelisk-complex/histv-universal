@@ -320,8 +320,29 @@ fn pictures(video: &Path) -> Vec<Vec<u8>> {
 /// Write an HEVC source with B-frames whose metadata NAL number `n` belongs
 /// to the `n`th picture shown. `seconds` gives that picture's time.
 fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> f64) {
+    source_clip_of(FRAMES, path, meta, audio, seconds);
+}
+
+/// `source_clip` with `frames` pictures.
+fn source_clip_of(
+    frames: usize,
+    path: &Path,
+    meta: Meta,
+    audio: &str,
+    seconds: &dyn Fn(usize) -> f64,
+) {
     let raw = path.with_extension("raw.h265");
-    let input = format!("testsrc2=s=320x240:r=30000/1001:d=2,trim=end_frame={FRAMES}");
+    // A 25 fps clip is drawn at 25 too: what MP4Box does with the encode of
+    // it depends on the pictures.
+    let rate = if seconds(1) == 0.04 {
+        "25"
+    } else {
+        "30000/1001"
+    };
+    let input = format!(
+        "testsrc2=s=320x240:r={rate}:d={},trim=end_frame={frames}",
+        frames / 25 + 1
+    );
     let mut params = "log-level=error:bframes=3:b-adapt=0:keyint=24:min-keyint=24:scenecut=0:open-gop=0:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc".to_string();
     if path.file_stem().is_some_and(|s| s == "MDCV") {
         params.push_str(
@@ -362,8 +383,8 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         .lines()
         .filter_map(|l| l.trim_end_matches(',').parse().ok())
         .collect();
-    assert_eq!(positions.len(), FRAMES);
-    let mut shown: Vec<usize> = (0..FRAMES).collect();
+    assert_eq!(positions.len(), frames);
+    let mut shown: Vec<usize> = (0..frames).collect();
     shown.sort_by_key(|&n| positions[n]);
     assert!(
         shown.windows(2).any(|w| w[0] > w[1]),
@@ -393,7 +414,7 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         }
         picture += usize::from(first);
     }
-    assert_eq!(picture, FRAMES);
+    assert_eq!(picture, frames);
     std::fs::write(&raw, with_meta).unwrap();
 
     // Give each packet its time; raw HEVC carries none. ffmpeg 4.4 splits a
@@ -403,15 +424,11 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         .enumerate()
         .map(|(d, &n)| format!("not(N-{d})*{}", seconds(n)))
         .collect();
-    let dts: Vec<String> = (0..FRAMES)
+    let dts: Vec<String> = (0..frames)
         .map(|d| format!("not(N-{d})*{}", seconds(d)))
         .collect();
     // Decode times run a fixed second ahead of presentation.
-    let setts = format!(
-        "setts=pts=({})/TB:dts=({}-1)/TB",
-        pts.join("+"),
-        dts.join("+")
-    );
+    let setts = format!("setts=pts=({})/TB:dts=({}-1)/TB", sum(&pts), sum(&dts));
     let timed = path.with_extension("timed.mp4");
     ffmpeg(&[
         "-framerate",
@@ -449,6 +466,18 @@ fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> 
         std::fs::rename(&timed, path).unwrap();
     }
     std::fs::remove_file(&raw).unwrap();
+}
+
+/// The terms added in pairs: ffmpeg's expression parser refuses a few
+/// hundred added one after another.
+fn sum(terms: &[String]) -> String {
+    match terms {
+        [term] => term.clone(),
+        _ => {
+            let (a, b) = terms.split_at(terms.len() / 2);
+            format!("({}+{})", sum(a), sum(b))
+        }
+    }
 }
 
 /// Attach a stand-in font to a Matroska clip.
@@ -495,6 +524,36 @@ fn replace_clip(
     audio: &str,
     seconds: &dyn Fn(usize) -> f64,
 ) -> Job {
+    run_clip(name, meta, ext, audio, seconds, Clip::default())
+}
+
+/// How a job differs from the usual one.
+struct Clip {
+    frames: usize,
+    /// The bitrate above which the video is re-encoded, in Mbps.
+    threshold: f64,
+    /// The source is given what `dress` adds (Matroska only).
+    dressed: bool,
+}
+
+impl Default for Clip {
+    fn default() -> Self {
+        Clip {
+            frames: FRAMES,
+            threshold: 0.2,
+            dressed: false,
+        }
+    }
+}
+
+fn run_clip(
+    name: &str,
+    meta: Meta,
+    ext: &str,
+    audio: &str,
+    seconds: &dyn Fn(usize) -> f64,
+    clip: Clip,
+) -> Job {
     setup();
     let encoder = if name.starts_with("NATIVE") {
         "libx265"
@@ -505,7 +564,10 @@ fn replace_clip(
     };
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join(format!("{name}.{ext}"));
-    source_clip(&source, meta, audio, seconds);
+    source_clip_of(clip.frames, &source, meta, audio, seconds);
+    if clip.dressed {
+        dress(&source);
+    }
     if name.starts_with("FONT") {
         attach_font(&source);
     }
@@ -526,14 +588,16 @@ fn replace_clip(
             video_bitrate_mbps: 40.0,
             is_hdr: true,
             color_transfer: "smpte2084".into(),
-            audio_streams: vec![AudioStreamInfo {
-                index: 0,
-                codec: audio.into(),
-                bitrate_kbps: 128,
-                channels: 1,
-                channel_layout: String::new(),
-            }],
-            duration_secs: 2.0,
+            audio_streams: (0..if clip.dressed { 2 } else { 1 })
+                .map(|index| AudioStreamInfo {
+                    index,
+                    codec: audio.into(),
+                    bitrate_kbps: 128,
+                    channels: 1,
+                    channel_layout: String::new(),
+                })
+                .collect(),
+            duration_secs: seconds(clip.frames).max(2.0),
             dovi_profile: matches!(meta, Meta::Dovi).then_some(8),
             dovi_bl_compat_id: matches!(meta, Meta::Dovi).then_some(1),
             has_hdr10plus: matches!(meta, Meta::Hdr10Plus),
@@ -541,8 +605,8 @@ fn replace_clip(
             video_rotation: 0,
             orientation: Default::default(),
             video_fps: 29.97,
-            subtitle_stream_count: 0,
-            subtitle_codecs: Vec::new(),
+            subtitle_stream_count: u32::from(clip.dressed),
+            subtitle_codecs: clip.dressed.then(|| "subrip".into()).into_iter().collect(),
             x265_refuses_dovi: matches!(meta, Meta::Dovi) && name != "MDCV",
         },
     };
@@ -552,7 +616,7 @@ fn replace_clip(
         precision_mode: false,
         output_folder: "output".into(),
         output_mode: "replace".into(),
-        threshold: 0.2,
+        threshold: clip.threshold,
         qp_i: 20,
         qp_p: 22,
         crf_val: 20,
@@ -929,6 +993,18 @@ fn probe_finds_dolby_vision_that_x265_would_refuse() {
             .unwrap();
         assert_eq!(probe.dovi_profile, Some(8), "{name}");
         assert_eq!(probe.x265_refuses_dovi, refused, "{name}");
+
+        // With HDR10+ too: the pre-flight knows the route the refusal takes,
+        // which cannot carry both.
+        let both = ProbeResult {
+            has_hdr10plus: true,
+            hdr10plus_profile: "A".into(),
+            ..probe
+        };
+        let loses = histv_lib::encoder::hdr10plus_preflight_issue(&both, "libx265");
+        if ffmpeg_caps().dovi_x265 {
+            assert_eq!(loses.is_some(), refused, "{name}: {loses:?}");
+        }
     }
 }
 
@@ -946,4 +1022,173 @@ fn dolby_vision_with_eac3_sound_keeps_the_track() {
         replace_clip("clip", Meta::Dovi, "mp4", "eac3", &constant)
             .assert_converted_in_time(Meta::Dovi);
     }
+}
+
+/// Give a Matroska clip what a film carries beside its picture: chapters, two
+/// named audio tracks and a named subtitle track.
+fn dress(clip: &Path) {
+    let chapters = clip.with_file_name("chapters.txt");
+    let subtitles = clip.with_file_name("subtitles.srt");
+    let dressed = clip.with_file_name("dressed.mkv");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=600\ntitle=One\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=600\nEND=1500\ntitle=Two\n",
+    )
+    .unwrap();
+    std::fs::write(&subtitles, "1\n00:00:00,200 --> 00:00:01,000\nhello\n").unwrap();
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-i", text(clip), "-i", text(&chapters), "-i", text(&subtitles),
+        "-map", "0:v", "-map", "0:a", "-map", "0:a", "-map", "2",
+        "-map_chapters", "1", "-c", "copy", "-metadata", "title=My Film: = é",
+        "-metadata:s:a:0", "title=Main", "-metadata:s:a:0", "language=eng",
+        "-metadata:s:a:1", "title=Commentary", "-metadata:s:a:1", "language=fre",
+        "-metadata:s:s:0", "title=Signs", "-metadata:s:s:0", "language=ger",
+        "-disposition:a:0", "0", "-disposition:a:1", "default",
+        "-disposition:s:0", "forced",
+        text(&dressed),
+    ]);
+    std::fs::rename(&dressed, clip).unwrap();
+}
+
+/// Each chapter's start and title.
+fn chapters(video: &Path) -> Vec<String> {
+    let out = output_of(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "chapter=start_time:chapter_tags=title",
+            "-of",
+            "csv=p=0",
+            text(video),
+        ],
+    );
+    String::from_utf8_lossy(&out)
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The kind, language and flags of each audio and subtitle track.
+fn tracks(video: &Path) -> Vec<String> {
+    let out = output_of(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type:stream_tags=language:stream_disposition=default,forced",
+            "-of",
+            "compact=p=0",
+            text(video),
+        ],
+    );
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter(|l| l.contains("codec_type=audio") || l.contains("codec_type=subtitle"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The title of the file as a whole.
+fn title(video: &Path) -> String {
+    let out = output_of(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags=title",
+            "-of",
+            "default=nw=1:nk=1",
+            text(video),
+        ],
+    );
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+/// The track names `dress` gave that the file holds: a tag in Matroska, a
+/// `name` box in MP4, which not every ffprobe lists.
+fn names(video: &Path) -> Vec<&'static str> {
+    let bytes = std::fs::read(video).unwrap();
+    ["Main", "Commentary", "Signs"]
+        .into_iter()
+        .filter(|n| bytes.windows(n.len()).any(|w| w == n.as_bytes()))
+        .collect()
+}
+
+/// A stream copy converts nothing, so there is nothing x265 could refuse:
+/// the file stays the Matroska it was.
+#[test]
+fn copied_dolby_vision_that_x265_would_refuse_keeps_its_container() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    // Without native DV in x265 every DV file takes the MP4 route.
+    if !ffmpeg_caps().dovi_x265 {
+        common::skipped("libx265 without Dolby Vision coding");
+        return;
+    }
+    let clip = Clip {
+        threshold: 50.0,
+        dressed: true,
+        ..Clip::default()
+    };
+    let job = run_clip("clip", Meta::Dovi, "mkv", "aac", &constant, clip);
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+    assert!(job.source.exists(), "{}", job.log());
+    assert!(!job.source.with_extension("mp4").exists(), "{}", job.log());
+    assert!(!job.log().contains("requires MP4"), "{}", job.log());
+    assert_eq!(codecs(&job.source), codecs(&job.original), "{}", job.log());
+    assert_eq!(tracks(&job.source), tracks(&job.original), "{}", job.log());
+    assert_eq!(names(&job.source), names(&job.original), "{}", job.log());
+    assert_eq!(chapters(&job.source), chapters(&job.original));
+}
+
+/// MP4Box 2.2.1 gives two pictures one time when a raw stream uses
+/// b-pyramid, which shows only on more than a few dozen pictures.
+#[test]
+fn dolby_vision_of_a_few_hundred_frames_is_converted() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let clip = Clip {
+        frames: 300,
+        ..Clip::default()
+    };
+    // At 25 fps; at 30000/1001 the times round apart.
+    let job = run_clip("clip", Meta::Dovi, "mp4", "aac", &|n| n as f64 / 25.0, clip);
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+    let (want, got) = (times(&job.original), times(&job.source));
+    assert_eq!(got.len(), want.len(), "{}", job.log());
+    for (n, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert!((w - g).abs() < 0.005, "picture {n} at {g}, not {w}");
+    }
+}
+
+#[test]
+fn dolby_vision_keeps_chapters_track_names_and_flags() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let clip = Clip {
+        dressed: true,
+        ..Clip::default()
+    };
+    let job = run_clip("clip", Meta::Dovi, "mkv", "aac", &constant, clip);
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+    // The MP4 route forces MP4; native DV coding keeps Matroska.
+    let output = if job.source.exists() {
+        job.source.clone()
+    } else {
+        job.source.with_extension("mp4")
+    };
+    assert_eq!(chapters(&output), chapters(&job.original), "{}", job.log());
+    assert_eq!(tracks(&output), tracks(&job.original), "{}", job.log());
+    assert_eq!(names(&output), names(&job.original), "{}", job.log());
+    assert_eq!(title(&output), title(&job.original), "{}", job.log());
 }

@@ -84,6 +84,7 @@ case "$*" in
     echo 'format|format_name=mp4|duration=1' ;;
   *packet=pts_time*BIG*) echo 0.000000 ;;
   *"stream=codec_type -of"*BIG*) ;;
+  *chapter=start_time*BIG*) ;;
   *) exec "{}" "$@" ;;
 esac
 "#,

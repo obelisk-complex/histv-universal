@@ -733,9 +733,24 @@ pub struct FfmpegCaps {
     /// read (git and date-stamped builds, a failed probe); nothing is gated
     /// on an unknown version.
     pub ffmpeg_major: Option<u32>,
+    /// libx265 has native DV coding, but not for the source these are the
+    /// capabilities for (`FfmpegCaps::for_source`).
+    pub dovi_x265_refused: bool,
+}
+
+impl FfmpegCaps {
+    /// The capabilities for choosing the route of one source: native libx265
+    /// DV is no option where x265 would refuse it
+    /// (`ProbeResult::x265_refuses_dovi`).
+    pub fn for_source(mut self, x265_refuses_dovi: bool) -> Self {
+        self.dovi_x265_refused = self.dovi_x265 && x265_refuses_dovi;
+        self.dovi_x265 &= !x265_refuses_dovi;
+        self
+    }
 }
 
 static FFMPEG_CAPS: std::sync::RwLock<FfmpegCaps> = std::sync::RwLock::new(FfmpegCaps {
+    dovi_x265_refused: false,
     dovi_x265: false,
     dovi_svtav1: false,
     x265_hdr10plus: false,
@@ -809,12 +824,71 @@ pub fn ffmpeg_caps() -> FfmpegCaps {
     FFMPEG_CAPS.read().map(|c| *c).unwrap_or_default()
 }
 
-/// `ffmpeg_caps` for choosing the route of one source: native libx265 DV is
-/// no option where x265 would refuse it (`ProbeResult::x265_refuses_dovi`).
+/// `ffmpeg_caps` for one source (`FfmpegCaps::for_source`).
 pub fn ffmpeg_caps_for(x265_refuses_dovi: bool) -> FfmpegCaps {
-    let mut caps = ffmpeg_caps();
-    caps.dovi_x265 &= !x265_refuses_dovi;
-    caps
+    ffmpeg_caps().for_source(x265_refuses_dovi)
+}
+
+/// Whether `ProbeResult::x265_refuses_dovi` bears on this run: only where the
+/// video is re-encoded, by something other than libsvtav1's native DV coding.
+/// A stream copy asks x265 for nothing, so it takes the route, and keeps the
+/// container, of any other Dolby Vision file.
+pub fn x265_refusal_applies(
+    source_path: &str,
+    probe: &crate::probe::ProbeResult,
+    settings: &BatchSettings,
+    preserve_hdr: bool,
+    detected_encoders: &[EncoderInfo],
+) -> bool {
+    let Some(profile) = probe.dovi_profile.filter(|_| probe.x265_refuses_dovi) else {
+        return false;
+    };
+    let ext = std::path::Path::new(source_path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let resolved = resolve_file_settings(&probe.video_codec, &ext, settings, detected_encoders);
+    // The codec the video would be written as if x265 refused nothing.
+    let family = match dovi_route_for_encoder(
+        profile,
+        &resolved.encoder_name,
+        &resolved.codec_family,
+        detected_encoders,
+        &ffmpeg_caps(),
+        rpu_pipeline_available(),
+        preserve_hdr && !settings.compatibility_mode,
+        vaapi_dv_env_allowed(),
+    ) {
+        DoviRoute::Native {
+            encoder: "libsvtav1",
+            ..
+        } => return false,
+        DoviRoute::Native { family, .. } => family,
+        DoviRoute::RpuPipeline => "hevc",
+        DoviRoute::Hdr10 => &resolved.source_family,
+    };
+    let decision = decide_encode_strategy(
+        probe.video_bitrate_mbps,
+        settings.threshold,
+        &probe.video_codec,
+        family,
+        &RateControlParams {
+            mode: &settings.rate_control_mode,
+            qp_i: settings.qp_i,
+            qp_p: settings.qp_p,
+            crf_val: settings.crf_val,
+        },
+        settings.peak_multiplier,
+    );
+    !matches!(decision, EncodeDecision::Copy)
+}
+
+/// MP4Box 2.2.1 gives two pictures one time when a raw x265 stream uses
+/// b-pyramid, and the RPU pipeline hands it such a stream.
+fn rpu_pipeline_x265_args(encoder: &str, video_args: &mut Vec<String>) {
+    if encoder == "libx265" {
+        add_x265_param(video_args, "b-pyramid=0");
+    }
 }
 
 /// `-dolbyvision 0` for a libx265 encode of a Dolby Vision source that does
@@ -1214,7 +1288,7 @@ pub fn hdr10plus_preflight_issue(
     encoder: &str,
 ) -> Option<&'static str> {
     let caps = crate::dovi_tools::capabilities();
-    let ff_caps = ffmpeg_caps();
+    let ff_caps = ffmpeg_caps_for(probe.x265_refuses_dovi);
     let family = encoder_family(encoder);
     let dovi = probe.dovi_profile.map(|p| {
         dovi_route_for_encoder(
@@ -1949,21 +2023,26 @@ pub fn resolve_container(
 /// drift apart (the back-copy must look for the file the encode actually wrote).
 pub fn resolve_output_ext(
     source_path: &str,
-    source_video_codec: &str,
-    dovi_profile: Option<u8>,
+    probe: &crate::probe::ProbeResult,
     settings: &BatchSettings,
     preserve_hdr: bool,
     detected_encoders: &[EncoderInfo],
-    x265_refuses_dovi: bool,
 ) -> &'static str {
-    resolve_output_ext_with(
+    let refused = x265_refusal_applies(
         source_path,
-        source_video_codec,
-        dovi_profile,
+        probe,
         settings,
         preserve_hdr,
         detected_encoders,
-        &ffmpeg_caps_for(x265_refuses_dovi),
+    );
+    resolve_output_ext_with(
+        source_path,
+        &probe.video_codec,
+        probe.dovi_profile,
+        settings,
+        preserve_hdr,
+        detected_encoders,
+        &ffmpeg_caps_for(refused),
         rpu_pipeline_available(),
         vaapi_dv_env_allowed(),
     )
@@ -2112,6 +2191,9 @@ pub struct PreflightWarning {
 pub mod dovi_loss {
     pub const NO_MP4BOX: &str = "MP4Box not found";
     pub const NO_NATIVE: &str = "this ffmpeg has no native Dolby Vision coding";
+    /// ffmpeg codes DV, but x265 refuses 8.1 without this metadata.
+    pub const NO_MASTERING: &str =
+        "no mastering display metadata, which libx265 needs to code Dolby Vision";
     /// Profile 5 has no HDR10 base layer, so plain HDR10 output probably has wrong
     /// colours (UNVERIFIED: inferred from `dovi_pipeline::needs_profile_conversion`, not run).
     pub const P5_NO_MP4BOX: &str = "profile 5 has no HDR10 layer, so colours are likely wrong; install MP4Box or use HISTV's ffmpeg";
@@ -2142,14 +2224,16 @@ pub fn dovi_preflight_issue(
     let p5 = profile == 5;
     if rust_dovi && route(true) == DoviRoute::RpuPipeline {
         Some((if p5 { P5_NO_MP4BOX } else { NO_MP4BOX }, Some("MP4Box")))
+    } else if caps.dovi_x265_refused {
+        Some((NO_MASTERING, None))
     } else {
         Some((if p5 { P5_NO_NATIVE } else { NO_NATIVE }, None))
     }
 }
 
 /// The encode-time log line for a Dolby Vision source that `dovi_route`
-/// sends to plain HDR10. Profile 5 gets the reason and the way out; the rest
-/// keep the generic line.
+/// sends to plain HDR10. Profile 5 gets the reason and the way out, and so
+/// does a source x265 refuses; the rest keep the generic line.
 fn dovi_hdr10_log_line(
     profile: u8,
     caps: &FfmpegCaps,
@@ -2157,7 +2241,7 @@ fn dovi_hdr10_log_line(
     mp4box_dvp: bool,
 ) -> String {
     match dovi_preflight_issue(profile, caps, rust_dovi, mp4box_dvp) {
-        Some((reason, _)) if profile == 5 => {
+        Some((reason, _)) if profile == 5 || reason == dovi_loss::NO_MASTERING => {
             format!("  Dolby Vision cannot be kept - output is HDR10 ({reason})")
         }
         _ => "  Dolby Vision cannot be kept with this ffmpeg and tool set - output is HDR10"
@@ -2353,12 +2437,10 @@ pub fn sidecar_preflight(
         .filter_map(|item| {
             let ext = resolve_output_ext(
                 &item.full_path,
-                &item.probe.video_codec,
-                item.probe.dovi_profile,
+                &item.probe,
                 settings,
                 settings.pix_fmt == "p010le",
                 detected_encoders,
-                item.probe.x265_refuses_dovi,
             );
             crate::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
         })
@@ -3506,6 +3588,28 @@ async fn encode_single_file(
         }
     }
 
+    // Pre-decision bitrate check: derive the MKV's real bitrate from its
+    // current size so the route and the encoding decision ignore stale
+    // statistics tags. Read-only (a stat); the source file is never written.
+    let mut item_video_bitrate_mbps = item_video_bitrate_mbps;
+    let mut bitrate_note = None;
+    if let Some(bps) = crate::mkv_tags::estimate_bitrate_after_probe(
+        &item_full_path,
+        item_duration_secs,
+        &queue[idx].probe.audio_streams,
+    ) {
+        let corrected_mbps = bps as f64 / 1_000_000.0;
+        if (corrected_mbps - item_video_bitrate_mbps).abs() > 0.1 {
+            bitrate_note = Some(format!(
+                "  Bitrate from file size: {:.2}Mbps → {:.2}Mbps",
+                item_video_bitrate_mbps, corrected_mbps
+            ));
+            item_video_bitrate_mbps = corrected_mbps;
+            queue[idx].probe.video_bitrate_mbps = corrected_mbps;
+            queue[idx].probe.video_bitrate_bps = bps as f64;
+        }
+    }
+
     // ── DV/HDR10+ route determination ─────────────────────────
     let item_dovi_profile = queue[idx].probe.dovi_profile;
     let caps = crate::dovi_tools::capabilities();
@@ -3522,7 +3626,13 @@ async fn encode_single_file(
     // accounts for the VAAPI swap). Compatibility mode tonemaps to SDR
     // H.264, so it never keeps DV.
     let allow_vaapi_dv = vaapi_dv_env_allowed();
-    let x265_refuses_dovi = queue[idx].probe.x265_refuses_dovi;
+    let x265_refuses_dovi = x265_refusal_applies(
+        &item_full_path,
+        &queue[idx].probe,
+        settings,
+        preserve_hdr,
+        detected_encoders,
+    );
     let route_caps = ffmpeg_caps_for(x265_refuses_dovi);
     let dovi_route_kind = item_dovi_profile.map(|profile| {
         dovi_route_for_encoder(
@@ -3643,12 +3753,10 @@ async fn encode_single_file(
     // coding keeps the configured container.
     let file_ext = resolve_output_ext(
         &item_full_path,
-        &item_video_codec,
-        item_dovi_profile,
+        &queue[idx].probe,
         settings,
         preserve_hdr,
         detected_encoders,
-        x265_refuses_dovi,
     )
     .to_string();
     if is_dovi_rpu_pipeline && file_ext != resolved.container_ext {
@@ -3886,25 +3994,8 @@ async fn encode_single_file(
     // hand-added one breaks UNC, relative and forward-slash paths.
     let output_str = temp_output_file.to_string_lossy().to_string();
 
-    // Pre-decision bitrate check: derive the MKV's real bitrate from its
-    // current size so the encoding decision ignores stale statistics
-    // tags. Read-only (a stat); the source file is never written.
-    let mut item_video_bitrate_mbps = item_video_bitrate_mbps;
-    if let Some(bps) = crate::mkv_tags::estimate_bitrate_after_probe(
-        &item_full_path,
-        item_duration_secs,
-        &queue[idx].probe.audio_streams,
-    ) {
-        let corrected_mbps = bps as f64 / 1_000_000.0;
-        if (corrected_mbps - item_video_bitrate_mbps).abs() > 0.1 {
-            sink.log(&format!(
-                "  Bitrate from file size: {:.2}Mbps → {:.2}Mbps",
-                item_video_bitrate_mbps, corrected_mbps
-            ));
-            item_video_bitrate_mbps = corrected_mbps;
-            queue[idx].probe.video_bitrate_mbps = corrected_mbps;
-            queue[idx].probe.video_bitrate_bps = bps as f64;
-        }
+    if let Some(note) = bitrate_note {
+        sink.log(&note);
     }
 
     // Determine encoding strategy
@@ -4350,6 +4441,9 @@ async fn encode_single_file(
     if extracted_hdr10plus.is_some() && !is_copy_decision {
         sink.log("  HDR10+: B-frames off so the metadata can be injected after the encode");
         video_args.extend(["-bf".to_string(), "0".to_string()]);
+    }
+    if is_dovi_rpu_pipeline && !is_copy_decision {
+        rpu_pipeline_x265_args(file_encoder, &mut video_args);
     }
     #[cfg(feature = "dovi")]
     if let Some(ref json) = hdr10plus_json {
@@ -4822,6 +4916,9 @@ async fn encode_single_file(
                     false,
                     &ffmpeg_caps(),
                 ));
+                if is_dovi_rpu_pipeline {
+                    rpu_pipeline_x265_args(&sw_fallback, &mut sw_video_args);
+                }
 
                 // Reuse audio args from the primary encode - inputs haven't changed
                 let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
@@ -5125,12 +5222,10 @@ async fn deliver_staged_output(
     // Tier-1 / compatibility mode → MP4).
     let ext = resolve_output_ext(
         original_path,
-        &item.probe.video_codec,
-        item.probe.dovi_profile,
+        &item.probe,
         settings,
         preserve_hdr,
         detected_encoders,
-        item.probe.x265_refuses_dovi,
     );
     let file_name = format!("{}.{}", base_name, ext);
     let local_output = out_dir.join(&file_name);
@@ -11284,6 +11379,7 @@ mod tests {
         hevc_metadata_size: true,
         no_fps_mode: false,
         ffmpeg_major: None,
+        dovi_x265_refused: false,
     };
     const CAPS_NONE: FfmpegCaps = FfmpegCaps {
         dovi_x265: false,
@@ -11292,7 +11388,30 @@ mod tests {
         hevc_metadata_size: false,
         no_fps_mode: false,
         ffmpeg_major: None,
+        dovi_x265_refused: false,
     };
+
+    /// Profile 10 has no RPU pipeline, so x265's refusal loses DV, and the
+    /// reason given must say which refusal that was.
+    #[test]
+    fn a_refused_source_is_not_blamed_on_ffmpeg() {
+        assert_eq!(
+            dovi_preflight_issue(10, &CAPS_ALL.for_source(true), true, true),
+            Some((dovi_loss::NO_MASTERING, None))
+        );
+        assert_eq!(
+            dovi_preflight_issue(10, &CAPS_NONE.for_source(true), true, true),
+            Some((dovi_loss::NO_NATIVE, None))
+        );
+        assert_eq!(
+            dovi_preflight_issue(8, &CAPS_ALL.for_source(true), true, false),
+            Some((dovi_loss::NO_MP4BOX, Some("MP4Box")))
+        );
+        assert!(
+            dovi_hdr10_log_line(10, &CAPS_ALL.for_source(true), true, true)
+                .contains(dovi_loss::NO_MASTERING)
+        );
+    }
 
     #[test]
     fn parse_ffmpeg_major_versions() {

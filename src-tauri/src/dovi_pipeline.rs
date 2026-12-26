@@ -311,7 +311,7 @@ pub async fn inject_and_package(
         "-v",
         "error",
         "-show_entries",
-        "stream=index,codec_type",
+        "stream=index,codec_type,codec_tag_string",
         "-of",
         "csv=p=0",
         &encoded_path.to_string_lossy(),
@@ -336,7 +336,7 @@ pub async fn inject_and_package(
         rpus.converted_to_81,
     );
     let dv_profile_str = dv_profile_string(dv_profile_num, dv_compat);
-    let mp4box_args = mp4box_args(
+    let mut mp4box_args = mp4box_args(
         &injected_hevc,
         encoded_path,
         &extra_tracks,
@@ -344,6 +344,17 @@ pub async fn inject_and_package(
         dv_compat,
         final_mp4_path,
     );
+    // MP4Box starts a new file, which has no title of its own.
+    if let Some(title) = file_title(encoded_path).await {
+        let tags = temp_dir.path().join("tags.txt");
+        // A further line of the file would be read as another tag.
+        std::fs::write(
+            &tags,
+            format!("title={}\n", title.replace(['\r', '\n'], " ")),
+        )
+        .map_err(|e| format!("Could not keep the title: {e}"))?;
+        mp4box_args.splice(0..0, ["-itags".into(), tags.to_string_lossy().into_owned()]);
+    }
 
     let mut package = crate::dovi_tools::mp4box_command();
     package
@@ -393,17 +404,36 @@ pub async fn inject_and_package(
     })
 }
 
-/// MP4 track IDs of the non-video streams in ffprobe
-/// `-show_entries stream=index,codec_type -of csv=p=0` output (`1,audio`)
-/// for an MP4 that ffmpeg wrote, where track ID is stream index + 1.
-pub fn non_video_track_ids(csv: &str) -> Vec<u32> {
+/// The title of the file as a whole, if it has one.
+#[cfg(feature = "dovi")]
+async fn file_title(path: &Path) -> Option<String> {
+    let mut probe = ffbin::ffprobe_command();
+    probe
+        .args(["-v", "error", "-show_entries", "format_tags=title"])
+        .args(["-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = crate::suspend::helper_output(&mut probe).await.ok()?;
+    let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !title.is_empty()).then_some(title)
+}
+
+/// What MP4Box is to import of the non-video streams in ffprobe
+/// `-show_entries stream=index,codec_type,codec_tag_string -of csv=p=0`
+/// output (`1,audio,mp4a`) for an MP4 that ffmpeg wrote: each track ID
+/// (stream index + 1), with `:chap` on the text track ffmpeg keeps the
+/// chapters in. Imported without it, that track comes out as subtitles.
+pub fn non_video_track_ids(csv: &str) -> Vec<String> {
     csv.lines()
         .filter_map(|line| {
             // Lines can carry trailing empty fields ("1,audio,").
             let mut fields = line.trim().split(',');
             let index: u32 = fields.next()?.parse().ok()?;
             let kind = fields.next()?;
-            (kind != "video").then_some(index + 1)
+            let chapters = kind == "data" && fields.next() == Some("text");
+            let mark = if chapters { ":chap" } else { "" };
+            (kind != "video").then(|| format!("{}{mark}", index + 1))
         })
         .collect()
 }
@@ -419,7 +449,7 @@ pub fn non_video_track_ids(csv: &str) -> Vec<u32> {
 pub fn mp4box_args(
     injected_hevc: &Path,
     encoded_mp4: &Path,
-    extra_track_ids: &[u32],
+    extra_track_ids: &[String],
     profile: u8,
     compat: u8,
     out: &Path,
@@ -574,9 +604,12 @@ mod tests {
     fn non_video_track_ids_parses_ffprobe_csv() {
         // A side data section leaves a trailing field, or a blank line on 4.4.
         let csv = "0,video\n1,audio,\n\n2,audio\n3,subtitle\n";
-        assert_eq!(non_video_track_ids(csv), vec![2, 3, 4]);
-        assert_eq!(non_video_track_ids("0,video\n"), Vec::<u32>::new());
-        assert_eq!(non_video_track_ids("6,audio\ngarbage\n"), vec![7]);
+        assert_eq!(non_video_track_ids(csv), ["2", "3", "4"]);
+        assert!(non_video_track_ids("0,video\n").is_empty());
+        assert_eq!(non_video_track_ids("6,audio\ngarbage\n"), ["7"]);
+        // The chapter track, and a timecode track.
+        let csv = "1,data,text,\n2,data,tmcd\n";
+        assert_eq!(non_video_track_ids(csv), ["2:chap", "3"]);
     }
 
     #[test]
@@ -584,7 +617,7 @@ mod tests {
         let args = mp4box_args(
             Path::new("/t/injected.h265"),
             Path::new("/o/enc.mp4"),
-            &[2, 3],
+            &["2".into(), "3".into()],
             7,
             6,
             Path::new("/o/final.mp4"),

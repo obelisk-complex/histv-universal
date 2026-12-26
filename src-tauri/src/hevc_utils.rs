@@ -512,6 +512,24 @@ async fn track_kinds(path: &Path) -> Result<Vec<String>, String> {
     Ok(kinds)
 }
 
+async fn chapter_count(path: &Path) -> Result<usize, String> {
+    let mut probe = crate::ffmpeg::ffprobe_command();
+    probe
+        .args(["-v", "error", "-show_entries", "chapter=start_time"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = crate::suspend::helper_output(&mut probe)
+        .await
+        .map_err(|e| format!("Could not check the chapters: {e}"))?;
+    if !out.status.success() {
+        return Err("Could not check the chapters: ffprobe failed".to_string());
+    }
+    let listed = String::from_utf8_lossy(&out.stdout);
+    Ok(listed.lines().filter(|l| !l.is_empty()).count())
+}
+
 /// Presentation times of one stream, in order. Empty when there is none.
 async fn packet_times(path: &Path, stream: &str) -> Result<Vec<f64>, String> {
     let mut probe = crate::ffmpeg::ffprobe_command();
@@ -541,12 +559,15 @@ pub async fn picture_count(path: &Path) -> Result<usize, String> {
 }
 
 /// Check that `rebuilt`, packaged from raw HEVC, keeps every audio, subtitle
-/// and attachment track of `encoded` and shows each picture when it does. Raw HEVC
+/// and attachment track and chapter of `encoded` and shows each picture when it does. Raw HEVC
 /// carries no timestamps, so the packager assumes a constant frame rate and a
 /// zero start.
 pub async fn check_remux(encoded: &Path, rebuilt: &Path) -> Result<(), String> {
     if track_kinds(encoded).await? != track_kinds(rebuilt).await? {
         return Err("Tracks lost in the remux".to_string());
+    }
+    if chapter_count(rebuilt).await? < chapter_count(encoded).await? {
+        return Err("Chapters lost in the remux".to_string());
     }
     let (want, got) = (
         packet_times(encoded, "v:0").await?,
