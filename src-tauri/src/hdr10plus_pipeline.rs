@@ -242,7 +242,12 @@ pub async fn inject_hdr10plus(
     sink.log("  HDR10+: Remuxing with injected metadata...");
     let mut remux = ffbin::ffmpeg_command();
     remux
-        .args(remux_args(&injected_hevc, encoded_path, output_path))
+        .args(remux_args(
+            &injected_hevc,
+            encoded_path,
+            output_path,
+            &crate::tags::read(encoded_path).await?,
+        ))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let remux_output = crate::suspend::helper_output(&mut remux)
@@ -278,7 +283,12 @@ pub async fn inject_hdr10plus(
 /// ffmpeg arguments that remux the injected raw HEVC with the audio,
 /// subtitle and attachment tracks of the encoded file.
 #[cfg(feature = "dovi")]
-fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::OsString> {
+fn remux_args(
+    injected: &Path,
+    encoded: &Path,
+    output: &Path,
+    tags: &crate::tags::Tags,
+) -> Vec<std::ffi::OsString> {
     let mut args: Vec<std::ffi::OsString> = vec![
         "-y".into(),
         "-i".into(),
@@ -296,7 +306,18 @@ fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::O
         "1:t?".into(),
         "-c".into(),
         "copy".into(),
+        // The raw stream has no tags: take the file's from the encode.
+        "-map_metadata".into(),
+        "1".into(),
     ];
+    if let Some(video) = tags.of('v').next() {
+        for (key, value) in [("title", &video.title), ("language", &video.language)] {
+            if !value.is_empty() {
+                args.push("-metadata:s:v:0".into());
+                args.push(format!("{key}={value}").into());
+            }
+        }
+    }
     let is_mkv = output
         .extension()
         .and_then(|ext| ext.to_str())
@@ -307,6 +328,11 @@ fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::O
         args.push("-disposition:s:0".into());
         args.push("+0".into());
     }
+    args.extend(
+        crate::tags::carry_args(tags, !is_mkv)
+            .into_iter()
+            .map(Into::into),
+    );
     args.push(output.into());
     args
 }
@@ -427,6 +453,7 @@ mod tests {
             Path::new("injected.h265"),
             Path::new("encoded.mkv"),
             Path::new("out.MKV"),
+            &Default::default(),
         );
         assert!(
             args.windows(2).any(|w| w == ["-disposition:s:0", "+0"]),
