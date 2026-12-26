@@ -1900,6 +1900,23 @@ async fn handle_post_encode(
                 write_log(log_writer, &msg);
             }
         }
+        // Before the default flags, which an MP4Box pass would set again.
+        let forced_lost = if is_image_source || queue[idx].probe.subtitle_stream_count == 0 {
+            None
+        } else {
+            crate::subtitles::keep_forced(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            .err()
+        };
+        if let Some(why) = &forced_lost {
+            let msg = format!("  WARNING: {why}");
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+        }
         // ffmpeg marks the first subtitle track of an MP4 as default when
         // none is. Undone last, as any later pass would set it again.
         if ext == "mp4" && !is_image_source && queue[idx].probe.dovi_profile.is_none() {
@@ -1999,6 +2016,8 @@ async fn handle_post_encode(
             let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
             if input_staged && size(source_path) != size(item_full_path) {
                 Some("the staged copy and the original differ in size".to_string())
+            } else if let Some(why) = forced_lost {
+                Some(why)
             } else {
                 crate::completeness::verify(
                     &crate::completeness::Check {

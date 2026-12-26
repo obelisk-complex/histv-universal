@@ -278,6 +278,127 @@ pub(crate) async fn keep_defaults(
     disable_tracks(output, &wanted).map_err(|e| e.to_string())
 }
 
+/// What MP4 writes in a track's `kind` box to mark it forced.
+const FORCED_KIND: &str = "urn:mpeg:dash:role:2011=forced-subtitle";
+
+/// Whether each subtitle track of the file is forced, by its stream flag or
+/// by the MP4 mark, which ffprobe 4.4 does not read.
+async fn forced_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<bool>, String> {
+    let tracks = subtitle_tracks(path, control).await?;
+    let marked = mp4_subtitle_tracks(path).map_err(|e| e.to_string())?;
+    Ok(tracks
+        .iter()
+        .enumerate()
+        .map(|(n, t)| {
+            t.disposition.split('+').any(|flag| flag == "forced")
+                || marked.get(n).is_some_and(|&(_, forced)| forced)
+        })
+        .collect())
+}
+
+/// Keep the forced flag of each subtitle track of `source` in `output`.
+/// ffmpeg 4.4 writes none into MP4, so MP4Box marks the tracks there. An
+/// error means the output lacks a flag the source has.
+pub(crate) async fn keep_forced(
+    source: &Path,
+    output: &Path,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    let mp4 = output.extension().is_some_and(|e| e == "mp4");
+    let mut wanted = forced_tracks(source, control).await?;
+    if mp4 {
+        // Only the text tracks of the source reach an MP4, in their order.
+        let had = subtitle_tracks(source, control).await?;
+        let mut text = had
+            .iter()
+            .map(|t| !BITMAP_SUBTITLES.contains(&t.codec.as_str()));
+        wanted.retain(|_| text.next() == Some(true));
+    }
+    if !wanted.contains(&true) {
+        return Ok(());
+    }
+    let lacking = |has: &[bool]| -> Vec<usize> {
+        (0..wanted.len())
+            .filter(|&n| wanted[n] && has.get(n) != Some(&true))
+            .collect()
+    };
+    let missing = lacking(&forced_tracks(output, control).await?);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if !mp4 {
+        return Err("the output lacks the forced subtitle flag".into());
+    }
+    let cannot = |why: &str| format!("MP4 output cannot keep the forced subtitle flag ({why})");
+    let tracks = mp4_subtitle_tracks(output).map_err(|e| cannot(&e.to_string()))?;
+    let marked = output.with_extension("histv-kind.mp4");
+    let _cleanup = RemoveOnDrop(Some(marked.clone()));
+    let mut mp4box = crate::dovi_tools::mp4box_command();
+    for n in missing {
+        let &(id, _) = tracks.get(n).ok_or_else(|| cannot("track not found"))?;
+        mp4box.arg("-kind").arg(format!("{id}={FORCED_KIND}"));
+    }
+    mp4box.arg(output).arg("-out").arg(&marked);
+    mp4box
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let done = crate::suspend::scope(control, crate::suspend::helper_output(&mut mp4box))
+        .await
+        .map_err(|e| cannot(&format!("MP4Box: {e}")))?;
+    if !done.status.success() {
+        return Err(cannot("MP4Box failed"));
+    }
+    crate::output_install::install(&marked, output).map_err(|e| cannot(&e.to_string()))?;
+    if !lacking(&forced_tracks(output, control).await?).is_empty() {
+        return Err(cannot("MP4Box did not mark the track"));
+    }
+    Ok(())
+}
+
+/// The track ID and forced mark of each subtitle track of an MP4, in file
+/// order. Empty for any other file.
+fn mp4_subtitle_tracks(path: &Path) -> std::io::Result<Vec<(u32, bool)>> {
+    let mut file = std::fs::File::open(path)?;
+    let Some((_, moov)) = read_moov(&mut file)? else {
+        return Ok(Vec::new());
+    };
+    let forced = FORCED_KIND.replace('=', "\0");
+    Ok(subtitle_traks(&moov)
+        .filter_map(|trak| {
+            let body = &moov[trak];
+            let tkhd = &body[child(body, b"tkhd")?];
+            // Version 1 holds 64-bit times ahead of the ID.
+            let at = if tkhd.first() == Some(&1) { 20 } else { 12 };
+            let id = u32::from_be_bytes(tkhd.get(at..at + 4)?.try_into().ok()?);
+            let marked = child(body, b"udta").is_some_and(|udta| {
+                boxes(&body[udta.clone()]).any(|(name, kind)| {
+                    name == b"kind"
+                        && body[udta.clone()][kind]
+                            .windows(forced.len())
+                            .any(|w| w == forced.as_bytes())
+                })
+            });
+            Some((id, marked))
+        })
+        .collect())
+}
+
+/// The body of each subtitle track's `trak` box. A chapter list is "text",
+/// not "sbtl".
+fn subtitle_traks(moov: &[u8]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    boxes(moov)
+        .filter(|(name, _)| *name == b"trak")
+        .map(|(_, trak)| trak)
+        .filter(|trak| {
+            let body = &moov[trak.clone()];
+            let handler = child(body, b"mdia").and_then(|mdia| {
+                let hdlr = child(&body[mdia.clone()], b"hdlr")?;
+                body[mdia][hdlr].get(8..12)
+            });
+            matches!(handler, Some(b"sbtl" | b"subt"))
+        })
+}
+
 /// The type and body of each box in `data`.
 fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], std::ops::Range<usize>)> {
     let mut at = 0;
@@ -301,11 +422,23 @@ fn child(data: &[u8], name: &[u8]) -> Option<std::ops::Range<usize>> {
 /// track of the MP4 whose entry in `wanted` is false. The file is left alone
 /// unless it holds as many subtitle tracks as `wanted`.
 fn disable_tracks(path: &Path, wanted: &[bool]) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{Seek, SeekFrom, Write};
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)?;
+    if let Some((at, mut moov)) = read_moov(&mut file)? {
+        if clear_enabled(&mut moov, wanted) {
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&moov)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the body of the file's `moov` box starts, and that body.
+fn read_moov(file: &mut std::fs::File) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    use std::io::{Read, Seek, SeekFrom};
     let len = file.metadata()?.len();
     let mut at = 0;
     while at + 8 <= len {
@@ -332,13 +465,9 @@ fn disable_tracks(path: &Path, wanted: &[bool]) -> std::io::Result<()> {
         }
         let mut moov = vec![0; (size - head) as usize];
         file.read_exact(&mut moov)?;
-        if clear_enabled(&mut moov, wanted) {
-            file.seek(SeekFrom::Start(at + head))?;
-            file.write_all(&moov)?;
-        }
-        break;
+        return Ok(Some((at + head, moov)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// `disable_tracks` on the body of a `moov` box. False when nothing changes.
