@@ -420,6 +420,17 @@ fn a_dolby_vision_encode_keeps_the_recording_time() {
     c.converts(&src, ENCODE, "mp4");
 }
 
+/// movenc writes some values another way than the camera or tagger did.
+#[test]
+fn a_location_and_a_padded_track_number_are_not_lost() {
+    let Some(c) = case() else { return };
+    let more = "location=+51.5074-000.1278+012.345/\ntrack=03\n";
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mp4", more, 1);
+    let original = std::fs::read(&src).unwrap();
+    let log = cli(c.home.path(), "replace", ENCODE, &src);
+    assert!(std::fs::read(&src).unwrap() != original, "{log}");
+}
+
 /// Overlapping lines have the MP4 rewritten once more.
 #[test]
 fn rewritten_subtitles_leave_the_other_tracks_their_tags() {

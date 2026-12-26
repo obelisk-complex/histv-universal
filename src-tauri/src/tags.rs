@@ -231,6 +231,79 @@ fn same_language(a: &str, b: &str) -> bool {
             .any(|&(x, y)| (a, b) == (x, y) || (a, b) == (y, x))
 }
 
+/// The moment an ISO 8601 time names, to the second, as MP4 holds it: seconds
+/// on a scale of its own, good for comparing two of them.
+fn instant(time: &str) -> Option<i64> {
+    let number = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let seconds = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
+    // What follows: a fraction, then "Z" or the offset from UTC.
+    let zone = time
+        .get(19..)?
+        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match zone.split_at_checked(1)? {
+        ("Z", "") => 0,
+        (sign @ ("+" | "-"), digits) => {
+            let digits = digits.replace(':', "");
+            let both: i64 = digits.parse().ok().filter(|_| digits.len() == 4)?;
+            let offset = (both / 100) * 3600 + (both % 100) * 60;
+            if sign == "+" {
+                offset
+            } else {
+                -offset
+            }
+        }
+        _ => return None,
+    };
+    // Days since a fixed date, in the Gregorian calendar.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day;
+    Some(days * 86_400 + seconds - offset)
+}
+
+/// Latitude, longitude and altitude (0 if not given) of an ISO 6709 point.
+fn point(location: &str) -> Option<[f64; 3]> {
+    let text = location.trim().trim_end_matches('/');
+    let starts: Vec<usize> = text.match_indices(['+', '-']).map(|(i, _)| i).collect();
+    if starts.first() != Some(&0) || !(2..=3).contains(&starts.len()) {
+        return None;
+    }
+    let mut point = [0.0; 3];
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).copied().unwrap_or(text.len());
+        point[n] = text[start..end].parse().ok()?;
+    }
+    Some(point)
+}
+
+/// Whether `has` says what `had` did, though a muxer may write it another way.
+fn same_value(key: &str, had: &str, has: &str) -> bool {
+    let (had, has) = (had.trim(), has.trim());
+    if had == has {
+        return true;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        RECORDED => instant(had).is_some_and(|t| instant(has) == Some(t)),
+        // movenc holds these in 16.16 fixed point.
+        "location" | "location-eng" => point(had)
+            .zip(point(has))
+            .is_some_and(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001)),
+        "track" | "disc" => {
+            let numbers = |v: &str| {
+                v.split('/')
+                    .map(|n| n.trim().parse::<u32>().ok())
+                    .collect::<Option<Vec<_>>>()
+            };
+            numbers(had).is_some_and(|n| numbers(has) == Some(n))
+        }
+        _ => false,
+    }
+}
+
 /// `Err` names the first tag, track name or language of `source` that `output`
 /// does not have.
 pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
@@ -238,10 +311,11 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
         if !source.mp4 && key.eq_ignore_ascii_case(RECORDED) {
             continue;
         }
-        let kept = output
-            .file
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value);
+        // Matroska writes a key's spaces as underscores.
+        let name = key.replace(' ', "_");
+        let kept = output.file.iter().any(|(k, v)| {
+            k.replace(' ', "_").eq_ignore_ascii_case(&name) && same_value(key, value, v)
+        });
         if !kept {
             return Err(format!("the output loses the {key} tag"));
         }
@@ -249,8 +323,8 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
     for (kind, word) in [('v', "video"), ('a', "audio"), ('s', "subtitle")] {
         let pairs = source.of(kind).zip(output.of(kind));
         for (n, (had, has)) in pairs.enumerate() {
-            let name = had.name(source.mp4);
-            if !name.is_empty() && has.title != name && has.handler.trim() != name {
+            let name = had.name(source.mp4).trim();
+            if !name.is_empty() && has.title.trim() != name && has.handler.trim() != name {
                 return Err(format!(
                     "the output loses the name of {word} track {}",
                     n + 1
@@ -265,7 +339,7 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
         }
     }
     for (n, (had, has)) in source.chapters.iter().zip(&output.chapters).enumerate() {
-        if !had.is_empty() && had != has {
+        if !had.trim().is_empty() && had.trim() != has.trim() {
             return Err(format!("the output loses the title of chapter {}", n + 1));
         }
     }
@@ -396,5 +470,68 @@ mod tests {
             r#"{"format":{"format_name":"mov,mp4,m4a","tags":{"creation_time":"2026-01-01"}}}"#,
         );
         assert!(survive(&source, &Tags::default()).is_err());
+    }
+
+    /// What a muxer writes another way is the same tag.
+    #[test]
+    fn a_rewritten_value_is_not_a_lost_one() {
+        let source = tags(
+            r#"{"format":{"format_name":"mov,mp4,m4a","tags":{
+            "creation_time":"2020-05-05T10:00:00Z","track":"03/10","disc":"01",
+            "location":"+51.5074-000.1278+012.345/","My Key":"v ","title":"Film "}},
+            "streams":[{"codec_type":"audio","tags":{"title":"Surround "}}],
+            "chapters":[{"tags":{"title":"One "}}]}"#,
+        );
+        let output = tags(
+            r#"{"format":{"format_name":"matroska,webm","tags":{
+            "creation_time":"2020-05-05T10:00:00.000000Z","track":"3/10","disc":"1",
+            "location":"+51.5074-000.1278+12.344986/","MY_KEY":"v","title":"Film"}},
+            "streams":[{"codec_type":"audio","tags":{"handler_name":"Surround"}}],
+            "chapters":[{"tags":{"title":"One"}}]}"#,
+        );
+        assert_eq!(survive(&source, &output), Ok(()));
+        // An offset from UTC, across a leap day.
+        assert_eq!(
+            instant("2024-02-29T23:30:00-01:00"),
+            instant("2024-03-01T00:30:00.000000Z")
+        );
+        assert_eq!(
+            instant("2024-03-01T05:30:00+0530"),
+            instant("2024-03-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn a_changed_value_is_a_lost_one() {
+        let of = |key: &str, value: &str| {
+            tags(&format!(
+                r#"{{"format":{{"format_name":"mov,mp4,m4a","tags":{{"{key}":"{value}"}}}}}}"#
+            ))
+        };
+        for (key, had, has) in [
+            (
+                "creation_time",
+                "2020-05-05T10:00:00Z",
+                "2020-05-05T11:00:00Z",
+            ),
+            (
+                "creation_time",
+                "2020-03-01T00:00:00Z",
+                "2020-02-28T00:00:00Z",
+            ),
+            ("location", "+51.5074-000.1278/", "+51.5074+000.1278/"),
+            (
+                "location",
+                "+51.5074-000.1278+012.345/",
+                "+51.5074-000.1278/",
+            ),
+            ("track", "3/10", "3"),
+            ("compilation", "true", "0"),
+        ] {
+            assert!(
+                survive(&of(key, had), &of(key, has)).is_err(),
+                "{key} {had}"
+            );
+        }
     }
 }
