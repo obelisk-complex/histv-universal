@@ -371,7 +371,7 @@ pub async fn inject_and_package(
     let audio = tags.of('a').next();
     let language = |track: Option<&crate::tags::Track>| {
         track
-            .map(|t| t.language.clone())
+            .map(|t| t.code())
             .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()))
             .unwrap_or_else(|| "und".into())
     };
