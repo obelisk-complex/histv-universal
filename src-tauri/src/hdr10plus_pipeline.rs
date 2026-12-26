@@ -327,6 +327,12 @@ fn remux_args(
         // subtitle track "default" when none is.
         args.push("-disposition:s:0".into());
         args.push("+0".into());
+        // The two inputs are read in parallel, and a sparse subtitle track
+        // leaves the muxer short of a packet for long stretches. After 10 s
+        // ffmpeg writes what it has, putting one input far ahead of the
+        // other; 0 means wait and interleave properly.
+        args.push("-max_interleave_delta".into());
+        args.push("0".into());
     }
     args.extend(
         crate::tags::carry_args(tags, !is_mkv)
@@ -457,6 +463,10 @@ mod tests {
         );
         assert!(
             args.windows(2).any(|w| w == ["-disposition:s:0", "+0"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-max_interleave_delta", "0"]),
             "{args:?}"
         );
         assert_eq!(args.last().unwrap(), "out.MKV", "output path comes last");
