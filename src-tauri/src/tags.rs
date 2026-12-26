@@ -436,9 +436,11 @@ pub fn mp4box_tags(tags: &Tags) -> String {
                 .iter()
                 .chain(&MP4BOX_NUMBERS)
                 .find(|(ours, _)| key.eq_ignore_ascii_case(ours))?;
-            let value = match *name {
-                "compilation" if value == "1" => "yes",
-                "compilation" => "no",
+            let value = match (*name, value.as_str()) {
+                ("compilation", "1") => "yes",
+                ("compilation", "0") => "no",
+                ("compilation", _) => return None,
+                ("season" | "episode", v) if v.parse::<u32>().is_err() => return None,
                 _ => value,
             };
             Some(format!("{name}={}\n", value.replace(['\r', '\n'], " ")))
@@ -551,5 +553,15 @@ mod tests {
             Err("the output has 1 of 2 chapters".to_string())
         );
         assert_eq!(survive(&one, &two), Ok(()));
+    }
+
+    /// MP4Box writes 0 for a number it cannot read.
+    #[test]
+    fn mp4box_is_given_no_value_it_would_change() {
+        let source = tags(
+            r#"{"format":{"format_name":"matroska","tags":{"season_number":"S01",
+            "episode_sort":"5","compilation":"true"}}}"#,
+        );
+        assert_eq!(mp4box_tags(&source), "episode=5\n");
     }
 }
