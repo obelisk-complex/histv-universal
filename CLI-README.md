@@ -107,7 +107,7 @@ A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata n
 - `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed (exit code 1).
 - `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
 
-Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output or a missing track, the original is kept, the file is shown as `Original kept`, and it counts as failed.
+Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output, a missing track or a lost forced subtitle flag, the original is kept, the file is shown as `Original kept`, and it counts as failed.
 
 `--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
 

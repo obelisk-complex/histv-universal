@@ -100,9 +100,18 @@ fn setup() {
         tokio::runtime::Runtime::new()
             .unwrap()
             .block_on(detect_encoders(&Sink::default()));
-        histv_lib::dovi_tools::init(None, &Sink::default());
+        // MP4Box, unless a test has it refuse to mark a track.
+        let mp4box = bin.join("MP4Box");
+        std::fs::write(&mp4box, MP4BOX_WRAPPER).unwrap();
+        std::fs::set_permissions(&mp4box, std::fs::Permissions::from_mode(0o755)).unwrap();
+        histv_lib::dovi_tools::init(Some(&bin), &Sink::default());
     });
 }
+
+const MP4BOX_WRAPPER: &str = r#"#!/bin/bash
+case "$*" in *-kind*NOBOX*) exit 1 ;; esac
+PATH=${PATH#"$(dirname "$0"):"} exec MP4Box "$@"
+"#;
 
 const WRAPPER: &str = r#"#!/bin/bash
 args=(); short=(); nvenc=; skip=
@@ -119,6 +128,10 @@ for a in "$@"; do
   args+=("$a")
 done
 n=${#args[@]}
+# An ffmpeg that writes no forced flag into MP4, as 4.4.
+case "$*" in *NOFORCE*)
+  case "${args[n-1]}" in *.mp4) short=(-disposition:s:0 -forced) ;; esac ;;
+esac
 if [ ${#short[@]} -gt 0 ]; then
   args=("${args[@]:0:n-1}" "${short[@]}" "${args[n-1]}")
 fi
@@ -1108,11 +1121,96 @@ fn tracks(video: &Path) -> Vec<String> {
             text(video),
         ],
     );
+    let kind = marked_forced(video);
     String::from_utf8_lossy(&out)
         .lines()
         .filter(|l| l.contains("codec_type=audio") || l.contains("codec_type=subtitle"))
-        .map(str::to_string)
+        // ffprobe 4.4 does not read the forced flag of an MP4, so the file's
+        // own mark is read for it. These clips have one subtitle track.
+        .map(|l| match kind && l.contains("codec_type=subtitle") {
+            true => l.replace("forced=0", "forced=1"),
+            false => l.to_string(),
+        })
         .collect()
+}
+
+/// Whether the file carries the MP4 `kind` box that marks a track forced.
+fn marked_forced(video: &Path) -> bool {
+    let bytes = std::fs::read(video).unwrap();
+    let mark = b"urn:mpeg:dash:role:2011\0forced-subtitle";
+    bytes.windows(mark.len()).any(|w| w == mark)
+}
+
+/// A dressed clip under an ffmpeg that drops the forced flag.
+fn unforced(name: &str, meta: Meta, clip: Clip) -> Job {
+    let clip = Clip {
+        dressed: true,
+        ..clip
+    };
+    run_clip(name, meta, "mkv", "aac", &constant, clip)
+}
+
+/// One that is only copied, into MP4. Not Dolby Vision, whose record ffmpeg
+/// 4.4 cannot copy from Matroska to MP4.
+fn unforced_copy(name: &str) -> Job {
+    let clip = Clip {
+        threshold: 50.0,
+        output_container: "mp4",
+        ..Clip::default()
+    };
+    unforced(name, Meta::Hdr10Plus, clip)
+}
+
+#[test]
+fn the_forced_flag_survives_the_mp4box_route() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let clip = Clip {
+        dvp: Some("8.1"),
+        ..Clip::default()
+    };
+    let job = unforced("NOFORCE", Meta::Dovi, clip);
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+    let output = if job.source.exists() {
+        job.source.clone()
+    } else {
+        job.source.with_extension("mp4")
+    };
+    assert_eq!(tracks(&output), tracks(&job.original), "{}", job.log());
+}
+
+#[test]
+fn the_forced_flag_survives_a_copy_into_mp4() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let job = unforced_copy("NOFORCE-copy");
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+    let output = job.source.with_extension("mp4");
+    assert!(marked_forced(&output), "{}", job.log());
+    assert_eq!(tracks(&output), tracks(&job.original), "{}", job.log());
+}
+
+#[test]
+fn replace_keeps_the_source_when_the_forced_flag_cannot_be_written() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let job = unforced_copy("NOFORCE-NOBOX");
+    assert_eq!(
+        job.item.status,
+        QueueItemStatus::OriginalKept,
+        "{}",
+        job.log()
+    );
+    assert_eq!(
+        std::fs::read(&job.source).unwrap(),
+        std::fs::read(&job.original).unwrap(),
+        "{}",
+        job.log()
+    );
+    assert!(job.log().contains("forced subtitle"), "{}", job.log());
 }
 
 /// The title of the file as a whole.
