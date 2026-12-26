@@ -1784,6 +1784,10 @@ async fn handle_post_encode(
                     "copy".into(),
                     "-c:s".into(),
                     "copy".into(),
+                    // Keep the flags as in the source; ffmpeg would mark the
+                    // first subtitle track "default" when none is.
+                    "-disposition:s:0".into(),
+                    "+0".into(),
                     // Attached files, such as the fonts subtitles use.
                     "-map".into(),
                     "0:t?".into(),
