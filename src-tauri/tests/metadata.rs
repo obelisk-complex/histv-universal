@@ -431,6 +431,48 @@ fn a_location_and_a_padded_track_number_are_not_lost() {
     assert!(std::fs::read(&src).unwrap() != original, "{log}");
 }
 
+/// A two-track file with `video` and `audio` as its language codes.
+fn in_languages(c: &Case, video: &str, audio: &str) -> PathBuf {
+    let plain = sdr(c.dir.path());
+    let src = c.dir.path().join("film.mkv");
+    let (video, audio) = (format!("language={video}"), format!("language={audio}"));
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-i", text(&plain), "-f", "lavfi", "-i", "sine=d=1",
+        "-map", "0:v", "-map", "1", "-c:v", "copy", "-c:a", "aac",
+        "-metadata:s:v:0", &video, "-metadata:s:a:0", &audio, text(&src),
+    ]);
+    src
+}
+
+fn languages(video: &Path) -> String {
+    #[rustfmt::skip]
+    let out = run("ffprobe", &[
+        "-v", "error", "-show_entries", "stream_tags=language", "-of", "csv=p=0", text(video),
+    ]);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// MP4 holds three letters: "fr" and "GER" say the same as "fre" and "ger".
+#[test]
+fn a_short_language_code_is_written_to_mp4_in_full() {
+    let Some(c) = case() else { return };
+    let src = in_languages(&c, "fr", "GER");
+    let log = cli(c.home.path(), "replace", TO_MP4, &src);
+    assert!(!src.exists(), "{log}");
+    assert_eq!(languages(&src.with_extension("mp4")), "fre ger", "{log}");
+}
+
+/// MP4 as ffmpeg writes it cannot say which English, or two languages.
+#[test]
+fn a_region_or_a_second_language_keeps_the_original() {
+    for code in ["en-US", "eng,fre"] {
+        let Some(c) = case() else { return };
+        let src = in_languages(&c, "eng", code);
+        c.keeps(&src, TO_MP4);
+    }
+}
+
 /// Overlapping lines have the MP4 rewritten once more.
 #[test]
 fn rewritten_subtitles_leave_the_other_tracks_their_tags() {
