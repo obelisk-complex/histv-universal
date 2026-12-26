@@ -146,6 +146,10 @@ pub async fn verify(
     measure(&mut source, check.source, control).await?;
     measure(&mut output, check.output, control).await?;
     compare(&source, &output, check.compat)?;
+    crate::tags::survive(
+        &crate::tags::read(check.source).await?,
+        &crate::tags::read(check.output).await?,
+    )?;
     same_shape_changes(check, &source, &output, control, sink).await?;
     same_channel_changes(check, &source, &output, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;

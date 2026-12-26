@@ -82,6 +82,7 @@ case "$*" in
     echo 'stream|index=0|codec_type=video'
     echo 'packet|stream_index=0|pts_time=0|duration_time=1'
     echo 'format|format_name=mp4|duration=1' ;;
+  *"-of json"*STUBSRC*) echo '{{}}' ;;
   *packet=pts_time*BIG*) echo 0.000000 ;;
   *"stream=codec_type -of"*BIG*) ;;
   *chapter=start_time*BIG*) ;;
