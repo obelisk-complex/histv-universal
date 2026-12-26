@@ -22,8 +22,8 @@ const RECORDED: &str = "creation_time";
 /// Handler names that muxers fill in by themselves.
 const DEFAULT_HANDLERS: [&str; 5] = ["Handler", "Core Media", "GPAC", "L-SMASH", "Mainconcept"];
 
-/// The file tags MP4 has a place of its own for.
-const MP4_TAGS: [&str; 19] = [
+/// The file tags ffmpeg writes to MP4 where players read them.
+const MP4_TAGS: [&str; 27] = [
     "title",
     "artist",
     "album_artist",
@@ -41,8 +41,16 @@ const MP4_TAGS: [&str; 19] = [
     "synopsis",
     "show",
     "episode_id",
+    "episode_sort",
+    "season_number",
     "network",
+    "keywords",
+    "media_type",
+    "hd_video",
+    "gapless_playback",
     "compilation",
+    "location",
+    "location-eng",
 ];
 
 /// The same language under ISO 639-2's two codes.
@@ -101,6 +109,8 @@ pub struct Tags {
     /// File tags, without the generated ones.
     pub file: Vec<(String, String)>,
     pub tracks: Vec<Track>,
+    /// Whether a cover picture comes with it.
+    pub cover: bool,
     pub chapters: Vec<String>,
 }
 
@@ -147,6 +157,11 @@ fn parse(json: &[u8]) -> Tags {
         .filter(|(k, _)| !generated(k))
         .map(|(k, v)| (k.clone(), text(v)))
         .collect();
+    let cover = found["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|s| s["disposition"]["attached_pic"] == 1);
     let tracks = found["streams"]
         .as_array()
         .into_iter()
@@ -183,6 +198,7 @@ fn parse(json: &[u8]) -> Tags {
         mp4,
         file,
         tracks,
+        cover,
         chapters,
     }
 }
@@ -280,13 +296,16 @@ pub fn carry_args(tags: &Tags, to_mp4: bool) -> Vec<String> {
             }
         }
     }
-    let custom = tags.file.iter().any(|(key, _)| {
-        !key.eq_ignore_ascii_case(RECORDED)
-            && !MP4_TAGS
-                .iter()
-                .any(|standard| key.eq_ignore_ascii_case(standard))
-    });
-    if custom {
+    // ffmpeg writes other tags to MP4 only as "mdta" keys, and then writes no
+    // cover and none of the atoms players read. So only where there are
+    // neither; otherwise the completeness check names the tag it misses.
+    let (standard, custom): (Vec<&str>, Vec<&str>) = tags
+        .file
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| !key.eq_ignore_ascii_case(RECORDED))
+        .partition(|key| MP4_TAGS.iter().any(|s| key.eq_ignore_ascii_case(s)));
+    if !custom.is_empty() && standard.is_empty() && !tags.cover {
         args.extend(["-movflags", "+faststart+use_metadata_tags"].map(String::from));
     }
     args
