@@ -79,6 +79,39 @@ const LANGUAGE_PAIRS: [(&str, &str); 20] = [
     ("wel", "cym"),
 ];
 
+/// Every ISO 639-1 code, each followed by its ISO 639-2 one.
+const SHORT_LANGUAGES: &str = "\
+     aa aar ab abk ae ave af afr ak aka am amh an arg ar ara as asm av ava ay aym \
+     az aze ba bak be bel bg bul bi bis bm bam bn ben bo tib br bre bs bos ca cat \
+     ce che ch cha co cos cr cre cs cze cu chu cv chv cy wel da dan de ger dv div \
+     dz dzo ee ewe el gre en eng eo epo es spa et est eu baq fa per ff ful fi fin \
+     fj fij fo fao fr fre fy fry ga gle gd gla gl glg gn grn gu guj gv glv ha hau \
+     he heb hi hin ho hmo hr hrv ht hat hu hun hy arm hz her ia ina id ind ie ile \
+     ig ibo ii iii ik ipk io ido is ice it ita iu iku ja jpn jv jav ka geo kg kon \
+     ki kik kj kua kk kaz kl kal km khm kn kan ko kor kr kau ks kas ku kur kv kom \
+     kw cor ky kir la lat lb ltz lg lug li lim ln lin lo lao lt lit lu lub lv lav \
+     mg mlg mh mah mi mao mk mac ml mal mn mon mr mar ms may mt mlt my bur na nau \
+     nb nob nd nde ne nep ng ndo nl dut nn nno no nor nr nbl nv nav ny nya oc oci \
+     oj oji om orm or ori os oss pa pan pi pli pl pol ps pus pt por qu que rm roh \
+     rn run ro rum ru rus rw kin sa san sc srd sd snd se sme sg sag si sin sk slo \
+     sl slv sm smo sn sna so som sq alb sr srp ss ssw st sot su sun sv swe sw swa \
+     ta tam te tel tg tgk th tha ti tir tk tuk tl tgl tn tsn to ton tr tur ts tso \
+     tt tat tw twi ty tah ug uig uk ukr ur urd uz uzb ve ven vi vie vo vol wa wln \
+     wo wol xh xho yi yid yo yor za zha zh chi zu zul";
+
+/// The three letters for a language code written as two, or in capitals.
+/// A region ("en-US") or a list ("eng,fre") stays as it is.
+fn three_letters(code: &str) -> String {
+    let code = code.to_ascii_lowercase();
+    let mut words = SHORT_LANGUAGES.split_whitespace();
+    while let (Some(two), Some(three)) = (words.next(), words.next()) {
+        if two == code {
+            return three.into();
+        }
+    }
+    code
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Track {
     /// ffmpeg's stream specifier letter: `v`, `a` or `s`.
@@ -91,6 +124,11 @@ pub struct Track {
 }
 
 impl Track {
+    /// The language as MP4 is to hold it.
+    pub fn code(&self) -> String {
+        three_letters(&self.language)
+    }
+
     /// The name someone gave the track. MP4 holds it as the handler name.
     pub fn name(&self, mp4: bool) -> &str {
         let chosen = !DEFAULT_HANDLERS.iter().any(|d| self.handler.contains(d));
@@ -332,7 +370,7 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
                     n + 1
                 ));
             }
-            if !had.language.is_empty() && !same_language(&had.language, &has.language) {
+            if !had.language.is_empty() && !same_language(&had.code(), &has.code()) {
                 return Err(format!(
                     "the output loses the language of {word} track {}",
                     n + 1
@@ -373,6 +411,11 @@ pub fn carry_args(tags: &Tags, to_mp4: bool) -> Vec<String> {
             if !name.is_empty() {
                 args.push(format!("-metadata:s:{kind}:{n}"));
                 args.push(format!("handler_name={name}"));
+            }
+            // ffmpeg writes no language at all for a code of two letters.
+            if track.code() != track.language {
+                args.push(format!("-metadata:s:{kind}:{n}"));
+                args.push(format!("language={}", track.code()));
             }
         }
     }
