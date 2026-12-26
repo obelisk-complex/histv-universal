@@ -2725,7 +2725,7 @@
       return new Promise((resolve) => {
         const modal = $('#modal-replace-confirm');
         const names = queueData
-          .filter(item => (item.status || '').toLowerCase() === 'pending')
+          .filter(item => ['pending', 'probing'].includes((item.status || '').toLowerCase()))
           .map(item => item.fileName);
         const shown = names.slice(0, 10);
         if (names.length > shown.length) shown.push(`+${names.length - shown.length} more`);
