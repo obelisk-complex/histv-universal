@@ -682,6 +682,51 @@ fn attachments_are_carried_into_mkv_output() {
     assert!(layout(&src).contains("attached_pic=1"), "{log}");
 }
 
+/// The remux that stands in for a larger encode marks no subtitle track
+/// default, as the encode marks none.
+#[test]
+fn the_larger_output_remux_keeps_the_subtitle_flags() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let srt = dir.path().join("a.srt");
+    std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nhello\n").unwrap();
+    let srt = srt.to_string_lossy().into_owned();
+    let made = dir.path().join("small.mkv");
+    #[rustfmt::skip]
+    make(&made, VIDEO, &[
+        "-i", &srt, "-i", &srt, "-map", "0:v", "-map", "1:a", "-map", "2", "-map", "3",
+        "-c:v", "mpeg4", "-q:v", "31", "-c:a", "aac", "-c:s", "srt",
+        "-disposition:s:0", "0", "-disposition:s:1", "0",
+    ]);
+    // Named .webm so that its stated bitrate is not corrected from the file.
+    let src = dir.path().join("small.webm");
+    std::fs::rename(made, &src).unwrap();
+    let before = subtitle_dispositions(&src);
+    let mut s = settings("replace", dir.path(), 50.0);
+    s.output_container = "mkv".to_string();
+    let (item, log) = run_as(&src, &s, false, Some(1000.0));
+    assert!(log.contains("remuxing"), "{log}");
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(
+        subtitle_dispositions(&dir.path().join("small.mkv")),
+        before,
+        "{log}"
+    );
+}
+
+fn subtitle_dispositions(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "stream_disposition=default,forced"])
+        .args(["-of", "compact=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
 #[test]
 fn attachments_that_the_output_cannot_hold_keep_the_original() {
     if !setup() {
