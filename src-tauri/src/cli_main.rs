@@ -462,12 +462,10 @@ fn sidecar_warning_lines(
         .filter_map(|item| {
             let ext = encoder::resolve_output_ext(
                 &item.full_path,
-                &item.probe.video_codec,
-                item.probe.dovi_profile,
+                &item.probe,
                 &settings,
                 !args.no_hdr,
                 detected_encoders,
-                item.probe.x265_refuses_dovi,
             );
             histv_lib::sidecars::extension_change(std::path::Path::new(&item.full_path), ext)
         })
@@ -490,12 +488,10 @@ fn audio_note_lines(
         .flat_map(|item| {
             let ext = encoder::resolve_output_ext(
                 &item.full_path,
-                &item.probe.video_codec,
-                item.probe.dovi_profile,
+                &item.probe,
                 &settings,
                 !args.no_hdr,
                 detected_encoders,
-                item.probe.x265_refuses_dovi,
             );
             let source_ext = std::path::Path::new(&item.full_path)
                 .extension()
@@ -532,12 +528,10 @@ fn replaced_file_warning_lines(
         .filter_map(|item| {
             let ext = encoder::resolve_output_ext(
                 &item.full_path,
-                &item.probe.video_codec,
-                item.probe.dovi_profile,
+                &item.probe,
                 &settings,
                 !args.no_hdr,
                 detected_encoders,
-                item.probe.x265_refuses_dovi,
             );
             let source = std::path::Path::new(&item.full_path);
             let name = format!("{}.{}", item.base_name, ext);
@@ -731,6 +725,16 @@ fn print_dry_run_plan(
     {
         let caps = histv_lib::dovi_tools::capabilities();
         let ff_caps = encoder::ffmpeg_caps();
+        let settings = decision_settings(args);
+        let refused = |item: &QueueItem| {
+            encoder::x265_refusal_applies(
+                &item.full_path,
+                &item.probe,
+                &settings,
+                !args.no_hdr,
+                detected_encoders,
+            )
+        };
         let dv_items: Vec<(u8, bool, bool)> = probed_items
             .iter()
             .zip(decisions.iter())
@@ -738,7 +742,7 @@ fn print_dry_run_plan(
                 Some((
                     item.probe.dovi_profile?,
                     matches!(d, EncodeDecision::Copy),
-                    item.probe.x265_refuses_dovi,
+                    refused(item),
                 ))
             })
             .collect();
@@ -788,7 +792,7 @@ fn print_dry_run_plan(
                 let dovi = item.probe.dovi_profile.is_some_and(|p| {
                     sdr || encoder::dovi_preflight_issue(
                         p,
-                        &encoder::ffmpeg_caps_for(item.probe.x265_refuses_dovi),
+                        &encoder::ffmpeg_caps_for(refused(item)),
                         caps.can_process_dovi,
                         caps.can_package_dovi_mp4,
                     )
@@ -1250,8 +1254,7 @@ fn dovi_warning_lines(
     use std::collections::BTreeMap;
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     for &(profile, is_copy, x265_refuses) in items {
-        let mut ff_caps = *ff_caps;
-        ff_caps.dovi_x265 &= !x265_refuses;
+        let ff_caps = ff_caps.for_source(x265_refuses);
         let outcome = if let Some(issue) = encoder::dovi_sdr_issue(profile, out, true) {
             // A copy keeps Dolby Vision, so nothing is converted.
             if is_copy {
