@@ -320,23 +320,48 @@ pub fn mp4box_time(time: &str) -> Option<String> {
     Some(format!("{day}/{month}/{year}-{clock}"))
 }
 
+/// ffmpeg's names for file tags, beside those of MP4Box's `-itags`. It reads a
+/// name it does not know as more of the value before.
+const MP4BOX_NAMES: [(&str, &str); 19] = [
+    ("title", "title"),
+    ("artist", "artist"),
+    ("album_artist", "album_artist"),
+    ("album", "album"),
+    ("comment", "comment"),
+    ("composer", "composer"),
+    ("genre", "genre"),
+    ("copyright", "copyright"),
+    ("lyrics", "lyrics"),
+    ("show", "show"),
+    ("episode_id", "episode_id"),
+    ("network", "network"),
+    ("compilation", "compilation"),
+    ("date", "created"),
+    ("grouping", "group"),
+    ("description", "sdesc"),
+    ("synopsis", "ldesc"),
+    ("season_number", "season"),
+    ("episode_sort", "episode"),
+];
+
+/// The same, for the two that are numbers out of a total.
+const MP4BOX_NUMBERS: [(&str, &str); 2] = [("track", "tracknum"), ("disc", "disk")];
+
 /// The file tags of `tags` that MP4Box can write, as its `-itags` file.
 pub fn mp4box_tags(tags: &Tags) -> String {
-    const KNOWN: [&str; 8] = [
-        "title",
-        "artist",
-        "album",
-        "album_artist",
-        "comment",
-        "composer",
-        "genre",
-        "copyright",
-    ];
     tags.file
         .iter()
         .filter_map(|(key, value)| {
-            let key = KNOWN.iter().find(|k| key.eq_ignore_ascii_case(k))?;
-            Some(format!("{key}={}\n", value.replace(['\r', '\n'], " ")))
+            let (_, name) = MP4BOX_NAMES
+                .iter()
+                .chain(&MP4BOX_NUMBERS)
+                .find(|(ours, _)| key.eq_ignore_ascii_case(ours))?;
+            let value = match *name {
+                "compilation" if value == "1" => "yes",
+                "compilation" => "no",
+                _ => value,
+            };
+            Some(format!("{name}={}\n", value.replace(['\r', '\n'], " ")))
         })
         .collect()
 }
