@@ -121,6 +121,8 @@ pub fn write_stub_ffprobe(bin: &std::path::Path) {
     let script = format!(
         r#"#!/bin/sh
 case "$*" in *frame=width,height*STUBSRC*) echo 320,240; exit 0 ;; esac
+case "$*" in *-show_streams*STUBSRC-dvcopy*)
+  echo '{{"streams":[{{"side_data_list":[{{"side_data_type":"DOVI configuration record","dv_profile":8,"dv_bl_signal_compatibility_id":1}}]}}]}}'; exit 0 ;; esac
 case "$*" in *frame=stream_index,channels*STUBSRC*) exit 0 ;; esac
 case "$*" in *compact*STUBSRC*) ;; *) exec "{}" "$@" ;; esac
 echo 'stream|index=0|codec_type=video'

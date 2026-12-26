@@ -115,6 +115,27 @@ fn the_record_of_a_matroska_file_is_read() {
     assert_eq!(record(&src), (Some(8), Some(1)));
 }
 
+/// A copy stays the Matroska it was, with its record. An ffmpeg that cannot
+/// write the record leaves the original.
+#[test]
+fn a_copied_dolby_vision_file_stays_matroska() {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (src, original) = dovi_fixture(dir.path());
+
+    let log = replace(home.path(), &["-b", "50"], &src);
+
+    assert!(!dir.path().join("film.mp4").exists(), "{log}");
+    assert!(!dir.path().join("film.unverified.mp4").exists(), "{log}");
+    assert_eq!(record(&src), (Some(8), Some(1)), "{log}");
+    let kept = std::fs::read(&src).unwrap() == original;
+    assert!(kept || log.contains("Done"), "{log}");
+}
+
 /// A re-encode never replaces the file with one that lacks its Dolby Vision.
 #[test]
 fn an_encode_does_not_drop_dolby_vision() {
