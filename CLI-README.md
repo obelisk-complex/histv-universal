@@ -94,8 +94,8 @@ Unless `--no-hdr` is given, the CLI keeps Dolby Vision and HDR10+ metadata throu
 | Source | Tools needed | Result |
 |--------|-------------|--------|
 | Dolby Vision profile 5 or 8, libx265 | ffmpeg with native Dolby Vision coding (HISTV's own build) | ffmpeg writes the Dolby Vision data. Audio, subtitles and the MKV container are kept. Profile 5 stays profile 5. |
-| Dolby Vision profile 5, 7 or 8, hardware HEVC encoder | MP4Box on PATH | The hardware encoder is kept and the output is MP4. Profile 5 and 7 are written as profile 8.1. |
-| Dolby Vision profile 7, or profile 5 or 8 with an ffmpeg that cannot write Dolby Vision | MP4Box on PATH | Output is MP4. Profile 5 and 7 are written as profile 8.1. |
+| Dolby Vision profile 5, 7 or 8, hardware HEVC encoder | MP4Box on PATH | The hardware encoder is kept and a re-encoded file is written as MP4. Profile 5 and 7 are written as profile 8.1. |
+| Dolby Vision profile 7, or profile 5 or 8 with an ffmpeg that cannot write Dolby Vision | MP4Box on PATH | A re-encoded file is written as MP4. Profile 5 and 7 are written as profile 8.1. |
 | Dolby Vision without the tools above | None | Falls back to the HDR10 base layer. Warning logged. Profile 5 has no HDR10 base layer, so that fallback does not look right. |
 | HDR10+, libx265 | An ffmpeg whose libx265 can write HDR10+ (HISTV's own build can) | libx265 writes the dynamic metadata. |
 | HDR10+, hardware HEVC encoder | None | The metadata is injected after encoding. |
@@ -110,6 +110,8 @@ A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata n
 Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output or a missing track, the original is kept, the file is shown as `Original kept`, and it counts as failed.
 
 `--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
+
+A Dolby Vision file that only needs copying goes in the `--container` asked for, without MP4Box. The CLI checks that the copy still has its Dolby Vision record. If your ffmpeg cannot write the record into that container (ffmpeg 4.4 writes none into MKV), the file is left as it is and shown as "Not converted".
 
 On Linux, a VAAPI encoder is replaced by libx265 for Dolby Vision. See the [main README](README.md#dolby-vision-and-hdr10) for the full routing table.
 

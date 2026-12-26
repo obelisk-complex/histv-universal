@@ -1254,12 +1254,12 @@ fn dovi_warning_lines(
     use std::collections::BTreeMap;
     let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
     for &(profile, is_copy, x265_refuses) in items {
+        // A copy keeps Dolby Vision, so nothing is converted.
+        if is_copy {
+            continue;
+        }
         let ff_caps = ff_caps.for_source(x265_refuses);
         let outcome = if let Some(issue) = encoder::dovi_sdr_issue(profile, out, true) {
-            // A copy keeps Dolby Vision, so nothing is converted.
-            if is_copy {
-                continue;
-            }
             format!("will be converted to SDR ({issue})")
         } else if let Some((reason, _)) =
             encoder::dovi_preflight_issue(profile, &ff_caps, rust_dovi, mp4box_dvp)

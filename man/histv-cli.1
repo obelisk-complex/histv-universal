@@ -64,6 +64,13 @@ shown as
 and
 .B \-\-delete\-source
 does not delete its source.
+.PP
+A Dolby Vision file that only needs copying goes in the
+.B \-\-container
+asked for, without MP4Box.
+If ffmpeg cannot write the Dolby Vision record into that container (ffmpeg 4.4
+writes none into MKV), the file is left as it is and shown as
+.BR "Not converted" .
 .SS Per\-file decision
 Bitrates are compared with the target set by
 .BR \-\-bitrate .
@@ -262,7 +269,7 @@ See
 .BR auto " (default), " mkv " or " mp4 .
 .B auto
 gives MP4 for .mp4 and .m4v sources and MKV for all others.
-Dolby Vision packaged by MP4Box is always MP4.
+A Dolby Vision file re\-encoded and packaged by MP4Box is always MP4.
 MP4 keeps text subtitles only.
 .TP
 .BI \-\-overwrite " policy"

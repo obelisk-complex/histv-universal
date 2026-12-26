@@ -213,15 +213,17 @@ When "Preserve HDR" is ticked, the app detects Dolby Vision and HDR10+ content a
 
 | Source | Encoder | Tools needed | Result |
 |--------|---------|--------------|--------|
-| Dolby Vision profile 5 or 8 | libx265 (software HEVC) | An ffmpeg with native Dolby Vision coding (HISTV's own build has it) | ffmpeg writes the Dolby Vision data itself. Audio, subtitles and the MKV container are kept. Profile 5 stays profile 5. HDR10+ is kept too if the source has both. A profile 8.1 source with no mastering display metadata takes the MP4Box route below instead when it is re-encoded, as libx265 refuses it, so its output is MP4; a stream copy keeps its container. |
+| Dolby Vision profile 5 or 8 | libx265 (software HEVC) | An ffmpeg with native Dolby Vision coding (HISTV's own build has it) | ffmpeg writes the Dolby Vision data itself. Audio, subtitles and the MKV container are kept. Profile 5 stays profile 5. HDR10+ is kept too if the source has both. A profile 8.1 source with no mastering display metadata takes the MP4Box route below instead when it is re-encoded, as libx265 refuses it, so its output is MP4. |
 | Dolby Vision profile 8 or 10, AV1 output | libsvtav1 | Native Dolby Vision coding in ffmpeg | Same as above, in AV1, except that HDR10+ is not kept (HISTV keeps HDR10+ in HEVC output only). |
-| Dolby Vision profile 5, 7 or 8 | A hardware HEVC encoder | MP4Box | The hardware encoder is kept and the output is MP4. Profile 5 and 7 are written as profile 8.1. HDR10+ is not kept. Without MP4Box, profile 5 and 8 switch to libx265 as above. |
-| Dolby Vision profile 7, or profile 5 or 8 with an ffmpeg that lacks native coding | Any | MP4Box | Output is MP4. Profile 5 and 7 are written as profile 8.1. Without MP4Box, profile 7 and 8 fall back to their base layer (HDR10 for the usual 7.6 and 8.1). Profile 5 has no HDR10 base layer, so its fallback does not look right (see below). |
+| Dolby Vision profile 5, 7 or 8 | A hardware HEVC encoder | MP4Box | The hardware encoder is kept and a re-encoded file is written as MP4. Profile 5 and 7 are written as profile 8.1. HDR10+ is not kept. Without MP4Box, profile 5 and 8 switch to libx265 as above. |
+| Dolby Vision profile 7, or profile 5 or 8 with an ffmpeg that lacks native coding | Any | MP4Box | A re-encoded file is written as MP4. Profile 5 and 7 are written as profile 8.1. Without MP4Box, profile 7 and 8 fall back to their base layer (HDR10 for the usual 7.6 and 8.1). Profile 5 has no HDR10 base layer, so its fallback does not look right (see below). |
 | HDR10+ | libx265 | An ffmpeg whose libx265 can write HDR10+ (HISTV's own build can) | libx265 writes the dynamic metadata when it is HDR10+ profile A or B. Other HDR10+ metadata leaves static HDR10, and the log says why. |
 | HDR10+ | A hardware HEVC encoder | None | The metadata is injected after encoding, and B-frames are turned off for that encode. |
 | HDR10+ | `hevc_vaapi` with ffmpeg older than 7 | None | Static HDR10 only: that ffmpeg's demuxer mis-orders the stream's parameter sets. |
 | HDR10+ | H.264 or AV1 output | None | Static HDR10 only: HDR10+ is kept in HEVC output only. |
 | HDR10 / HLG | Any | None | Preserved as-is. |
+
+A Dolby Vision file that only needs copying goes in the container you chose, without MP4Box. The app checks that the copy still has its Dolby Vision record. If your ffmpeg cannot write the record into that container (ffmpeg 4.4 writes none into MKV), the file is left as it is and shown as "Not converted".
 
 On Linux, a VAAPI encoder is replaced by libx265 for Dolby Vision because AMD 10-bit VAAPI HEVC produced visible artefacts. Setting `HISTV_ALLOW_VAAPI_DV=1` keeps VAAPI for testing the MP4Box route.
 

@@ -867,6 +867,11 @@ pub fn x265_refusal_applies(
         DoviRoute::RpuPipeline => "hevc",
         DoviRoute::Hdr10 => &resolved.source_family,
     };
+    !copies_video(probe, family, settings)
+}
+
+/// Whether the video is stream-copied when written as `family`.
+fn copies_video(probe: &crate::probe::ProbeResult, family: &str, settings: &BatchSettings) -> bool {
     let decision = decide_encode_strategy(
         probe.video_bitrate_mbps,
         settings.threshold,
@@ -880,7 +885,7 @@ pub fn x265_refusal_applies(
         },
         settings.peak_multiplier,
     );
-    !matches!(decision, EncodeDecision::Copy)
+    matches!(decision, EncodeDecision::Copy)
 }
 
 /// MP4Box 2.2.1 gives two pictures one time when a raw x265 stream uses
@@ -2015,10 +2020,10 @@ pub fn resolve_container(
 }
 
 /// Resolve the final output container extension for a file, applying the exact
-/// rules `encode_single_file` uses: the Dolby Vision RPU pipeline (MP4Box)
-/// and compatibility mode both force MP4, otherwise the container is derived
-/// from the configured setting / source extension. Native DV coding keeps the
-/// configured container. Centralised so the encode path and every
+/// rules `encode_single_file` uses: a re-encode through the Dolby Vision RPU
+/// pipeline (MP4Box) and compatibility mode both force MP4, otherwise the
+/// container is derived from the configured setting / source extension. A
+/// stream copy and native DV coding keep the configured container. Centralised so the encode path and every
 /// remote-staging back-copy path resolve the extension identically and cannot
 /// drift apart (the back-copy must look for the file the encode actually wrote).
 pub fn resolve_output_ext(
@@ -2039,6 +2044,8 @@ pub fn resolve_output_ext(
         source_path,
         &probe.video_codec,
         probe.dovi_profile,
+        // The RPU pipeline writes HEVC, so that is what a copy is judged as.
+        copies_video(probe, "hevc", settings),
         settings,
         preserve_hdr,
         detected_encoders,
@@ -2054,6 +2061,7 @@ fn resolve_output_ext_with(
     source_path: &str,
     source_video_codec: &str,
     dovi_profile: Option<u8>,
+    stream_copy: bool,
     settings: &BatchSettings,
     preserve_hdr: bool,
     detected_encoders: &[EncoderInfo],
@@ -2064,7 +2072,7 @@ fn resolve_output_ext_with(
     if settings.compatibility_mode {
         return "mp4";
     }
-    if let Some(profile) = dovi_profile {
+    if let Some(profile) = dovi_profile.filter(|_| !stream_copy) {
         let ext = std::path::Path::new(source_path)
             .extension()
             .map(|e| e.to_string_lossy().to_lowercase())
@@ -2712,6 +2720,25 @@ fn refuse_replace(
     sink.queue_item_updated(idx, "NotConverted");
 }
 
+/// Leave a Dolby Vision file as it is because a copy of it would not do.
+fn refuse_copy(
+    idx: usize,
+    queue: &mut [QueueItem],
+    why: &str,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) {
+    let msg = format!(
+        "  WARNING: {}: Not converted, original kept: {why}",
+        queue[idx].file_name
+    );
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::NotConverted;
+    sink.queue_item_updated(idx, "NotConverted");
+}
+
 /// Result of encoding a single file, returned by `encode_single_file`.
 /// The caller accumulates counters and decides whether to break the outer loop.
 enum EncodeFileResult {
@@ -3043,6 +3070,22 @@ async fn handle_post_encode(
             sink.log(&msg);
             write_log(log_writer, &msg);
         }
+        // The MP4 was for the encode. A copy of a Dolby Vision file goes in
+        // the container asked for, or the file is left as it is.
+        let dovi_moved = queue[idx].probe.dovi_profile.is_some()
+            && ext != resolve_container(item_full_path, &settings.output_container, false);
+        if larger && !keep_for_compat && dovi_moved {
+            let _ = std::fs::remove_file(temp_output_file);
+            refuse_copy(
+                idx,
+                queue,
+                "the encode was larger than the source, and only an encode needs MP4 for Dolby Vision",
+                log_writer,
+                write_log,
+                sink,
+            );
+            return false;
+        }
         if larger && !keep_for_compat {
             sink.log(&format!(
                 "  WARNING: Output ({:.1}MB) larger than source ({:.1}MB) - remuxing source instead",
@@ -3079,6 +3122,10 @@ async fn handle_post_encode(
                 // Keep the source's DV configuration record (movenc drops it otherwise).
                 remux_args.extend(["-strict".into(), "unofficial".into()]);
             }
+            remux_args.extend(mkv_dovi_tag_args(
+                output_str,
+                queue[idx].probe.dovi_profile.is_some() && queue[idx].probe.video_codec == "hevc",
+            ));
             remux_args.push(output_str.into());
 
             let remux_refs: Vec<&str> = remux_args.iter().map(|s| s.as_str()).collect();
@@ -3231,6 +3278,19 @@ async fn handle_post_encode(
                 let _ = std::fs::remove_file(temp_output_file);
                 queue[idx].status = QueueItemStatus::Failed;
                 sink.queue_item_updated(idx, "Failed");
+                return false;
+            }
+        }
+
+        if let Some(profile) = queue[idx].probe.dovi_profile.filter(|_| copied) {
+            let record = (Some(profile), queue[idx].probe.dovi_bl_compat_id);
+            if crate::probe::dovi_record_of(temp_output_file).await != record {
+                let _ = std::fs::remove_file(temp_output_file);
+                let why = format!(
+                    "the copy would lose its Dolby Vision record, which this ffmpeg did not write into {}",
+                    ext.to_uppercase()
+                );
+                refuse_copy(idx, queue, &why, log_writer, write_log, sink);
                 return false;
             }
         }
@@ -3690,14 +3750,6 @@ async fn encode_single_file(
                 }
             }
         }
-        Some(DoviRoute::Hdr10) if preserve_hdr && !settings.compatibility_mode => {
-            sink.log(&dovi_hdr10_log_line(
-                item_dovi_profile.unwrap_or_default(),
-                &route_caps,
-                caps.can_process_dovi,
-                caps.can_package_dovi_mp4,
-            ));
-        }
         _ => {}
     }
     if x265_refuses_dovi && keeps_dovi && ffmpeg_caps().dovi_x265 && is_dovi_rpu_pipeline {
@@ -4054,6 +4106,19 @@ async fn encode_single_file(
     // expensive (demux + full bitstream parse) so we skip it for copies
     // where the original bitstream (and its DV/HDR10+ data) is preserved.
     let is_copy = matches!(decision, EncodeDecision::Copy);
+
+    if !is_copy
+        && preserve_hdr
+        && !settings.compatibility_mode
+        && dovi_route_kind == Some(DoviRoute::Hdr10)
+    {
+        sink.log(&dovi_hdr10_log_line(
+            item_dovi_profile.unwrap_or_default(),
+            &route_caps,
+            caps.can_process_dovi,
+            caps.can_package_dovi_mp4,
+        ));
+    }
 
     // Metadata the chosen route cannot keep at all.
     let sdr = !preserve_hdr || settings.compatibility_mode;
@@ -4632,6 +4697,9 @@ async fn encode_single_file(
             bsf_has_size: ffmpeg_caps().hevc_metadata_size,
             dovi_in_output,
             dovi_p5: dovi_in_output && item_dovi_profile == Some(5),
+            dovi_hevc_copy: is_copy_decision
+                && item_dovi_profile.is_some()
+                && item_video_codec == "hevc",
             keep_source_tag: is_copy_decision
                 && matches!(source_ext.as_str(), "mp4" | "m4v" | "mov"),
             legacy_vsync: ffmpeg_caps().no_fps_mode,
@@ -4942,6 +5010,7 @@ async fn encode_single_file(
                     // Never native DV here: native routes are software already.
                     dovi_in_output: false,
                     dovi_p5: false,
+                    dovi_hevc_copy: false,
                     keep_source_tag: false,
                     legacy_vsync: ffmpeg_caps().no_fps_mode,
                     input_video_bsf: None,
@@ -6632,6 +6701,8 @@ struct FfmpegAssemblyParts<'a> {
     dovi_in_output: bool,
     /// Dolby Vision profile 5 kept in MP4: sample entry `dvh1`, not `hvc1`.
     dovi_p5: bool,
+    /// A copy of a Dolby Vision HEVC stream (`mkv_dovi_tag_args`).
+    dovi_hevc_copy: bool,
     /// Stream copy from an MP4/MOV source: keep the source's sample entry.
     /// Forcing `hvc1` onto a copied `hev1` stream (parameter sets in-band)
     /// writes a file ffmpeg itself cannot open.
@@ -6663,6 +6734,16 @@ struct ColourMetadata {
 fn vaapi_decodes(codec: &str, pix_fmt: &str) -> bool {
     !crate::probe::is_high_bit_depth(pix_fmt)
         || (matches!(codec, "hevc" | "vp9" | "av1") && pix_fmt == "yuv420p10le")
+}
+
+/// Matroska refuses the `dvh1` and `dvhe` tags a Dolby Vision stream copied
+/// from MP4 brings with it, and stores no tag itself.
+fn mkv_dovi_tag_args(output_path: &str, dovi_hevc_copy: bool) -> Vec<String> {
+    if dovi_hevc_copy && output_path.ends_with(".mkv") {
+        vec!["-tag:v".into(), "hvc1".into()]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Assemble the full ffmpeg argument list from its component parts.
@@ -6854,6 +6935,8 @@ fn assemble_ffmpeg_args_for(
             args.extend(vec!["-strict".into(), "unofficial".into()]);
         }
     }
+
+    args.extend(mkv_dovi_tag_args(parts.output_path, parts.dovi_hevc_copy));
 
     // Colour metadata must come before the output path. Only set for
     // VAAPI hwaccel decode, which does not propagate colour
@@ -8787,6 +8870,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -8818,6 +8902,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -8850,6 +8935,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -8881,6 +8967,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -8920,6 +9007,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -8955,6 +9043,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -8995,6 +9084,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -9888,6 +9978,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -9936,6 +10027,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -9985,6 +10077,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10033,6 +10126,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10078,6 +10172,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10123,6 +10218,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10158,6 +10254,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10199,6 +10296,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10250,6 +10348,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10303,6 +10402,7 @@ mod tests {
             bsf_has_size: true,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10373,6 +10473,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10416,6 +10517,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10463,6 +10565,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10514,6 +10617,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10562,6 +10666,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10611,6 +10716,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10646,6 +10752,7 @@ mod tests {
             bsf_has_size: true,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -10733,6 +10840,7 @@ mod tests {
             bsf_has_size: false,
             dovi_in_output: false,
             dovi_p5: false,
+            dovi_hevc_copy: false,
             keep_source_tag: false,
             legacy_vsync: false,
             input_video_bsf: None,
@@ -11909,6 +12017,7 @@ mod tests {
             "/v/p81.mkv",
             "hevc",
             Some(8),
+            false,
             &dv_settings("auto"),
             true,
             &[],
@@ -11921,6 +12030,7 @@ mod tests {
             "/v/p81.mp4",
             "hevc",
             Some(8),
+            false,
             &dv_settings("mkv"),
             true,
             &[],
@@ -11931,6 +12041,37 @@ mod tests {
         assert_eq!(forced, "mkv");
     }
 
+    /// MP4Box is only needed to encode; a copy stays where it was asked for.
+    #[test]
+    fn resolve_output_ext_copy_keeps_the_container_asked_for() {
+        for (source, setting, want) in [
+            ("/v/a.mkv", "auto", "mkv"),
+            ("/v/a.mp4", "mkv", "mkv"),
+            ("/v/a.mkv", "mp4", "mp4"),
+        ] {
+            let ext = resolve_output_ext_with(
+                source,
+                "hevc",
+                Some(7),
+                true,
+                &dv_settings(setting),
+                true,
+                &[],
+                &CAPS_ALL,
+                true,
+                false,
+            );
+            assert_eq!(ext, want, "{source} {setting}");
+        }
+    }
+
+    #[test]
+    fn matroska_copies_of_dolby_vision_drop_the_mp4_tag() {
+        assert_eq!(mkv_dovi_tag_args("a.mkv", true), ["-tag:v", "hvc1"]);
+        assert!(mkv_dovi_tag_args("a.mp4", true).is_empty());
+        assert!(mkv_dovi_tag_args("a.mkv", false).is_empty());
+    }
+
     #[test]
     fn resolve_output_ext_rpu_pipeline_forces_mp4() {
         // Profile 7 always uses the pipeline; so does any profile without native coding.
@@ -11939,6 +12080,7 @@ mod tests {
                 "/v/a.mkv",
                 "hevc",
                 Some(profile),
+                false,
                 &dv_settings("mkv"),
                 true,
                 &[],
@@ -11953,6 +12095,7 @@ mod tests {
             "/v/a.mkv",
             "hevc",
             Some(7),
+            false,
             &dv_settings("mkv"),
             true,
             &[],
@@ -11974,6 +12117,7 @@ mod tests {
             "/v/p81.mkv",
             "hevc",
             Some(8),
+            false,
             &dv_settings("mkv"),
             true,
             &hw,
@@ -11987,6 +12131,7 @@ mod tests {
             "/v/p81.mkv",
             "hevc",
             Some(8),
+            false,
             &dv_settings("mkv"),
             true,
             &hw,
@@ -12010,6 +12155,7 @@ mod tests {
             "/v/p81.mkv",
             "hevc",
             Some(8),
+            false,
             &dv_settings("mkv"),
             true,
             &vaapi,
@@ -12031,6 +12177,7 @@ mod tests {
             "/v/p81.mkv",
             "hevc",
             Some(8),
+            false,
             &dv_settings("mkv"),
             true,
             &vaapi,
@@ -12493,6 +12640,7 @@ mod tests {
             codec_family: "hevc",
             dovi_in_output: in_out,
             dovi_p5: p5,
+            dovi_hevc_copy: false,
             ..Default::default()
         }
     }

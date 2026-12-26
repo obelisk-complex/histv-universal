@@ -114,6 +114,7 @@ for a in "$@"; do
     *dhdr10-info=*)
       a=$(sed -E 's/dhdr10-info=[^:]*/log-level=error/' <<<"$a")
       case "$*" in *NATIVESHORT*) short=(-frames:v 40) ;; esac ;;
+    -strict) case "$*" in *DROPDV*) skip=1; continue ;; esac ;;
   esac
   args+=("$a")
 done
@@ -534,6 +535,12 @@ struct Clip {
     threshold: f64,
     /// The source is given what `dress` adds (Matroska only).
     dressed: bool,
+    /// The source carries a Dolby Vision configuration record of this
+    /// profile (MP4Box `dvp`), written into the clip's own container.
+    dvp: Option<&'static str>,
+    /// Instead of the encoder the name and `Meta` pick.
+    encoder: Option<&'static str>,
+    output_container: &'static str,
 }
 
 impl Default for Clip {
@@ -542,6 +549,9 @@ impl Default for Clip {
             frames: FRAMES,
             threshold: 0.2,
             dressed: false,
+            dvp: None,
+            encoder: None,
+            output_container: "auto",
         }
     }
 }
@@ -555,7 +565,9 @@ fn run_clip(
     clip: Clip,
 ) -> Job {
     setup();
-    let encoder = if name.starts_with("NATIVE") {
+    let encoder = if let Some(forced) = clip.encoder {
+        forced
+    } else if name.starts_with("NATIVE") {
         "libx265"
     } else if matches!(meta, Meta::Hdr10Plus) {
         "hevc_nvenc"
@@ -565,6 +577,9 @@ fn run_clip(
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join(format!("{name}.{ext}"));
     source_clip_of(clip.frames, &source, meta, audio, seconds);
+    if let Some(dvp) = clip.dvp {
+        add_dovi_record(&source, dvp);
+    }
     if clip.dressed {
         dress(&source);
     }
@@ -598,8 +613,14 @@ fn run_clip(
                 })
                 .collect(),
             duration_secs: seconds(clip.frames).max(2.0),
-            dovi_profile: matches!(meta, Meta::Dovi).then_some(8),
-            dovi_bl_compat_id: matches!(meta, Meta::Dovi).then_some(1),
+            dovi_profile: matches!(meta, Meta::Dovi).then_some(match clip.dvp {
+                Some("5") => 5,
+                _ => 8,
+            }),
+            dovi_bl_compat_id: matches!(meta, Meta::Dovi).then_some(match clip.dvp {
+                Some("5") => 0,
+                _ => 1,
+            }),
             has_hdr10plus: matches!(meta, Meta::Hdr10Plus),
             hdr10plus_profile: "A".into(),
             video_rotation: 0,
@@ -634,7 +655,7 @@ fn run_clip(
         codec_family: "hevc".into(),
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
-        output_container: "auto".to_string(),
+        output_container: clip.output_container.to_string(),
     };
     let sink = Sink::default();
     let mut queue = vec![item];
@@ -1136,6 +1157,7 @@ fn copied_dolby_vision_that_x265_would_refuse_keeps_its_container() {
     let clip = Clip {
         threshold: 50.0,
         dressed: true,
+        dvp: Some("8.1"),
         ..Clip::default()
     };
     let job = run_clip("clip", Meta::Dovi, "mkv", "aac", &constant, clip);
@@ -1191,4 +1213,189 @@ fn dolby_vision_keeps_chapters_track_names_and_flags() {
     assert_eq!(tracks(&output), tracks(&job.original), "{}", job.log());
     assert_eq!(names(&output), names(&job.original), "{}", job.log());
     assert_eq!(title(&output), title(&job.original), "{}", job.log());
+}
+
+/// Give `clip` a Dolby Vision configuration record, keeping its container.
+fn add_dovi_record(clip: &Path, dvp: &str) {
+    let raw = clip.with_file_name("record.h265");
+    ffmpeg(&["-i", text(clip), "-c:v", "copy", "-an", text(&raw)]);
+    let boxed = clip.with_file_name("record.mp4");
+    output_of(
+        "MP4Box",
+        &[
+            "-add",
+            &format!("{}:dvp={dvp}:fps=25", text(&raw)),
+            "-new",
+            text(&boxed),
+        ],
+    );
+    let joined = clip.with_file_name(format!(
+        "joined.{}",
+        clip.extension().unwrap().to_string_lossy()
+    ));
+    ffmpeg(&[
+        "-i",
+        text(&boxed),
+        "-i",
+        text(clip),
+        "-map",
+        "0:v:0",
+        "-map",
+        "1:a",
+        "-c",
+        "copy",
+        "-strict",
+        "unofficial",
+        text(&joined),
+    ]);
+    std::fs::rename(&joined, clip).unwrap();
+    std::fs::remove_file(&raw).unwrap();
+    std::fs::remove_file(&boxed).unwrap();
+}
+
+/// The profile and compatibility id of the file's Dolby Vision record.
+fn dovi_record(video: &Path) -> (Option<u8>, Option<u8>) {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(histv_lib::probe::dovi_record_of(video))
+}
+
+/// A Dolby Vision file at its target bitrate, under an encoder that would
+/// take the MP4 route if it had to be re-encoded.
+fn copied_dovi(name: &str, ext: &str, dvp: &'static str, container: &'static str) -> Job {
+    let clip = Clip {
+        threshold: 50.0,
+        dvp: Some(dvp),
+        encoder: Some("hevc_nvenc"),
+        output_container: container,
+        ..Clip::default()
+    };
+    run_clip(name, Meta::Dovi, ext, "aac", &constant, clip)
+}
+
+/// The job wrote `output` as a copy that keeps the record and every RPU, or,
+/// where this ffmpeg cannot write the record there, left the source alone.
+fn assert_copied_or_untouched(job: &Job, output: &Path) {
+    let want = dovi_record(&job.original);
+    assert!(want.0.is_some(), "source has no record");
+    if job.item.status == QueueItemStatus::NotConverted {
+        // ffmpeg 4.4 reads and writes no record in Matroska.
+        assert!(ffmpeg_caps().no_fps_mode, "{}", job.log());
+        assert_untouched(job);
+        return;
+    }
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{}", job.log());
+    assert_eq!(dovi_record(output), want, "{}", job.log());
+    assert_eq!(
+        stream_metadata(output, Meta::Dovi),
+        stream_metadata(&job.original, Meta::Dovi)
+    );
+    assert!(!job.log().contains("requires MP4"), "{}", job.log());
+    assert!(!job.log().contains("output is HDR10"), "{}", job.log());
+}
+
+fn assert_untouched(job: &Job) {
+    assert_eq!(
+        std::fs::read(&job.source).unwrap(),
+        std::fs::read(&job.original).unwrap(),
+        "{}",
+        job.log()
+    );
+    let left: Vec<_> = std::fs::read_dir(job.source.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| {
+            n.to_string_lossy().starts_with("clip") || n.to_string_lossy().starts_with("DROPDV")
+        })
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+}
+
+#[test]
+fn copied_dolby_vision_under_a_hardware_encoder_stays_matroska() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    // ffmpeg 4.4 cannot write the record into the Matroska fixture.
+    if ffmpeg_caps().no_fps_mode {
+        common::skipped("ffmpeg that writes no Matroska Dolby Vision record");
+        return;
+    }
+    let job = copied_dovi("clip", "mkv", "8.1", "auto");
+    assert!(!job.source.with_extension("mp4").exists(), "{}", job.log());
+    assert_copied_or_untouched(&job, &job.source);
+}
+
+#[test]
+fn copied_dolby_vision_takes_the_matroska_container_asked_for() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    for dvp in ["8.1", "5"] {
+        let job = copied_dovi("clip", "mp4", dvp, "mkv");
+        assert!(!job.log().contains("ffmpeg exited"), "{}", job.log());
+        assert_copied_or_untouched(&job, &job.source.with_extension("mkv"));
+    }
+}
+
+#[test]
+fn copy_that_loses_the_dolby_vision_record_leaves_the_file_untouched() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    let job = copied_dovi("DROPDV", "mp4", "8.1", "auto");
+    assert_eq!(
+        job.item.status,
+        QueueItemStatus::NotConverted,
+        "{}",
+        job.log()
+    );
+    assert!(job.log().contains("Dolby Vision record"), "{}", job.log());
+    assert_untouched(&job);
+}
+
+/// ffprobe 4.4 reads no Dolby Vision record from Matroska.
+#[test]
+fn probe_finds_the_dolby_vision_record_of_a_matroska_file() {
+    if !(has_x265() && has_mp4box()) {
+        return;
+    }
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    for (dvp, profile, compat) in [("5", 5, 0), ("8.1", 8, 1), ("8.4", 8, 4)] {
+        // MP4Box writes the record into MP4; the Matroska copy of it is made
+        // by an ffmpeg that can, or is the fixture below.
+        let clip = dir.path().join(format!("p{profile}{compat}.mp4"));
+        source_clip(&clip, Meta::Dovi, "aac", &constant);
+        add_dovi_record(&clip, dvp);
+        let matroska = clip.with_extension("mkv");
+        ffmpeg(&[
+            "-i",
+            text(&clip),
+            "-map",
+            "0",
+            "-c",
+            "copy",
+            "-tag:v",
+            "hvc1",
+            "-strict",
+            "unofficial",
+            text(&matroska),
+        ]);
+        if ffmpeg_caps().no_fps_mode {
+            common::skipped("ffmpeg that writes no Matroska Dolby Vision record");
+            return;
+        }
+        assert_eq!(
+            histv_lib::mkv_tags::dovi_record(&matroska),
+            Some((profile, compat))
+        );
+        let probe = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(probe_file(text(&matroska), &Sink::default()))
+            .unwrap();
+        assert_eq!(probe.dovi_profile, Some(profile));
+        assert_eq!(probe.dovi_bl_compat_id, Some(compat));
+        assert_eq!(histv_lib::mkv_tags::dovi_record(&clip), None);
+    }
 }
