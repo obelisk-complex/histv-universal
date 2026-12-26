@@ -242,22 +242,7 @@ pub async fn inject_hdr10plus(
     sink.log("  HDR10+: Remuxing with injected metadata...");
     let mut remux = ffbin::ffmpeg_command();
     remux
-        .args([
-            "-y",
-            "-i",
-            &injected_hevc.to_string_lossy(),
-            "-i",
-            &encoded_path.to_string_lossy(),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-map",
-            "1:s?",
-            "-c",
-            "copy",
-            &output_path.to_string_lossy(),
-        ])
+        .args(remux_args(&injected_hevc, encoded_path, output_path))
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let remux_output = crate::suspend::helper_output(&mut remux)
@@ -289,6 +274,39 @@ pub async fn inject_hdr10plus(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────
+
+/// ffmpeg arguments that remux the injected raw HEVC with the audio and
+/// subtitle tracks of the encoded file.
+#[cfg(feature = "dovi")]
+fn remux_args(injected: &Path, encoded: &Path, output: &Path) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-y".into(),
+        "-i".into(),
+        injected.into(),
+        "-i".into(),
+        encoded.into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a?".into(),
+        "-map".into(),
+        "1:s?".into(),
+        "-c".into(),
+        "copy".into(),
+    ];
+    let is_mkv = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        // Keep the flags of the encoded file; ffmpeg would mark the first
+        // subtitle track "default" when none is.
+        args.push("-disposition:s:0".into());
+        args.push("+0".into());
+    }
+    args.push(output.into());
+    args
+}
 
 /// Whether every picture is decoded in display order (no B-frame reordering).
 #[cfg(feature = "dovi")]
@@ -397,6 +415,22 @@ pub async fn inject_hdr10plus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ffmpeg would otherwise mark the first subtitle track default.
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn mkv_remux_keeps_the_subtitle_flags() {
+        let args = remux_args(
+            Path::new("injected.h265"),
+            Path::new("encoded.mkv"),
+            Path::new("out.MKV"),
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-disposition:s:0", "+0"]),
+            "{args:?}"
+        );
+        assert_eq!(args.last().unwrap(), "out.MKV", "output path comes last");
+    }
 
     /// Zero bytes in the metadata put emulation prevention into the NAL.
     #[cfg(feature = "dovi")]
