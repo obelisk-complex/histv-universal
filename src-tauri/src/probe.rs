@@ -259,6 +259,45 @@ fn has_hdr10plus_bytes(data: &[u8]) -> bool {
         .any(|(i, &b)| b == HDR10PLUS_T35[0] && data[i..].starts_with(&HDR10PLUS_T35))
 }
 
+/// Profile and base-layer compatibility id of an ffprobe stream object's
+/// Dolby Vision configuration record.
+fn dovi_record(stream: &serde_json::Value) -> (Option<u8>, Option<u8>) {
+    let record = stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|sd| sd["side_data_type"] == "DOVI configuration record");
+    let field = |name: &str| {
+        record
+            .and_then(|r| r[name].as_u64())
+            .and_then(|v| u8::try_from(v).ok())
+    };
+    (field("dv_profile"), field("dv_bl_signal_compatibility_id"))
+}
+
+/// `dovi_record` of the file's first video stream. `(None, None)` when
+/// ffprobe cannot read one.
+pub async fn dovi_record_of(path: &std::path::Path) -> (Option<u8>, Option<u8>) {
+    let output = crate::ffmpeg::ffprobe_command()
+        .args(["-v", "error", "-select_streams", "v:0", "-show_streams"])
+        .args(["-of", "json"])
+        .arg(path)
+        .output()
+        .await;
+    let json: serde_json::Value = output
+        .ok()
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default();
+    match dovi_record(&json["streams"][0]) {
+        (None, _) => matroska_dovi_record(path),
+        record => record,
+    }
+}
+
+fn matroska_dovi_record(path: &std::path::Path) -> (Option<u8>, Option<u8>) {
+    crate::mkv_tags::dovi_record(path).map_or((None, None), |(p, c)| (Some(p), Some(c)))
+}
+
 /// Run ffprobe with the given arguments and return trimmed stdout.
 async fn run_ffprobe(args: &[&str]) -> Result<String, String> {
     let output = ffmpeg::ffprobe_command()
@@ -401,15 +440,9 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 
                 // ── Dolby Vision / HDR10+ side data detection ──
                 if let Some(side_data_list) = s["side_data_list"].as_array() {
+                    (dovi_profile, dovi_bl_compat_id) = dovi_record(s);
                     for sd in side_data_list {
                         let sd_type = sd["side_data_type"].as_str().unwrap_or("");
-                        if sd_type == "DOVI configuration record" {
-                            dovi_profile =
-                                sd["dv_profile"].as_u64().and_then(|v| u8::try_from(v).ok());
-                            dovi_bl_compat_id = sd["dv_bl_signal_compatibility_id"]
-                                .as_u64()
-                                .and_then(|v| u8::try_from(v).ok());
-                        }
                         if sd_type.contains("HDR10+")
                             || sd_type.contains("SMPTE2094-40")
                             || sd_type.contains("HDR Dynamic Metadata")
@@ -648,6 +681,12 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         )
         .await;
         has_hdr10plus = matches!(found, Ok(Some(true)));
+    }
+
+    // ffprobe 4.4 sees no Dolby Vision record in Matroska, and a file taken
+    // for plain HDR would be copied or encoded without it.
+    if dovi_profile.is_none() && matches!(video_codec.as_str(), "hevc" | "av1") {
+        (dovi_profile, dovi_bl_compat_id) = matroska_dovi_record(std::path::Path::new(file_path));
     }
 
     let video_bitrate_mbps = video_bitrate_bps / 1_000_000.0;
