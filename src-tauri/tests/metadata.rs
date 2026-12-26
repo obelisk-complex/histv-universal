@@ -22,10 +22,10 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-/// Run histv-cli in Replace mode on `src` with a private HOME; returns its log.
-fn replace(home: &Path, flags: &[&str], src: &Path) -> String {
+/// Run histv-cli on `src` with a private HOME; returns its log.
+fn cli(home: &Path, mode: &str, flags: &[&str], src: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
-        .args(["--output-mode", "replace", "--overwrite", "yes"])
+        .args(["--output-mode", mode, "--overwrite", "yes"])
         .args(flags)
         .arg(src)
         .env("HOME", home)
@@ -80,8 +80,13 @@ const TAGS: &str = ";FFMETADATA1\ntitle=The Film\nartist=A Director\ncomment=my 
 /// `video` with a title and language on every track, and file tags; `custom`
 /// is a tag no MP4 tool has a standard place for.
 fn tagged(dir: &Path, video: &Path, name: &str, custom: &str, audio: u32) -> PathBuf {
+    with_metadata(dir, video, name, &format!("{TAGS}{custom}"), audio)
+}
+
+/// As `tagged`, with these file tags and no others.
+fn with_metadata(dir: &Path, video: &Path, name: &str, file_tags: &str, audio: u32) -> PathBuf {
     let metadata = dir.join("tags.txt");
-    std::fs::write(&metadata, format!("{TAGS}{custom}")).unwrap();
+    std::fs::write(&metadata, file_tags).unwrap();
     let out = dir.join(name);
     #[rustfmt::skip]
     let mut args = vec![
@@ -189,7 +194,7 @@ impl Case {
     fn converts(&self, src: &Path, flags: &[&str], container: &str) {
         let before = tags(src);
         let original = std::fs::read(src).unwrap();
-        let log = replace(self.home.path(), flags, src);
+        let log = cli(self.home.path(), "replace", flags, src);
         let out = src.with_extension(container);
         assert!(out.exists(), "{log}");
         assert!(std::fs::read(&out).ok() != Some(original), "{log}");
@@ -204,10 +209,75 @@ impl Case {
     /// Replace `src`: it must be left as it was.
     fn keeps(&self, src: &Path, flags: &[&str]) {
         let original = std::fs::read(src).unwrap();
-        let log = replace(self.home.path(), flags, src);
+        let log = cli(self.home.path(), "replace", flags, src);
         assert!(std::fs::read(src).unwrap() == original, "{log}");
         assert!(log.contains("the output loses the"), "{log}");
     }
+}
+
+/// The names of the atoms in an MP4's iTunes list, which is what players read.
+fn ilst(video: &Path) -> Vec<String> {
+    fn walk(data: &[u8], path: &[&[u8]], found: &mut Vec<String>) {
+        let mut at = 0;
+        while at + 8 <= data.len() {
+            let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            let (header, size) = match size {
+                1 => (
+                    16,
+                    u64::from_be_bytes(data[at + 8..at + 16].try_into().unwrap()) as usize,
+                ),
+                0 => (8, data.len() - at),
+                size => (8, size),
+            };
+            assert!(size >= header && at + size <= data.len(), "broken MP4");
+            let kind = &data[at + 4..at + 8];
+            let body = &data[at + header..at + size];
+            match path.split_first() {
+                None => found.push(kind.iter().map(|&b| b as char).collect()),
+                // "meta" has a version ahead of its boxes.
+                Some((&first, rest)) if first == kind => {
+                    walk(&body[if kind == b"meta" { 4 } else { 0 }..], rest, found)
+                }
+                _ => {}
+            }
+            at += size;
+        }
+    }
+    let mut found = Vec::new();
+    walk(
+        &std::fs::read(video).unwrap(),
+        &[b"moov", b"udta", b"meta", b"ilst"],
+        &mut found,
+    );
+    found
+}
+
+/// Convert into an output folder, which checks nothing; returns the MP4.
+fn into_folder(c: &Case, flags: &[&str], src: &Path) -> PathBuf {
+    let out = c.dir.path().join("out");
+    let mut flags = flags.to_vec();
+    flags.extend(["--output", text(&out)]);
+    let log = cli(c.home.path(), "folder", &flags, src);
+    let video = out.join(src.with_extension("mp4").file_name().unwrap());
+    assert!(video.exists(), "{log}");
+    video
+}
+
+fn with_cover(dir: &Path, video: &Path) -> PathBuf {
+    let cover = dir.join("cover.jpg");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1",
+        text(&cover),
+    ]);
+    let out = dir.join("film.mkv");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-i", text(video), "-map", "0", "-c", "copy",
+        "-attach", text(&cover), "-metadata:s:t:0", "mimetype=image/jpeg",
+        "-metadata:s:t:0", "filename=cover.jpg", text(&out),
+    ]);
+    out
 }
 
 const ENCODE: &[&str] = &["-b", "0.001", "-e", "libx265"];
@@ -222,19 +292,62 @@ fn hdr10plus_reinjection_keeps_the_tags_in_matroska() {
     c.converts(&src, ENCODE, "mkv");
 }
 
-/// MP4 has no place of its own for a custom tag or a track's title.
+/// MP4 has no place of its own for a track's title.
 #[test]
-fn an_mp4_output_keeps_custom_tags_and_track_names() {
+fn an_mp4_output_keeps_tags_and_track_names() {
     let Some(c) = case() else { return };
-    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", IMDB, 2);
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", "", 2);
     c.converts(&src, TO_MP4, "mp4");
 }
 
 #[test]
-fn a_copy_into_mp4_keeps_custom_tags_and_track_names() {
+fn a_copy_into_mp4_keeps_tags_and_track_names() {
     let Some(c) = case() else { return };
-    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", IMDB, 2);
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", "", 2);
     c.converts(&src, &["-b", "900", "--container", "mp4"], "mp4");
+}
+
+#[test]
+fn custom_tags_alone_are_written_to_mp4() {
+    let Some(c) = case() else { return };
+    let video = sdr(c.dir.path());
+    let src = with_metadata(
+        c.dir.path(),
+        &video,
+        "film.mkv",
+        ";FFMETADATA1\nIMDB=tt000\n",
+        1,
+    );
+    c.converts(&src, TO_MP4, "mp4");
+}
+
+/// ffmpeg writes a custom tag to MP4 only by moving every tag out of the
+/// atoms players read.
+#[test]
+fn standard_tags_stay_where_players_read_them() {
+    let Some(c) = case() else { return };
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", IMDB, 1);
+    let atoms = ilst(&into_folder(&c, TO_MP4, &src));
+    assert!(atoms.contains(&"\u{a9}nam".into()), "{atoms:?}");
+    assert!(atoms.contains(&"\u{a9}ART".into()), "{atoms:?}");
+    c.keeps(&src, TO_MP4);
+}
+
+#[test]
+fn a_cover_outlives_a_custom_tag() {
+    let Some(c) = case() else { return };
+    let video = sdr(c.dir.path());
+    let video = with_metadata(
+        c.dir.path(),
+        &video,
+        "plain.mkv",
+        ";FFMETADATA1\nIMDB=tt000\n",
+        1,
+    );
+    let src = with_cover(c.dir.path(), &video);
+    let atoms = ilst(&into_folder(&c, TO_MP4, &src));
+    assert!(atoms.contains(&"covr".into()), "{atoms:?}");
+    c.keeps(&src, TO_MP4);
 }
 
 /// The MP4Box route writes standard tags and track names.
@@ -295,7 +408,7 @@ fn rewritten_subtitles_leave_the_other_tracks_their_tags() {
         "1\n00:00:00,100 --> 00:00:00,800\none\n\n2\n00:00:00,400 --> 00:00:00,900\ntwo\n",
     )
     .unwrap();
-    let plain = tagged(c.dir.path(), &sdr(c.dir.path()), "plain.mkv", IMDB, 2);
+    let plain = tagged(c.dir.path(), &sdr(c.dir.path()), "plain.mkv", "", 2);
     let src = c.dir.path().join("film.mkv");
     #[rustfmt::skip]
     run("ffmpeg", &[
