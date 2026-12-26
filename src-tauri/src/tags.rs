@@ -4,7 +4,7 @@
 use std::path::Path;
 
 /// File tags that a muxer writes or that describe the container itself.
-const GENERATED: [&str; 8] = [
+const GENERATED: [&str; 9] = [
     "encoder",
     "major_brand",
     "minor_version",
@@ -13,6 +13,8 @@ const GENERATED: [&str; 8] = [
     "handler_name",
     "vendor_id",
     "timecode",
+    // The recorder's Android release.
+    "com.android.version",
 ];
 
 /// A camera's MP4 holds the time of recording here; elsewhere it is mostly the
@@ -457,7 +459,8 @@ mod tests {
     fn generated_tags_are_not_compared() {
         let source = tags(
             r#"{"format":{"format_name":"matroska,webm","tags":{"ENCODER":"x",
-            "creation_time":"2026-01-01","_STATISTICS_WRITING_APP":"mkvmerge"}},
+            "creation_time":"2026-01-01","_STATISTICS_WRITING_APP":"mkvmerge",
+            "com.android.version":"14"}},
             "streams":[{"codec_type":"audio","tags":{"language":"fre","BPS-eng":"9",
             "handler_name":"SoundHandler"}}]}"#,
         );
