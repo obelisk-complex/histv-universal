@@ -365,11 +365,22 @@ pub async fn inject_and_package(
     // 9=bt2020, 16=smpte2084 (PQ), 9=bt2020nc (non-constant luminance).
     // All DV profiles use BT.2020/PQ colour volume.
     let dv_colour = "nclc,9,16,9";
+    // MP4Box starts a new file, which has none of the source's tags.
+    let tags = crate::tags::read(original_source).await?;
+    let video = tags.of('v').next();
+    let audio = tags.of('a').next();
+    let language = |track: Option<&crate::tags::Track>| {
+        track
+            .map(|t| t.language.clone())
+            .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()))
+            .unwrap_or_else(|| "und".into())
+    };
     let mut mp4box_args: Vec<String> = vec![
         "-add".into(),
         format!(
-            "{}#video:hdlr=vide:lang=und:group=1:dvp={}.{}:colr={}",
+            "{}#video:hdlr=vide:lang={}:group=1:dvp={}.{}:colr={}",
             injected_hevc.display(),
+            language(video),
             dv_profile_num,
             dv_compat,
             dv_colour,
@@ -379,9 +390,27 @@ pub async fn inject_and_package(
     if has_audio && audio_aac.exists() {
         mp4box_args.push("-add".into());
         mp4box_args.push(format!(
-            "{}#audio:hdlr=soun:lang=und:group=2",
-            audio_aac.display()
+            "{}#audio:hdlr=soun:lang={}:group=2",
+            audio_aac.display(),
+            language(audio)
         ));
+    }
+
+    // Track IDs in the new file: the video is 1 and the sound 2.
+    for (id, track) in [(1, video), (2, audio)] {
+        let name = track.map_or("", |t| t.name(tags.mp4));
+        if !name.is_empty() {
+            mp4box_args.extend(["-name".into(), format!("{id}={name}")]);
+        }
+    }
+    if let Some(time) = tags.recorded().and_then(crate::tags::mp4box_time) {
+        mp4box_args.extend(["-time".into(), time]);
+    }
+    let file_tags = crate::tags::mp4box_tags(&tags);
+    if !file_tags.is_empty() {
+        let path = temp_dir.path().join("tags.txt");
+        std::fs::write(&path, file_tags).map_err(|e| format!("Could not keep the tags: {e}"))?;
+        mp4box_args.extend(["-itags".into(), path.to_string_lossy().into_owned()]);
     }
 
     mp4box_args.push("-brand".into());
@@ -396,6 +425,8 @@ pub async fn inject_and_package(
 
     let mut package = crate::dovi_tools::mp4box_command();
     package
+        // "-time" above is read as local time.
+        .env("TZ", "UTC")
         .args(&mp4box_args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
