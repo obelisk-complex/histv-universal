@@ -5,7 +5,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn run(program: &str, args: &[&str]) -> String {
@@ -84,4 +84,54 @@ fn replace_keeps_the_subtitle_flags_in_matroska() {
 
     assert!(std::fs::read(&src).unwrap() != original, "{log}");
     assert_eq!(subtitle_flags(&src), before, "{log}");
+}
+
+// ── Dolby Vision in Matroska ────────────────────────────────────
+
+/// One second of profile 8.1 with DTS sound and a forced subtitle track.
+/// Kept as a file: ffmpeg 4.4 cannot write a Dolby Vision record into
+/// Matroska.
+fn dovi_fixture(dir: &Path) -> (PathBuf, Vec<u8>) {
+    let bytes = include_bytes!("fixtures/dovi81.mkv").to_vec();
+    let src = dir.join("film.mkv");
+    std::fs::write(&src, &bytes).unwrap();
+    (src, bytes)
+}
+
+fn record(video: &Path) -> (Option<u8>, Option<u8>) {
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(histv_lib::probe::dovi_record_of(video))
+}
+
+#[test]
+fn the_record_of_a_matroska_file_is_read() {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, _) = dovi_fixture(dir.path());
+    assert_eq!(record(&src), (Some(8), Some(1)));
+}
+
+/// A re-encode never replaces the file with one that lacks its Dolby Vision.
+#[test]
+fn an_encode_does_not_drop_dolby_vision() {
+    if !common::require_ffmpeg() || !common::has_encoder("libx265") {
+        common::skipped("ffmpeg with libx265 not found");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (src, original) = dovi_fixture(dir.path());
+
+    let log = replace(home.path(), &["-b", "0.05", "-e", "libx265"], &src);
+
+    let mp4 = dir.path().join("film.mp4");
+    if mp4.exists() {
+        assert_eq!(record(&mp4), (Some(8), Some(1)), "{log}");
+    } else if std::fs::read(&src).unwrap() != original {
+        assert_eq!(record(&src), (Some(8), Some(1)), "{log}");
+    }
 }
