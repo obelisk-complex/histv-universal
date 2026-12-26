@@ -3126,6 +3126,7 @@ async fn handle_post_encode(
                 output_str,
                 queue[idx].probe.dovi_profile.is_some() && queue[idx].probe.video_codec == "hevc",
             ));
+            remux_args.extend(tag_args(item_full_path, ext).await);
             remux_args.push(output_str.into());
 
             let remux_refs: Vec<&str> = remux_args.iter().map(|s| s.as_str()).collect();
@@ -4698,7 +4699,13 @@ async fn encode_single_file(
             }
         }
 
-        let ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+        let tag_args = if is_image_source {
+            Vec::new()
+        } else {
+            tag_args(&item_full_path, ext).await
+        };
+
+        let mut ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: &item_full_path,
             output_path: &output_str,
             video_args: &video_arg_refs,
@@ -4725,6 +4732,7 @@ async fn encode_single_file(
             input_video_bsf: dovi_input_bsf(is_dovi_native, is_copy_decision, &item_video_codec),
             subtitle_codecs: &queue[idx].probe.subtitle_codecs,
         });
+        insert_before_output(&mut ffmpeg_args, &tag_args);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
         sink.batch_command(&cmd_line);
@@ -5009,7 +5017,7 @@ async fn encode_single_file(
 
                 // Reuse audio args from the primary encode - inputs haven't changed
                 let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
-                let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                let mut sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
                     input_path: &item_full_path,
                     output_path: &output_str,
                     video_args: &sw_ref,
@@ -5035,6 +5043,7 @@ async fn encode_single_file(
                     input_video_bsf: None,
                     subtitle_codecs: &queue[idx].probe.subtitle_codecs,
                 });
+                insert_before_output(&mut sw_args, &tag_args);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
                 sink.batch_command(&sw_cmd);
@@ -6682,6 +6691,21 @@ mod subtitle_policy_tests {
             "{args:?}"
         );
     }
+}
+
+/// The arguments that carry the tags of `source` into an output of `ext`. A
+/// source whose tags cannot be read gets none, and the completeness check
+/// reads it again.
+async fn tag_args(source: &str, ext: &str) -> Vec<String> {
+    crate::tags::read(std::path::Path::new(source))
+        .await
+        .map(|tags| crate::tags::carry_args(&tags, ext == "mp4"))
+        .unwrap_or_default()
+}
+
+fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
+    let at = args.len().saturating_sub(1);
+    args.splice(at..at, more.iter().cloned());
 }
 
 /// Component parts for assembling an ffmpeg command line.

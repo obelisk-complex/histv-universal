@@ -583,6 +583,25 @@ pub async fn merge_overlaps(
         return Ok(());
     }
 
+    // Mapping one stream's tags by hand stops ffmpeg copying the others'.
+    let tags = crate::tags::read(output).await?;
+    for kind in ['v', 'a', 's'] {
+        for n in 0..tags.of(kind).count() {
+            // The rebuilt text tracks take theirs from the old ones below.
+            if kind != 's' || !cues.get(n).is_some_and(|c| overlap(c)) {
+                settings.extend([
+                    format!("-map_metadata:s:{kind}:{n}").into(),
+                    format!("0:s:{kind}:{n}").into(),
+                ]);
+            }
+        }
+    }
+    settings.extend(
+        crate::tags::carry_args(&tags, true)
+            .into_iter()
+            .map(OsString::from),
+    );
+
     let rebuilt = crate::output_install::scratch_path(output, "mp4");
     let _rebuilt_guard = RemoveOnDrop(Some(rebuilt.clone()));
     let mut cmd = crate::ffmpeg::ffmpeg_command();
@@ -590,8 +609,9 @@ pub async fn merge_overlaps(
         .args(inputs)
         .args(maps)
         .args(["-c", "copy"])
-        .args(settings)
         .args(["-strict", "unofficial", "-movflags", "+faststart"])
+        // After the line above: its "-movflags" gives way to one in here.
+        .args(settings)
         .arg(&rebuilt);
     run(cmd, false, control, |_| {}).await?;
     std::fs::rename(&rebuilt, output).map_err(|e| format!("could not replace the encode: {e}"))

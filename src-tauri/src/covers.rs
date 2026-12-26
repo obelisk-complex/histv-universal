@@ -154,6 +154,14 @@ pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> 
     }
     args.extend(["-c", "copy"].map(OsString::from));
     args.append(&mut settings);
+    if !mkv {
+        let tags = crate::tags::read(output).await?;
+        args.extend(
+            crate::tags::carry_args(&tags, true)
+                .into_iter()
+                .map(OsString::from),
+        );
+    }
 
     let (rebuilt, _rebuilt_guard) = scratch(output, &ext);
     args.push(rebuilt.as_os_str().into());
