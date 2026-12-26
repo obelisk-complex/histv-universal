@@ -1804,6 +1804,7 @@ async fn handle_post_encode(
                 ext,
                 queue[idx].probe.dovi_profile.is_some() && queue[idx].probe.video_codec == "hevc",
             ));
+            remux_args.extend(tag_args(item_full_path, ext).await);
             remux_args.push(output_str.into());
             if ext == "mp4" {
                 if let Ok(pictures) = crate::subtitles::picture_tracks(
@@ -3171,6 +3172,12 @@ async fn encode_single_file(
             write_log(log_writer, &msg);
         }
 
+        let tag_args = if is_image_source {
+            Vec::new()
+        } else {
+            tag_args(&item_full_path, ext).await
+        };
+
         let mut ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: &item_full_path,
             output_path: &output_str,
@@ -3198,6 +3205,7 @@ async fn encode_single_file(
             }
         }
         crate::subtitles::leave_out(&mut ffmpeg_args, &picture_subtitles);
+        insert_before_output(&mut ffmpeg_args, &tag_args);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
         sink.batch_command(&cmd_line);
@@ -3456,6 +3464,7 @@ async fn encode_single_file(
                     software_decode: false,
                 });
                 crate::subtitles::leave_out(&mut sw_args, &picture_subtitles);
+                insert_before_output(&mut sw_args, &tag_args);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
                 sink.batch_command(&sw_cmd);
@@ -4724,6 +4733,21 @@ pub async fn probe_crf_viability(
     } else {
         None
     }
+}
+
+/// The arguments that carry the tags of `source` into an output of `ext`. A
+/// source whose tags cannot be read gets none, and the completeness check
+/// reads it again.
+async fn tag_args(source: &str, ext: &str) -> Vec<String> {
+    crate::tags::read(std::path::Path::new(source))
+        .await
+        .map(|tags| crate::tags::carry_args(&tags, ext == "mp4"))
+        .unwrap_or_default()
+}
+
+fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
+    let at = args.len().saturating_sub(1);
+    args.splice(at..at, more.iter().cloned());
 }
 
 /// Component parts for assembling an ffmpeg command line.
