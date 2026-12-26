@@ -336,6 +336,14 @@ pub async fn inject_and_package(
         rpus.converted_to_81,
     );
     let dv_profile_str = dv_profile_string(dv_profile_num, dv_compat);
+    // MP4Box starts a new file, which has no tags; it takes the other tracks'
+    // names from the encode itself.
+    let kept = crate::tags::read(encoded_path).await?;
+    let video = kept.of('v').next();
+    let language = video
+        .map(|t| t.language.as_str())
+        .filter(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphabetic()))
+        .unwrap_or("und");
     let mut mp4box_args = mp4box_args(
         &injected_hevc,
         encoded_path,
@@ -343,21 +351,29 @@ pub async fn inject_and_package(
         dv_profile_num,
         dv_compat,
         final_mp4_path,
+        language,
     );
-    // MP4Box starts a new file, which has no title of its own.
-    if let Some(title) = file_title(encoded_path).await {
-        let tags = temp_dir.path().join("tags.txt");
-        // A further line of the file would be read as another tag.
-        std::fs::write(
-            &tags,
-            format!("title={}\n", title.replace(['\r', '\n'], " ")),
-        )
-        .map_err(|e| format!("Could not keep the title: {e}"))?;
-        mp4box_args.splice(0..0, ["-itags".into(), tags.to_string_lossy().into_owned()]);
+    let mut extra = Vec::new();
+    let name = video.map_or("", |t| t.name(kept.mp4));
+    if !name.is_empty() {
+        extra.extend(["-name".into(), format!("1={name}")]);
     }
+    if let Some(time) = kept.recorded().and_then(crate::tags::mp4box_time) {
+        extra.extend(["-time".into(), time]);
+    }
+    let file_tags = crate::tags::mp4box_tags(&kept);
+    if !file_tags.is_empty() {
+        let path = temp_dir.path().join("tags.txt");
+        std::fs::write(&path, file_tags).map_err(|e| format!("Could not keep the tags: {e}"))?;
+        extra.extend(["-itags".into(), path.to_string_lossy().into_owned()]);
+    }
+    let brand = mp4box_args.iter().position(|a| a == "-brand").unwrap_or(0);
+    mp4box_args.splice(brand..brand, extra);
 
     let mut package = crate::dovi_tools::mp4box_command();
     package
+        // "-time" above is read as local time.
+        .env("TZ", "UTC")
         .args(&mp4box_args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
@@ -404,21 +420,6 @@ pub async fn inject_and_package(
     })
 }
 
-/// The title of the file as a whole, if it has one.
-#[cfg(feature = "dovi")]
-async fn file_title(path: &Path) -> Option<String> {
-    let mut probe = ffbin::ffprobe_command();
-    probe
-        .args(["-v", "error", "-show_entries", "format_tags=title"])
-        .args(["-of", "default=nw=1:nk=1"])
-        .arg(path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let out = crate::suspend::helper_output(&mut probe).await.ok()?;
-    let title = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !title.is_empty()).then_some(title)
-}
-
 /// What MP4Box is to import of the non-video streams in ffprobe
 /// `-show_entries stream=index,codec_type,codec_tag_string -of csv=p=0`
 /// output (`1,audio,mp4a`) for an MP4 that ffmpeg wrote: each track ID
@@ -453,12 +454,14 @@ pub fn mp4box_args(
     profile: u8,
     compat: u8,
     out: &Path,
+    language: &str,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-add".into(),
         format!(
-            "{}#video:hdlr=vide:lang=und:group=1:dvp={}.{}:colr=nclc,{}",
+            "{}#video:hdlr=vide:lang={}:group=1:dvp={}.{}:colr=nclc,{}",
             injected_hevc.display(),
+            language,
             profile,
             compat,
             dv_colr(compat),
@@ -621,6 +624,7 @@ mod tests {
             7,
             6,
             Path::new("/o/final.mp4"),
+            "und",
         );
         assert_eq!(args[2], "-add");
         assert_eq!(args[3], "/o/enc.mp4#trackID=2");
@@ -638,6 +642,7 @@ mod tests {
             8,
             1,
             Path::new("/o/final.mp4"),
+            "und",
         );
         assert_eq!(
             args[1],
@@ -652,6 +657,7 @@ mod tests {
             8,
             4,
             Path::new("/o/f.mp4"),
+            "und",
         );
         assert!(hlg[1].ends_with(":dvp=8.4:colr=nclc,9,18,9"));
         for pair in [["-brand", "mp42isom"], ["-ab", "dby1"], ["-enable", "1"]] {
