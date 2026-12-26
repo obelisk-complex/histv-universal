@@ -145,6 +145,10 @@ pub async fn verify(
     let output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.compat)?;
+    crate::tags::survive(
+        &crate::tags::read(check.source).await?,
+        &crate::tags::read(check.output).await?,
+    )?;
     same_picture_size(check, &source, control).await?;
     same_picture_changes(check, &source, control, sink).await?;
     same_channel_changes(check, &source, &output, control, sink).await?;

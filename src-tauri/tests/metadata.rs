@@ -1,0 +1,317 @@
+//! Replace mode leaves a file with its tags and track names, or leaves it
+//! alone. Runs the real CLI with the system ffmpeg.
+
+#![cfg(all(unix, feature = "cli", feature = "dovi"))]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn run(program: &str, args: &[&str]) -> String {
+    let out = Command::new(program).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// Run histv-cli in Replace mode on `src` with a private HOME; returns its log.
+fn replace(home: &Path, flags: &[&str], src: &Path) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .args(["--output-mode", "replace", "--overwrite", "yes"])
+        .args(flags)
+        .arg(src)
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .current_dir(home)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The tags someone put on the file: everything but what a muxer writes.
+/// MP4 holds a track's name as its handler name.
+fn tags(video: &Path) -> Vec<String> {
+    let out = run(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "format_tags:stream=codec_type:stream_tags:chapter_tags",
+            "-of",
+            "flat",
+            text(video),
+        ],
+    );
+    let mut kept: Vec<String> = out
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            let (at, name) = key.rsplit_once(".tags.")?;
+            let name = name.to_lowercase().replace("handler_name", "title");
+            let generated = ["Handler", "Lavc", "@GPAC", "und\"", "\"eng\"", "Core Media"];
+            let wanted = match name.as_str() {
+                "title" | "language" | "comment" | "artist" | "imdb" => {
+                    !generated.iter().any(|g| value.contains(g))
+                }
+                _ => false,
+            };
+            // A file's time is wanted; MP4Box gives its tracks their own.
+            let wanted = wanted || (name == "creation_time" && at == "format");
+            wanted.then(|| format!("{at} {name}={value}"))
+        })
+        .collect();
+    kept.sort();
+    kept.dedup();
+    kept
+}
+
+const TAGS: &str = ";FFMETADATA1\ntitle=The Film\nartist=A Director\ncomment=my notes\n";
+
+/// `video` with a title and language on every track, and file tags; `custom`
+/// is a tag no MP4 tool has a standard place for.
+fn tagged(dir: &Path, video: &Path, name: &str, custom: &str, audio: u32) -> PathBuf {
+    let metadata = dir.join("tags.txt");
+    std::fs::write(&metadata, format!("{TAGS}{custom}")).unwrap();
+    let out = dir.join(name);
+    #[rustfmt::skip]
+    let mut args = vec![
+        "-v", "error", "-y", "-i", text(video), "-f", "lavfi", "-i", "sine=d=1",
+        "-f", "ffmetadata", "-i", text(&metadata),
+        "-map", "0:v:0",
+    ];
+    for _ in 0..audio {
+        args.extend(["-map", "1"]);
+    }
+    #[rustfmt::skip]
+    args.extend([
+        "-map_metadata", "2", "-c:v", "copy", "-c:a", "aac",
+        "-strict", "unofficial",
+        "-metadata:s:v:0", "title=Main picture", "-metadata:s:v:0", "language=fre",
+        "-metadata:s:a:0", "title=Surround", "-metadata:s:a:0", "language=jpn",
+    ]);
+    if audio > 1 {
+        args.extend(["-metadata:s:a:1", "title=Commentary: Director"]);
+    }
+    if name.ends_with(".mp4") {
+        #[rustfmt::skip]
+        args.extend([
+            "-movflags", "use_metadata_tags",
+            "-metadata:s:v:0", "handler_name=Main picture",
+            "-metadata:s:a:0", "handler_name=Surround",
+        ]);
+    }
+    args.push(text(&out));
+    run("ffmpeg", &args);
+    out
+}
+
+fn sdr(dir: &Path) -> PathBuf {
+    let video = dir.join("video.mp4");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=1",
+        "-c:v", "libx264", text(&video),
+    ]);
+    video
+}
+
+/// An HEVC stream with HDR10+ on every picture, in MP4.
+fn hdr10plus(dir: &Path) -> PathBuf {
+    let plain = dir.join("plain.h265");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=d=1:r=25:s=320x240",
+        "-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-x265-params",
+        "log-level=error:bframes=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+        text(&plain),
+    ]);
+    let meta = hdr10plus::metadata::Hdr10PlusMetadata {
+        itu_t_t35_country_code: 0xB5,
+        itu_t_t35_terminal_provider_code: 0x3C,
+        itu_t_t35_terminal_provider_oriented_code: 1,
+        application_identifier: 4,
+        application_version: 1,
+        num_windows: 1,
+        profile: "A".into(),
+        ..Default::default()
+    };
+    let nal = hdr10plus::hevc::encode_hdr10plus_nal(&meta, false).unwrap();
+    let stream = std::fs::read(&plain).unwrap();
+    let starts: Vec<usize> = (0..stream.len().saturating_sub(2))
+        .filter(|&i| stream[i..i + 3] == [0, 0, 1])
+        .collect();
+    let mut with = stream[..starts[0]].to_vec();
+    for (n, &start) in starts.iter().enumerate() {
+        let end = starts.get(n + 1).copied().unwrap_or(stream.len());
+        let body = &stream[start + 3..end];
+        if (body[0] >> 1) & 0x3f < 32 && body.len() > 2 && body[2] & 0x80 != 0 {
+            with.extend([0, 0, 0, 1]);
+            with.extend_from_slice(&nal);
+        }
+        with.extend_from_slice(&stream[start..end]);
+    }
+    let h265 = dir.join("hdr.h265");
+    std::fs::write(&h265, with).unwrap();
+    let mp4 = dir.join("hdr.mp4");
+    #[rustfmt::skip]
+    run("ffmpeg", &["-v", "error", "-y", "-r", "25", "-i", text(&h265), "-c", "copy", text(&mp4)]);
+    mp4
+}
+
+struct Case {
+    home: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+fn case() -> Option<Case> {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return None;
+    }
+    Some(Case {
+        home: tempfile::tempdir().unwrap(),
+        dir: tempfile::tempdir().unwrap(),
+    })
+}
+
+impl Case {
+    /// Replace `src`: it must be converted, to `container`, with every tag.
+    fn converts(&self, src: &Path, flags: &[&str], container: &str) {
+        let before = tags(src);
+        let original = std::fs::read(src).unwrap();
+        let log = replace(self.home.path(), flags, src);
+        let out = src.with_extension(container);
+        assert!(out.exists(), "{log}");
+        assert!(std::fs::read(&out).ok() != Some(original), "{log}");
+        let mut after = tags(&out);
+        // A new file may gain a time of its own.
+        if !before.iter().any(|t| t.contains("creation_time")) {
+            after.retain(|t| !t.contains("creation_time"));
+        }
+        assert_eq!(after, before, "{log}");
+    }
+
+    /// Replace `src`: it must be left as it was.
+    fn keeps(&self, src: &Path, flags: &[&str]) {
+        let original = std::fs::read(src).unwrap();
+        let log = replace(self.home.path(), flags, src);
+        assert!(std::fs::read(src).unwrap() == original, "{log}");
+        assert!(log.contains("the output loses the"), "{log}");
+    }
+}
+
+const ENCODE: &[&str] = &["-b", "0.001", "-e", "libx265"];
+const TO_MP4: &[&str] = &["-b", "0.001", "-e", "libx265", "--container", "mp4"];
+const IMDB: &str = "IMDB=tt000\n";
+
+#[test]
+fn hdr10plus_reinjection_keeps_the_tags_in_matroska() {
+    let Some(c) = case() else { return };
+    let video = hdr10plus(c.dir.path());
+    let src = tagged(c.dir.path(), &video, "film.mkv", IMDB, 2);
+    c.converts(&src, ENCODE, "mkv");
+}
+
+/// MP4 has no place of its own for a custom tag or a track's title.
+#[test]
+fn an_mp4_output_keeps_custom_tags_and_track_names() {
+    let Some(c) = case() else { return };
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", IMDB, 2);
+    c.converts(&src, TO_MP4, "mp4");
+}
+
+#[test]
+fn a_copy_into_mp4_keeps_custom_tags_and_track_names() {
+    let Some(c) = case() else { return };
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mkv", IMDB, 2);
+    c.converts(&src, &["-b", "900", "--container", "mp4"], "mp4");
+}
+
+/// The MP4Box route writes standard tags and track names.
+#[test]
+fn a_dolby_vision_encode_keeps_the_tags() {
+    let Some(c) = case() else { return };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
+    let src = tagged(c.dir.path(), &fixture, "film.mp4", "", 1);
+    if !has_mp4box() {
+        return;
+    }
+    c.converts(&src, ENCODE, "mp4");
+}
+
+/// It has no place for a custom tag, so the original stays.
+#[test]
+fn a_dolby_vision_file_with_a_custom_tag_is_kept() {
+    let Some(c) = case() else { return };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
+    let src = tagged(c.dir.path(), &fixture, "film.mp4", IMDB, 1);
+    if !has_mp4box() {
+        return;
+    }
+    c.keeps(&src, ENCODE);
+}
+
+const RECORDED: &str = "creation_time=2024-05-06T07:08:09.000000Z\n";
+
+/// A camera's MP4 says when it was recorded; ffmpeg drops that unasked.
+#[test]
+fn a_reencode_keeps_the_recording_time() {
+    let Some(c) = case() else { return };
+    let src = tagged(c.dir.path(), &sdr(c.dir.path()), "film.mp4", RECORDED, 1);
+    assert!(tags(&src).iter().any(|t| t.contains("creation_time")));
+    c.converts(&src, ENCODE, "mp4");
+}
+
+#[test]
+fn a_dolby_vision_encode_keeps_the_recording_time() {
+    let Some(c) = case() else { return };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
+    let src = tagged(c.dir.path(), &fixture, "film.mp4", RECORDED, 1);
+    if !has_mp4box() {
+        return;
+    }
+    c.converts(&src, ENCODE, "mp4");
+}
+
+/// Overlapping lines have the MP4 rewritten once more.
+#[test]
+fn rewritten_subtitles_leave_the_other_tracks_their_tags() {
+    let Some(c) = case() else { return };
+    let subtitles = c.dir.path().join("a.srt");
+    std::fs::write(
+        &subtitles,
+        "1\n00:00:00,100 --> 00:00:00,800\none\n\n2\n00:00:00,400 --> 00:00:00,900\ntwo\n",
+    )
+    .unwrap();
+    let plain = tagged(c.dir.path(), &sdr(c.dir.path()), "plain.mkv", IMDB, 2);
+    let src = c.dir.path().join("film.mkv");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-i", text(&plain), "-i", text(&subtitles),
+        "-map", "0", "-map", "1", "-c", "copy",
+        "-metadata:s:s:0", "title=Signs", "-metadata:s:s:0", "language=spa",
+        text(&src),
+    ]);
+    c.converts(&src, &["--compat"], "mp4");
+}
+
+fn has_mp4box() -> bool {
+    let found = Command::new("MP4Box")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !found {
+        common::skipped("MP4Box not found");
+    }
+    found
+}
