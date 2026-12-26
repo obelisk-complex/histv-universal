@@ -45,6 +45,7 @@ function element(id, doc) {
 // Each dialog's buttons, in page order.
 const DIALOG_BUTTONS = {
   'modal-delete-confirm': ['#dc-yes', '#dc-no'],
+  'modal-replace-confirm': ['#rc-yes', '#rc-no'],
   'modal-preflight': ['#pf-download', '#pf-continue', '#pf-cancel'],
   'modal-unknown-codec': ['#uc-continue', '#uc-cancel'],
 };
@@ -220,6 +221,123 @@ describe('Delete source after encode', () => {
     await app.finishBatch();
     assert.equal(app.dialogOpen(), false);
     assert.equal(app.startCalls().length, 2);
+  });
+});
+
+describe('Replace source confirmation', () => {
+  const MODE = 'input[name="output-mode"]:checked';
+  const replacing = options => {
+    const app = loadApp(options);
+    app.$(MODE).value = 'replace';
+    return app;
+  };
+  const asking = app => app.$('#modal-replace-confirm').classList.contains('visible');
+
+  it('asks before anything starts, naming the files', async () => {
+    const app = replacing();
+    await app.click('#btn-start');
+    assert.equal(asking(app), true);
+    assert.deepEqual(app.commands(), []);
+    assert.equal(app.$('#modal-replace-title').textContent, 'Replace 1 source file?');
+    assert.equal(app.$('#replace-confirm-files').textContent, 'holiday.mkv');
+  });
+
+  it('puts keyboard focus on Cancel', async () => {
+    const app = replacing();
+    await app.click('#btn-start');
+    assert.equal(app.doc.activeElement, app.$('#rc-no'));
+  });
+
+  for (const [how, cancel] of [['Cancel', app => app.click('#rc-no')], ['Escape', app => app.escape()]]) {
+    it(`starts nothing on ${how}, even with "Don't ask again" ticked`, async () => {
+      const app = replacing();
+      await app.click('#btn-start');
+      app.$('#rc-dont-ask').checked = true;
+      await cancel(app);
+      assert.equal(asking(app), false);
+      assert.deepEqual(app.commands(), []);
+      await app.click('#btn-start');
+      assert.equal(asking(app), true);
+    });
+  }
+
+  it('starts once confirmed, and asks again for the next batch', async () => {
+    const app = replacing();
+    await app.click('#btn-start');
+    await app.click('#rc-yes');
+    assert.equal(app.startCalls()[0].args.settings.outputMode, 'replace');
+    await app.emit('batch-started');
+    await app.emit('batch-finished', {});
+    await app.click('#btn-start');
+    assert.equal(asking(app), true);
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  it('does not ask again once told not to, and saves that', async () => {
+    const app = replacing();
+    app.run('setTimeout = fn => { fn(); return 0; };');
+    await app.click('#btn-start');
+    app.$('#rc-dont-ask').checked = true;
+    await app.click('#rc-yes');
+    const saved = app.calls.filter(c => c.command === 'save_config');
+    assert.equal(saved.at(-1).args.config.skipReplaceConfirm, true);
+    await app.emit('batch-started');
+    await app.emit('batch-finished', {});
+    await app.click('#btn-start');
+    assert.equal(asking(app), false);
+    assert.equal(app.startCalls().length, 2);
+  });
+
+  it('honours the saved choice after a restart', async () => {
+    const app = loadApp({ replies: { get_config: () => Promise.resolve({ skipReplaceConfirm: true, outputMode: 'replace' }) } });
+    app.doc.documentElement = { dataset: {} };
+    // From ui-style.js and lib.js, which the page loads before app.js.
+    app.run("normaliseUiStyle = s => s; applyUiStyle = () => {};");
+    await app.run('loadConfig()');
+    app.$(MODE).value = 'replace';
+    await app.click('#btn-start');
+    assert.equal(asking(app), false);
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  it('does not ask again for files added to a confirmed batch', async () => {
+    const app = replacing();
+    await app.click('#btn-start');
+    await app.click('#rc-yes');
+    await app.finishBatch();
+    assert.equal(asking(app), false);
+    assert.equal(app.startCalls().length, 2);
+  });
+
+  it('neither asks nor starts added files if Replace was picked during the batch', async () => {
+    const app = loadApp();
+    await app.click('#btn-start');
+    app.$(MODE).value = 'replace';
+    await app.finishBatch();
+    assert.equal(asking(app), false);
+    assert.equal(app.startCalls().length, 1);
+    assert.equal(app.$('#btn-start').disabled, false);
+    await app.click('#btn-start');
+    assert.equal(asking(app), true);
+  });
+
+  it('starts nothing if Replace is picked while the pre-flight check is running', async () => {
+    const app = loadApp();
+    app.$('#btn-start').click();
+    app.$(MODE).value = 'replace';
+    await app.settle();
+    assert.equal(app.startCalls().length, 0);
+    assert.equal(app.$('#btn-start').disabled, false);
+  });
+
+  it('asks about replacing and then about deleting when both are set', async () => {
+    const app = replacing();
+    app.$('#chk-delete-source').checked = true;
+    await app.click('#btn-start');
+    assert.equal(app.dialogOpen(), false);
+    await app.click('#rc-yes');
+    assert.equal(app.dialogOpen(), true);
+    assert.deepEqual(app.commands(), []);
   });
 });
 

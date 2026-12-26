@@ -224,6 +224,7 @@
         setOutputMode(cfg.outputMode || 'folder');
         chkOverwrite.checked = cfg.overwrite || false;
         chkDeleteSource.checked = cfg.deleteSource || false;
+        skipReplaceConfirm = cfg.skipReplaceConfirm === true;
         chkSaveLog.checked = cfg.saveLog || false;
         chkToast.checked = cfg.showToast || false;
         chkAutoClear.checked = cfg.autoClearCompleted || false;
@@ -261,6 +262,7 @@
               outputContainer: 'auto',
               overwrite: chkOverwrite.checked,
               deleteSource: chkDeleteSource.checked,
+              skipReplaceConfirm,
               saveLog: chkSaveLog.checked,
               showToast: chkToast.checked,
               autoClearCompleted: chkAutoClear.checked,
@@ -2645,6 +2647,19 @@
     // Whether the user has agreed to delete sources for the batch being started.
     let deleteSourceConfirmed = false;
 
+    // The same for replacing sources, and the saved "Don't ask again".
+    let replaceConfirmed = false;
+    let skipReplaceConfirm = false;
+
+    // Replace mode never starts without one of the two.
+    function replaceRefused() {
+      if (getOutputMode() !== 'replace' || replaceConfirmed || skipReplaceConfirm) return false;
+      const message = 'Not started: Replace source needs confirming (press Start)';
+      appendLog(message);
+      jobStatus.textContent = message;
+      return true;
+    }
+
     // Whether Start had focus when the attempt began, so it can be given back.
     let startHadFocus = false;
 
@@ -2668,12 +2683,15 @@
 
     // ── Start batch (§10.1) ──
     // Only one start attempt runs at a time.
-    async function startBatch(skipDeleteConfirm = false, skipPreflight = false) {
+    // `continuing` carries on a batch with files added while it ran: no
+    // pre-flight, and Replace mode relies on what was agreed, as nobody may be
+    // at the screen to ask.
+    async function startBatch(skipDeleteConfirm = false, continuing = false) {
       if (startPending || batchRunning) return;
       setStartPending(true);
       let handedOn = false;
       try {
-        handedOn = await prepareBatch(skipDeleteConfirm, skipPreflight);
+        handedOn = await prepareBatch(skipDeleteConfirm, continuing);
       } finally {
         if (!handedOn) setStartPending(false);
       }
@@ -2681,7 +2699,16 @@
 
     // True once the start belongs to `doStartBatch` or the unknown-codec dialog,
     // which then has to end it.
-    async function prepareBatch(skipDeleteConfirm, skipPreflight) {
+    async function prepareBatch(skipDeleteConfirm, continuing) {
+      if (!continuing) {
+        replaceConfirmed = false;
+        if (getOutputMode() === 'replace' && !skipReplaceConfirm) {
+          if (!await showReplaceConfirm()) return false;
+          replaceConfirmed = true;
+        }
+      } else if (replaceRefused()) {
+        return false;
+      }
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
         const confirmed = await showDeleteConfirm();
         if (!confirmed) return false;
@@ -2689,7 +2716,7 @@
       deleteSourceConfirmed = chkDeleteSource.checked;
 
       // Pre-flight DV/HDR10+ check
-      if (!skipPreflight) {
+      if (!continuing) {
         try {
           const warnings = await invoke('preflight_check', { settings: batchSettings() });
           if (warnings && warnings.length > 0) {
@@ -2778,6 +2805,11 @@
         const settings = batchSettings();
         // The box can be ticked while the pre-flight check is still running.
         settings.deleteSource = settings.deleteSource && deleteSourceConfirmed;
+        // Replace source can be picked while the pre-flight check is running.
+        if (replaceRefused()) {
+          setStartPending(false);
+          return;
+        }
         await invoke('start_batch', { settings });
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
@@ -2924,6 +2956,9 @@
             releaseFocusTrap(modal);
             modal.classList.remove('visible');
             break;
+          case 'modal-replace-confirm':
+            $('#rc-no').click();
+            break;
           case 'modal-delete-confirm':
             $('#dc-no').click();
             break;
@@ -2943,6 +2978,46 @@
             releaseFocusTrap(modal);
             modal.classList.remove('visible');
         }
+      });
+    }
+
+    // ── Replace-source confirmation (returns promise) ──
+    function showReplaceConfirm() {
+      return new Promise((resolve) => {
+        const modal = $('#modal-replace-confirm');
+        const names = queueData
+          .filter(item => (item.status || '').toLowerCase() === 'pending')
+          .map(item => item.fileName);
+        const shown = names.slice(0, 10);
+        if (names.length > shown.length) shown.push(`+${names.length - shown.length} more`);
+        $('#modal-replace-title').textContent =
+          `Replace ${names.length} source ${names.length === 1 ? 'file' : 'files'}?`;
+        $('#replace-confirm-files').textContent = shown.join('\n');
+        const dontAsk = $('#rc-dont-ask');
+        dontAsk.checked = false;
+        modal.classList.add('visible');
+        trapFocusInModal(modal);
+        const yesBtn = $('#rc-yes');
+        const noBtn = $('#rc-no');
+        // A repeated Enter from the Start button must not confirm a removal.
+        noBtn.focus();
+        function cleanup() {
+          releaseFocusTrap(modal);
+          modal.classList.remove('visible');
+          yesBtn.removeEventListener('click', onYes);
+          noBtn.removeEventListener('click', onNo);
+        }
+        function onYes() {
+          if (dontAsk.checked) {
+            skipReplaceConfirm = true;
+            scheduleConfigSave();
+          }
+          cleanup();
+          resolve(true);
+        }
+        function onNo() { cleanup(); resolve(false); }
+        yesBtn.addEventListener('click', onYes);
+        noBtn.addEventListener('click', onNo);
       });
     }
 

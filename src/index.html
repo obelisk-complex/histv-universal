@@ -389,6 +389,25 @@
       </div>
     </div>
 
+    <!-- ═══ Modal: Replace-source confirmation ═══ -->
+    <div class="modal-overlay" id="modal-replace-confirm" role="dialog" aria-modal="true" aria-labelledby="modal-replace-title" aria-describedby="replace-confirm-body">
+      <div class="modal-box">
+        <div class="modal-title" id="modal-replace-title">Replace source files?</div>
+        <div class="modal-body">
+          <p id="replace-confirm-body">Each original is permanently removed when its new file is in place. Files added while the batch runs are replaced too.</p>
+          <p id="replace-confirm-files" style="white-space: pre-line; margin: 0.75em 0"></p>
+          <div class="checkbox-row">
+            <input type="checkbox" id="rc-dont-ask" />
+            <label for="rc-dont-ask">Don't ask again</label>
+          </div>
+        </div>
+        <div class="modal-buttons">
+          <button class="btn btn-primary" id="rc-yes">Replace</button>
+          <button class="btn" id="rc-no">Cancel</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ═══ Modal: Delete-source confirmation ═══ -->
     <div class="modal-overlay" id="modal-delete-confirm" role="dialog" aria-modal="true" aria-labelledby="modal-delete-title">
       <div class="modal-box">
