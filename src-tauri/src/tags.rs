@@ -231,12 +231,38 @@ fn same_language(a: &str, b: &str) -> bool {
             .any(|&(x, y)| (a, b) == (x, y) || (a, b) == (y, x))
 }
 
-/// The moment an ISO 8601 time names, to the second, as MP4 holds it.
+/// The moment an ISO 8601 time names, to the second, as MP4 holds it: seconds
+/// on a scale of its own, good for comparing two of them.
 fn instant(time: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(time)
-        .or_else(|_| chrono::DateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S%.f%z"))
-        .ok()
-        .map(|t| t.timestamp())
+    let number = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let seconds = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
+    // What follows: a fraction, then "Z" or the offset from UTC.
+    let zone = time
+        .get(19..)?
+        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match zone.split_at_checked(1)? {
+        ("Z", "") => 0,
+        (sign @ ("+" | "-"), digits) => {
+            let digits = digits.replace(':', "");
+            let both: i64 = digits.parse().ok().filter(|_| digits.len() == 4)?;
+            let offset = (both / 100) * 3600 + (both % 100) * 60;
+            if sign == "+" {
+                offset
+            } else {
+                -offset
+            }
+        }
+        _ => return None,
+    };
+    // Days since a fixed date, in the Gregorian calendar.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day;
+    Some(days * 86_400 + seconds - offset)
 }
 
 /// Latitude, longitude and altitude (0 if not given) of an ISO 6709 point.
@@ -468,6 +494,15 @@ mod tests {
             "chapters":[{"tags":{"title":"One"}}]}"#,
         );
         assert_eq!(survive(&source, &output), Ok(()));
+        // An offset from UTC, across a leap day.
+        assert_eq!(
+            instant("2024-02-29T23:30:00-01:00"),
+            instant("2024-03-01T00:30:00.000000Z")
+        );
+        assert_eq!(
+            instant("2024-03-01T05:30:00+0530"),
+            instant("2024-03-01T00:00:00Z")
+        );
     }
 
     #[test]
@@ -482,6 +517,11 @@ mod tests {
                 "creation_time",
                 "2020-05-05T10:00:00Z",
                 "2020-05-05T11:00:00Z",
+            ),
+            (
+                "creation_time",
+                "2020-03-01T00:00:00Z",
+                "2020-02-28T00:00:00Z",
             ),
             ("location", "+51.5074-000.1278/", "+51.5074+000.1278/"),
             (
