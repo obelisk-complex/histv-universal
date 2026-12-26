@@ -22,6 +22,7 @@ pub mod staging;
 pub mod stall;
 pub mod subtitles;
 pub mod suspend;
+pub mod tags;
 pub mod webp_decode;
 
 #[cfg(test)]

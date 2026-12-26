@@ -1,0 +1,356 @@
+//! The tags and track names someone put on a file, carrying them to an output
+//! and checking that they got there.
+
+use std::path::Path;
+
+/// File tags that a muxer writes or that describe the container itself.
+const GENERATED: [&str; 8] = [
+    "encoder",
+    "major_brand",
+    "minor_version",
+    "compatible_brands",
+    "duration",
+    "handler_name",
+    "vendor_id",
+    "timecode",
+];
+
+/// A camera's MP4 holds the time of recording here; elsewhere it is mostly the
+/// time the file was muxed. ffmpeg drops it unless told otherwise.
+const RECORDED: &str = "creation_time";
+
+/// Handler names that muxers fill in by themselves.
+const DEFAULT_HANDLERS: [&str; 5] = ["Handler", "Core Media", "GPAC", "L-SMASH", "Mainconcept"];
+
+/// The file tags MP4 has a place of its own for.
+const MP4_TAGS: [&str; 19] = [
+    "title",
+    "artist",
+    "album_artist",
+    "album",
+    "comment",
+    "composer",
+    "genre",
+    "date",
+    "description",
+    "copyright",
+    "grouping",
+    "lyrics",
+    "track",
+    "disc",
+    "synopsis",
+    "show",
+    "episode_id",
+    "network",
+    "compilation",
+];
+
+/// The same language under ISO 639-2's two codes.
+const LANGUAGE_PAIRS: [(&str, &str); 20] = [
+    ("alb", "sqi"),
+    ("arm", "hye"),
+    ("baq", "eus"),
+    ("bur", "mya"),
+    ("chi", "zho"),
+    ("cze", "ces"),
+    ("dut", "nld"),
+    ("fre", "fra"),
+    ("geo", "kat"),
+    ("ger", "deu"),
+    ("gre", "ell"),
+    ("ice", "isl"),
+    ("mac", "mkd"),
+    ("mao", "mri"),
+    ("may", "msa"),
+    ("per", "fas"),
+    ("rum", "ron"),
+    ("slo", "slk"),
+    ("tib", "bod"),
+    ("wel", "cym"),
+];
+
+#[derive(Debug, Default, Clone)]
+pub struct Track {
+    /// ffmpeg's stream specifier letter: `v`, `a` or `s`.
+    pub kind: char,
+    pub codec: String,
+    pub title: String,
+    pub handler: String,
+    /// Empty when undetermined.
+    pub language: String,
+}
+
+impl Track {
+    /// The name someone gave the track. MP4 holds it as the handler name.
+    pub fn name(&self, mp4: bool) -> &str {
+        let chosen = !DEFAULT_HANDLERS.iter().any(|d| self.handler.contains(d));
+        if !self.title.is_empty() {
+            &self.title
+        } else if mp4 && chosen {
+            self.handler.trim()
+        } else {
+            ""
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Tags {
+    /// Whether the file is MP4 or MOV.
+    pub mp4: bool,
+    /// File tags, without the generated ones.
+    pub file: Vec<(String, String)>,
+    pub tracks: Vec<Track>,
+    pub chapters: Vec<String>,
+}
+
+impl Tags {
+    /// The time the file says it was made.
+    pub fn recorded(&self) -> Option<&str> {
+        self.file
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(RECORDED))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// The tracks of one kind, in order.
+    pub fn of(&self, kind: char) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().filter(move |t| t.kind == kind)
+    }
+}
+
+fn generated(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    GENERATED.contains(&key.as_str())
+        || ["bps", "duration-", "number_of_", "_statistics"]
+            .iter()
+            .any(|start| key.starts_with(start))
+}
+
+fn parse(json: &[u8]) -> Tags {
+    let Ok(found) = serde_json::from_slice::<serde_json::Value>(json) else {
+        return Tags::default();
+    };
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let tag = |v: &serde_json::Value, key: &str| {
+        v["tags"]
+            .as_object()
+            .and_then(|tags| tags.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+            .map(|(_, v)| text(v))
+            .unwrap_or_default()
+    };
+    let mp4 = text(&found["format"]["format_name"]).contains("mp4");
+    let file = found["format"]["tags"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| !generated(k))
+        .map(|(k, v)| (k.clone(), text(v)))
+        .collect();
+    let tracks = found["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["disposition"]["attached_pic"] != 1)
+        .filter_map(|s| {
+            let kind = match s["codec_type"].as_str()? {
+                "video" => 'v',
+                "audio" => 'a',
+                "subtitle" => 's',
+                _ => return None,
+            };
+            let language = tag(s, "language");
+            Some(Track {
+                kind,
+                codec: text(&s["codec_name"]),
+                title: tag(s, "title"),
+                handler: tag(s, "handler_name"),
+                language: if language == "und" {
+                    String::new()
+                } else {
+                    language
+                },
+            })
+        })
+        .collect();
+    let chapters = found["chapters"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| tag(c, "title"))
+        .collect();
+    Tags {
+        mp4,
+        file,
+        tracks,
+        chapters,
+    }
+}
+
+/// The tags of `path`.
+pub async fn read(path: &Path) -> Result<Tags, String> {
+    let mut probe = crate::ffmpeg::ffprobe_command();
+    probe
+        .args(["-v", "error", "-of", "json", "-show_entries"])
+        .arg(
+            "format=format_name:format_tags:stream=codec_type,codec_name:stream_tags\
+             :stream_disposition=attached_pic:chapter=id:chapter_tags",
+        )
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = crate::suspend::helper_output(&mut probe)
+        .await
+        .map_err(|e| format!("could not read the tags: {e}"))?;
+    if !out.status.success() {
+        return Err("could not read the tags".into());
+    }
+    Ok(parse(&out.stdout))
+}
+
+fn same_language(a: &str, b: &str) -> bool {
+    a == b
+        || LANGUAGE_PAIRS
+            .iter()
+            .any(|&(x, y)| (a, b) == (x, y) || (a, b) == (y, x))
+}
+
+/// `Err` names the first tag, track name or language of `source` that `output`
+/// does not have.
+pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
+    for (key, value) in &source.file {
+        if !source.mp4 && key.eq_ignore_ascii_case(RECORDED) {
+            continue;
+        }
+        let kept = output
+            .file
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value);
+        if !kept {
+            return Err(format!("the output loses the {key} tag"));
+        }
+    }
+    for (kind, word) in [('v', "video"), ('a', "audio"), ('s', "subtitle")] {
+        let pairs = source.of(kind).zip(output.of(kind));
+        for (n, (had, has)) in pairs.enumerate() {
+            let name = had.name(source.mp4);
+            if !name.is_empty() && has.title != name && has.handler.trim() != name {
+                return Err(format!(
+                    "the output loses the name of {word} track {}",
+                    n + 1
+                ));
+            }
+            if !had.language.is_empty() && !same_language(&had.language, &has.language) {
+                return Err(format!(
+                    "the output loses the language of {word} track {}",
+                    n + 1
+                ));
+            }
+        }
+    }
+    for (n, (had, has)) in source.chapters.iter().zip(&output.chapters).enumerate() {
+        if !had.is_empty() && had != has {
+            return Err(format!("the output loses the title of chapter {}", n + 1));
+        }
+    }
+    Ok(())
+}
+
+/// Arguments that keep, in what ffmpeg writes from a file with `tags`, what it
+/// would otherwise drop. They go ahead of the output's name.
+pub fn carry_args(tags: &Tags, to_mp4: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(time) = tags.recorded() {
+        args.extend(["-metadata".into(), format!("{RECORDED}={time}")]);
+    }
+    if !to_mp4 {
+        return args;
+    }
+    // MP4 holds a track's name as its handler name.
+    for kind in ['v', 'a', 's'] {
+        // Picture subtitles are left out of MP4.
+        let tracks = tags
+            .of(kind)
+            .filter(|t| !crate::completeness::BITMAP_SUBTITLES.contains(&t.codec.as_str()));
+        for (n, track) in tracks.enumerate() {
+            let name = track.name(tags.mp4);
+            if !name.is_empty() {
+                args.push(format!("-metadata:s:{kind}:{n}"));
+                args.push(format!("handler_name={name}"));
+            }
+        }
+    }
+    let custom = tags.file.iter().any(|(key, _)| {
+        !key.eq_ignore_ascii_case(RECORDED)
+            && !MP4_TAGS
+                .iter()
+                .any(|standard| key.eq_ignore_ascii_case(standard))
+    });
+    if custom {
+        args.extend(["-movflags", "+faststart+use_metadata_tags"].map(String::from));
+    }
+    args
+}
+
+/// `2026-01-31T10:20:30.000000Z` as MP4Box's `-time` takes it.
+pub fn mp4box_time(time: &str) -> Option<String> {
+    let (date, clock) = time.split_once('T')?;
+    let mut date = date.split('-');
+    let (year, month, day) = (date.next()?, date.next()?, date.next()?);
+    let clock = clock.get(..8)?;
+    Some(format!("{day}/{month}/{year}-{clock}"))
+}
+
+/// The file tags of `tags` that MP4Box can write, as its `-itags` file.
+pub fn mp4box_tags(tags: &Tags) -> String {
+    const KNOWN: [&str; 8] = [
+        "title",
+        "artist",
+        "album",
+        "album_artist",
+        "comment",
+        "composer",
+        "genre",
+        "copyright",
+    ];
+    tags.file
+        .iter()
+        .filter_map(|(key, value)| {
+            let key = KNOWN.iter().find(|k| key.eq_ignore_ascii_case(k))?;
+            Some(format!("{key}={}\n", value.replace(['\r', '\n'], " ")))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tags(json: &str) -> Tags {
+        parse(json.as_bytes())
+    }
+
+    /// Muxers write their own tags, which an output need not repeat.
+    #[test]
+    fn generated_tags_are_not_compared() {
+        let source = tags(
+            r#"{"format":{"format_name":"matroska,webm","tags":{"ENCODER":"x",
+            "creation_time":"2026-01-01","_STATISTICS_WRITING_APP":"mkvmerge"}},
+            "streams":[{"codec_type":"audio","tags":{"language":"fre","BPS-eng":"9",
+            "handler_name":"SoundHandler"}}]}"#,
+        );
+        let output = tags(
+            r#"{"format":{"format_name":"mov,mp4,m4a"},
+            "streams":[{"codec_type":"audio","tags":{"language":"fra"}}]}"#,
+        );
+        assert_eq!(survive(&source, &output), Ok(()));
+    }
+
+    #[test]
+    fn a_camera_file_keeps_its_recording_time() {
+        let source = tags(
+            r#"{"format":{"format_name":"mov,mp4,m4a","tags":{"creation_time":"2026-01-01"}}}"#,
+        );
+        assert!(survive(&source, &Tags::default()).is_err());
+    }
+}
