@@ -60,7 +60,9 @@ fn tags(video: &Path) -> Vec<String> {
             let name = name.to_lowercase().replace("handler_name", "title");
             let generated = ["Handler", "Lavc", "@GPAC", "und\"", "\"eng\"", "Core Media"];
             let wanted = match name.as_str() {
-                "title" | "language" | "comment" | "artist" | "imdb" => {
+                "title" | "language" | "comment" | "artist" | "imdb" | "date" | "grouping"
+                | "description" | "synopsis" | "show" | "season_number" | "episode_sort"
+                | "episode_id" | "network" | "track" | "disc" | "compilation" => {
                     !generated.iter().any(|g| value.contains(g))
                 }
                 _ => false,
@@ -361,6 +363,21 @@ fn a_dolby_vision_encode_keeps_the_tags() {
     let Some(c) = case() else { return };
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
     let src = tagged(c.dir.path(), &fixture, "film.mp4", "", 1);
+    if !has_mp4box() {
+        return;
+    }
+    c.converts(&src, ENCODE, "mp4");
+}
+
+/// MP4Box has other names than ffmpeg's for some of them.
+#[test]
+fn a_dolby_vision_encode_keeps_a_date_and_the_like() {
+    let Some(c) = case() else { return };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
+    let more = "date=2024-03-02\ngrouping=G\ndescription=D\nsynopsis=S\nshow=Sh\n\
+                season_number=2\nepisode_sort=5\nepisode_id=E5\nnetwork=N\ntrack=3\n\
+                disc=1\ncompilation=1\n";
+    let src = tagged(c.dir.path(), &fixture, "film.mp4", more, 1);
     if !has_mp4box() {
         return;
     }
