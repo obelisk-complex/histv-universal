@@ -518,8 +518,8 @@ jobs:
 
   publish:
     needs: [linux, macos, windows]
-    # Publish whatever built: ship Linux to experimental even while macOS/Windows
-    # are still being ironed out (don't let one platform block the others).
+    # Publish whatever built. macOS and Windows build after Linux, so a Linux
+    # failure publishes nothing; a failure of either of them blocks only itself.
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success') }}
     runs-on: ubuntu-22.04
     permissions:
