@@ -130,6 +130,8 @@ jobs:
 
       - name: Verify ffmpeg build
         shell: bash
+        env:
+          HISTV_VERIFY_PINNED: "1"
         run: |
           set -e
           case "${{ inputs.label }}" in
