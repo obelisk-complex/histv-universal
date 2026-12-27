@@ -6,6 +6,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # Cancel an in-flight run when a newer commit lands on the same branch/PR, so
 # force-pushes and rapid pushes don't queue up redundant macOS/Windows runners.
@@ -85,8 +86,9 @@ jobs:
       - name: Frontend JS tests
         run: node --test src/js/lib.test.js src/js/app.test.js
 
-  # Cross-platform compile check and tests
+  # Cross-platform compile check and tests. Starts only once Linux is green.
   check-platforms:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -174,6 +176,36 @@ jobs:
         uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
         with:
           toolchain: ${{ env.RUST_VERSION }}
+
+      # Backs the RUSTSEC-2024-0429 ignore in src-tauri/.cargo/audit.toml.
+      # grep exits 1 for no match; any other status is an error and fails.
+      - name: No glib VariantStrIter use in HISTV sources
+        working-directory: src-tauri
+        run: |
+          if grep -rnE 'VariantStrIter|array_iter_str' src tests; then
+            echo "::error::HISTV code uses glib's VariantStrIter; the RUSTSEC-2024-0429 ignore no longer holds"
+            exit 1
+          else
+            rc=$?
+            [ "$rc" -eq 1 ] || { echo "::error::grep failed with status ${rc}"; exit 1; }
+          fi
+
+      # Backs the RUSTSEC-2025-0057 (fxhash) and RUSTSEC-2026-0097 (rand)
+      # ignores: both run on the build host only.
+      - name: fxhash and rand 0.7 are linked into no binary
+        working-directory: src-tauri
+        run: |
+          for crate in fxhash rand@0.7.3; do
+            if ! out=$(cargo tree -i "$crate" --locked --target all --all-features -e normal,no-proc-macro); then
+              echo "::error::cargo tree failed for ${crate}; drop its ignore from .cargo/audit.toml if it left the lockfile"
+              exit 1
+            fi
+            if [ -n "$out" ]; then
+              echo "::error::${crate} is now a normal dependency; its ignore no longer holds"
+              echo "$out"
+              exit 1
+            fi
+          done
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked

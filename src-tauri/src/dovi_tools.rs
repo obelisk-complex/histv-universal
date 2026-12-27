@@ -279,20 +279,20 @@ struct GpacDownload {
     sha256: String,
 }
 
-/// Hardcoded fallback download info for GPAC 26.02.
+/// Hardcoded fallback download info for GPAC 26.07.
 #[cfg(feature = "downloader")]
 fn mp4box_fallback_info() -> Option<GpacDownload> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         Some(GpacDownload {
-            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.02/gpac_26.02-rev0-g118e60a9-master_amd64.deb".to_string(),
-            sha256: "48b6ec3a04f8b4fb8b933885d11706c149f5f9c3c3c00b3df550dafd6a19d09e".to_string(),
+            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.07/gpac_26.07-rev0-ga07cbfff-master_amd64.deb".to_string(),
+            sha256: "3c2a8f5f8a7b5c013c3170b1ccad2c6994e6959f49c7e98830fde8dd4fb2f053".to_string(),
         })
     }
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     {
         Some(GpacDownload {
-            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.02/gpac-26.02-rev0-g118e60a9-master-x64.exe".to_string(),
+            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.07/gpac-26.07-rev0-ga07cbfff-master-x64.exe".to_string(),
             sha256: String::new(),
         })
     }
@@ -302,7 +302,7 @@ fn mp4box_fallback_info() -> Option<GpacDownload> {
     ))]
     {
         Some(GpacDownload {
-            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.02/gpac-26.02-rev0-g118e60a9-master.pkg".to_string(),
+            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.07/gpac-26.07-rev0-ga07cbfff-master.pkg".to_string(),
             sha256: String::new(),
         })
     }
@@ -459,7 +459,7 @@ fn validate_archive_header(bytes: &[u8]) -> Result<(), String> {
 ///
 /// Strategy:
 /// 1. Query the GitHub Releases API for the latest GPAC version.
-/// 2. If that fails, fall back to hardcoded URLs (GPAC 26.02).
+/// 2. If that fails, fall back to hardcoded URLs (GPAC 26.07).
 /// 3. For pinned URLs, verify the SHA-256 checksum; for dynamic URLs,
 ///    validate the archive header magic bytes instead.
 #[cfg(feature = "downloader")]
