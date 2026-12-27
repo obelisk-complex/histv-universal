@@ -51,7 +51,7 @@ const DIALOG_BUTTONS = {
 };
 
 // `replies` overrides what a backend command answers.
-function loadApp({ replies = {}, codec = 'h264' } = {}) {
+function loadApp({ replies = {}, codec = 'h264', listening = () => {} } = {}) {
   const elements = new Map();
   const calls = [];
   const events = {};
@@ -94,7 +94,7 @@ function loadApp({ replies = {}, codec = 'h264' } = {}) {
             return null;
           },
         },
-        event: { listen: (name, fn) => { events[name] = fn; }, emit() {} },
+        event: { listen: (name, fn) => { events[name] = fn; return listening(name); }, emit() {} },
       },
     },
     setTimeout: () => 0,
@@ -520,5 +520,24 @@ describe('Checking an output against its original', () => {
     assert.equal(app.$('#job-progress-text').textContent, '42%');
     assert.equal(app.$('#progress-bar').style.width, '42%');
     assert.equal(app.$('#live-status').textContent, "Checking the original's picture");
+  });
+});
+
+describe('Start-up', () => {
+  it('asks for the buffered log lines only once it can hear them', async () => {
+    let heard;
+    const app = loadApp({
+      listening: name => name === 'log' ? new Promise(resolve => { heard = resolve; }) : undefined,
+    });
+    app.run(`loadConfig = loadThemes = setupSplitter = setupQueueButtons = setupSettingsListeners =
+      setupProfiles = setupBottomPanel = setupLogFilters = setupContextMenu = setupDragAndDrop =
+      setupClipboardPaste = setupKeyboardShortcuts = setupDragReorder = setupColumnResize =
+      setupTooltips = setupModalButtons = setupBottomButtons = () => {};`);
+    app.doc.dispatch('DOMContentLoaded');
+    await app.settle();
+    assert.equal(app.commands().includes('attach_log_listener'), false);
+    heard();
+    await app.settle();
+    assert.equal(app.commands().includes('attach_log_listener'), true);
   });
 });
