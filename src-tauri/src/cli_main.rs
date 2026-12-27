@@ -54,6 +54,8 @@ fn main() {
         }
     }
 
+    args.output = histv_lib::ffmpeg::file_arg(&args.output);
+
     if args.list_devices {
         for card in encoder::graphics_cards() {
             println!("{}  {}  {}", card.id, card.node, card.name);
