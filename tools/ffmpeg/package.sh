@@ -13,6 +13,8 @@
 # BUILDINFO.txt or differs from the workflow. Runs under macOS bash 3.2 and MSYS2.
 
 set -euo pipefail
+# Bytes, not characters: some notices are Latin-1, which macOS awk refuses.
+export LC_ALL=C
 
 [ $# -eq 4 ] || { echo "usage: $0 <stage-dir> <ffmpeg-source-dir> <archive-path> <linux|windows|macos>" >&2; exit 2; }
 stage=$1
