@@ -11,6 +11,10 @@ use crate::events::EventSink;
 
 // ── Cached MP4Box path and version ────────────────────────────────
 
+/// Subdirectory of the app-data bin directory holding the Windows and macOS
+/// GPAC files, apart from the ffmpeg downloads.
+const GPAC_DIR: &str = "gpac";
+
 static MP4BOX_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
 /// Whether the discovered MP4Box supports the `:dvp=` DV profile syntax (GPAC >= 2.2).
 /// Set during init() after running `MP4Box -version`.
@@ -137,16 +141,15 @@ fn check_mp4box_version(path: &Path, sink: &dyn EventSink) -> bool {
     }
 }
 
-/// Check whether a binary can execute at all (exit code 0 or non-zero, as long
-/// as the OS can launch it). Returns false if the binary is missing shared
-/// libraries, has the wrong architecture, or lacks execute permission.
+/// Check whether `-version` runs and exits successfully. A missing shared
+/// library lets the process start and then fail, so launching is not enough.
 fn can_execute(path: &Path) -> bool {
     std::process::Command::new(path)
         .arg("-version")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
-        .is_ok()
+        .is_ok_and(|s| s.success())
 }
 
 /// Parse the GPAC major version from `MP4Box -version` output.
@@ -227,11 +230,8 @@ fn resolve_mp4box(resource_dir: Option<&Path>, name: &str) -> PathBuf {
     }
 
     // 3. App-data bin directory (where ffmpeg downloads go too)
-    if let Some(dir) = crate::ffmpeg::app_data_bin_dir() {
-        let p = dir.join(name);
-        if p.exists() {
-            return p;
-        }
+    if let Some(p) = crate::ffmpeg::app_data_bin_dir().and_then(|d| find_in_bin_dir(&d, name)) {
+        return p;
     }
 
     // 4. Well-known platform directories
@@ -534,10 +534,18 @@ pub async fn download_mp4box(sink: &dyn EventSink) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     extract_from_exe(&bytes, &target_dir, sink)?;
 
-    // Verify the binary exists
-    let mp4box_path = target_dir.join(format!("MP4Box{EXE_EXT}"));
-    if !mp4box_path.exists() {
-        return Err("Extraction completed but MP4Box not found".to_string());
+    // Verify the binary exists and starts
+    let mp4box_path = find_in_bin_dir(&target_dir, &format!("MP4Box{EXE_EXT}"))
+        .ok_or_else(|| "Extraction completed but MP4Box not found".to_string())?;
+    if !can_execute(&mp4box_path) {
+        #[cfg(target_os = "windows")]
+        let hint = ". Install the Microsoft Visual C++ Redistributable (x64), then try again";
+        #[cfg(not(target_os = "windows"))]
+        let hint = "";
+        return Err(format!(
+            "MP4Box was installed to {} but does not run{hint}",
+            mp4box_path.display()
+        ));
     }
 
     sink.log("[dovi] MP4Box ready!");
@@ -618,7 +626,7 @@ fn extract_from_deb(
     }
 
     // Copy the MP4Box binary as MP4Box.bin (the wrapper becomes "MP4Box")
-    if let Some(src) = find_binary_recursive(&deb_extract, "MP4Box") {
+    if let Some(src) = find_binary_recursive(&deb_extract, &|n| n == "MP4Box") {
         let real_dst = target_dir.join("MP4Box.bin");
         if std::fs::rename(&src, &real_dst).is_err() {
             std::fs::copy(&src, &real_dst).map_err(|e| format!("Could not copy MP4Box: {e}"))?;
@@ -766,23 +774,7 @@ fn extract_from_pkg(
         return Err("pkgutil extraction failed".to_string());
     }
 
-    if let Some(src) = find_binary_recursive(&expand_dir, "MP4Box") {
-        let dst = target_dir.join("MP4Box");
-        if std::fs::rename(&src, &dst).is_err() {
-            std::fs::copy(&src, &dst).map_err(|e| format!("Could not copy MP4Box: {e}"))?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&dst) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = std::fs::set_permissions(&dst, perms);
-            }
-        }
-    } else {
-        return Err("MP4Box not found in GPAC .pkg".to_string());
-    }
+    install_gpac(&expand_dir, target_dir, "MP4Box")?;
 
     // TempDir auto-cleans on drop
     Ok(())
@@ -823,31 +815,85 @@ fn extract_from_exe(
         }
     }
 
-    let mp4box_name = "MP4Box.exe";
-    if let Some(src) = find_binary_recursive(tmp_dir.path(), mp4box_name) {
-        let dst = target_dir.join(mp4box_name);
-        if std::fs::rename(&src, &dst).is_err() {
-            std::fs::copy(&src, &dst).map_err(|e| format!("Could not copy MP4Box: {e}"))?;
-        }
-    } else {
-        return Err("MP4Box.exe not found in GPAC installer".to_string());
-    }
+    install_gpac(tmp_dir.path(), target_dir, "MP4Box.exe")?;
 
     // TempDir auto-cleans on drop
     Ok(())
 }
 
-/// Recursively find a binary by name in a directory tree.
+/// Copy MP4Box and the files it loads from an unpacked GPAC installer into
+/// `target_dir/gpac`, replacing an earlier install, and return the MP4Box path.
+///
+/// Windows: MP4Box.exe needs the DLLs beside it. macOS: MP4Box loads its
+/// libraries from `lib/` beside it.
+#[cfg(all(
+    feature = "downloader",
+    any(test, target_os = "windows", target_os = "macos")
+))]
+fn install_gpac(unpacked: &Path, target_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    // The Windows installer spells it "mp4box.exe".
+    let exe = find_binary_recursive(unpacked, &|n| n.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("{name} not found in the GPAC installer"))?;
+    let source = exe.parent().unwrap_or(unpacked);
+
+    let fail = |e: std::io::Error| format!("Could not install GPAC: {e}");
+    let tmp = tempfile::tempdir_in(target_dir).map_err(fail)?;
+    let staging = tmp.path().join(GPAC_DIR);
+    std::fs::create_dir(&staging).map_err(fail)?;
+
+    for entry in std::fs::read_dir(source).map_err(fail)? {
+        let path = entry.map_err(fail)?.path();
+        let Some(file_name) = path.file_name() else {
+            continue;
+        };
+        let wanted = if path.is_dir() {
+            ["lib", "modules", "share"].iter().any(|d| file_name == *d)
+        } else {
+            path.extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("dll"))
+        };
+        if wanted {
+            std::fs::rename(&path, staging.join(file_name)).map_err(fail)?;
+        }
+    }
+    std::fs::rename(&exe, staging.join(name)).map_err(fail)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(staging.join(name), std::fs::Permissions::from_mode(0o755))
+            .map_err(fail)?;
+    }
+
+    let dest = target_dir.join(GPAC_DIR);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).map_err(fail)?;
+    }
+    std::fs::rename(&staging, &dest).map_err(fail)?;
+    Ok(dest.join(name))
+}
+
+/// MP4Box in the app-data bin directory: a full GPAC install in `gpac/`, or a
+/// file directly in it (Linux wrapper, or placed there by hand).
+fn find_in_bin_dir(bin: &Path, name: &str) -> Option<PathBuf> {
+    [bin.join(GPAC_DIR).join(name), bin.join(name)]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Recursively find a file by name in a directory tree.
 #[cfg(feature = "downloader")]
-fn find_binary_recursive(dir: &Path, name: &str) -> Option<PathBuf> {
+fn find_binary_recursive(
+    dir: &Path,
+    matches: &dyn Fn(&std::ffi::OsStr) -> bool,
+) -> Option<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file() && p.file_name().map(|n| n == name).unwrap_or(false) {
+            if p.is_file() && p.file_name().is_some_and(matches) {
                 return Some(p);
             }
             if p.is_dir() {
-                if let Some(found) = find_binary_recursive(&p, name) {
+                if let Some(found) = find_binary_recursive(&p, matches) {
                     return Some(found);
                 }
             }
@@ -902,5 +948,103 @@ mod tests {
     fn dvp_not_supported_unparseable() {
         assert!(!mp4box_supports_dvp(""));
         assert!(!mp4box_supports_dvp("not a version string"));
+    }
+
+    /// Write empty files at the `/`-separated paths under `root`.
+    fn lay_out(root: &Path, files: &[&str]) {
+        for f in files {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, f).unwrap();
+        }
+    }
+
+    /// The GPAC 26.07 Windows installer as 7z unpacks it, abridged.
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn windows_install_keeps_mp4box_beside_the_files_it_loads() {
+        let (unpacked, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        lay_out(
+            unpacked.path(),
+            &[
+                "mp4box.exe",
+                "libgpac.dll",
+                "avcodec-60.dll",
+                "SDL2.dll",
+                "share/default.cfg",
+                "sdk/lib/libgpac.lib",
+                "$PLUGINSDIR/System.dll",
+            ],
+        );
+        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box.exe").unwrap();
+        assert_eq!(exe.file_name().unwrap(), "MP4Box.exe");
+        assert!(exe.is_file());
+        let dir = exe.parent().unwrap();
+        for f in [
+            "libgpac.dll",
+            "avcodec-60.dll",
+            "SDL2.dll",
+            "share/default.cfg",
+        ] {
+            assert!(dir.join(f).is_file(), "{f} is missing");
+        }
+    }
+
+    /// The GPAC 26.07 macOS package as `pkgutil --expand-full` unpacks it, abridged.
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn macos_install_keeps_mp4box_beside_the_files_it_loads() {
+        let (unpacked, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let app = "Payload/GPAC.app/Contents/MacOS";
+        let files = [
+            "MP4Box",
+            "lib/libgpac.dylib",
+            "lib/libavcodec.60.dylib",
+            "modules/gm_validator.dylib",
+            "share/default.cfg",
+        ];
+        for f in files {
+            lay_out(unpacked.path(), &[&format!("{app}/{f}")]);
+        }
+        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box").unwrap();
+        for f in files {
+            assert!(exe.parent().unwrap().join(f).is_file(), "{f} is missing");
+        }
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn a_second_install_replaces_the_first() {
+        let bin = tempfile::tempdir().unwrap();
+        let install = |files: &[&str]| {
+            let unpacked = tempfile::tempdir().unwrap();
+            lay_out(unpacked.path(), files);
+            install_gpac(unpacked.path(), bin.path(), "MP4Box").unwrap()
+        };
+        install(&["MP4Box", "lib/old.dylib"]);
+        let exe = install(&["MP4Box", "lib/new.dylib"]);
+        let lib = exe.parent().unwrap().join("lib");
+        assert!(lib.join("new.dylib").is_file());
+        assert!(!lib.join("old.dylib").exists());
+    }
+
+    /// Earlier versions left MP4Box alone in the bin directory, without its
+    /// libraries, so a complete install has to win over it.
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn a_complete_install_wins_over_a_lone_binary_left_by_an_older_version() {
+        let (unpacked, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        lay_out(bin.path(), &["MP4Box"]);
+        lay_out(unpacked.path(), &["MP4Box", "lib/libgpac.dylib"]);
+        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box").unwrap();
+        assert_eq!(find_in_bin_dir(bin.path(), "MP4Box"), Some(exe));
+    }
+
+    /// A missing library makes the process start and then exit with an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_binary_that_exits_with_an_error_is_not_usable() {
+        assert!(!can_execute(Path::new("/usr/bin/false")));
+        assert!(can_execute(Path::new("/usr/bin/true")));
     }
 }
