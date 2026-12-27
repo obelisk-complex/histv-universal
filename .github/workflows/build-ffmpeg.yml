@@ -22,9 +22,12 @@
 # and records what it fetched; BUILDINFO.txt lists it, and the linux job packs
 # all of it into histv-ffmpeg-sources.tar (the corresponding source).
 #
-# Publishing: `experimental` (default, and every push) refreshes the moving
-# `ffmpeg-experimental` prerelease. `release` (dispatch from main or a
-# ci/ffmpeg-** branch only) creates the immutable tag
+# The macOS and Windows jobs start only after the Linux job has passed.
+#
+# Publishing happens only on a manual dispatch with `publish` ticked; a push
+# builds and uploads artefacts. `experimental` (default) refreshes the moving
+# `ffmpeg-experimental` prerelease. `release` (from main or a ci/ffmpeg-**
+# branch only) creates the immutable tag
 # ffmpeg-${FFMPEG_TAG}-histv.${HISTV_FFMPEG_REV}; bump HISTV_FFMPEG_REV for
 # every new release of the same ffmpeg version. Both attest build provenance
 # for every published archive.
@@ -36,7 +39,7 @@ on:
       publish:
         description: "Publish the built archives"
         type: boolean
-        default: true
+        default: false
       channel:
         description: "experimental: refresh the ffmpeg-experimental prerelease. release: create the versioned, immutable release"
         type: choice
@@ -475,7 +478,7 @@ jobs:
           retention-days: 30
 
   macos:
-    needs: guard
+    needs: [guard, linux]
     strategy:
       fail-fast: false
       matrix:
@@ -665,7 +668,7 @@ jobs:
           retention-days: 30
 
   windows:
-    needs: guard
+    needs: [guard, linux]
     runs-on: windows-2022
     defaults:
       run:
@@ -937,7 +940,7 @@ jobs:
     # experimental: publish whatever built, so one platform still being ironed
     # out does not block the others. release: all four archives or nothing.
     if: >-
-      ${{ !cancelled() && (github.event_name == 'push' || inputs.publish) && (
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && (
         (inputs.channel == 'release' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success') ||
         (inputs.channel != 'release' && (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success'))
       ) }}
