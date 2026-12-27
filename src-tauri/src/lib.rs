@@ -803,16 +803,49 @@ mod gui_commands {
 
     /// Why the chosen card was not used by the last detection.
     static DEVICE_NOTE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
-    /// Counts changes of card, so that of several queued only the last runs.
-    static DETECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// Which detection is the newest, so that only it reports.
+    pub static DETECTIONS: Detections = Detections(std::sync::Mutex::new(0));
     static DETECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// Tickets for detections. Starting one and reporting one take the same
+    /// lock, so an older detection cannot report after a newer one started.
+    pub struct Detections(std::sync::Mutex<u64>);
+
+    impl Detections {
+        fn latest(&self) -> std::sync::MutexGuard<'_, u64> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// Clear `done` and take the ticket to run with.
+        pub fn begin(&self, done: &AtomicBool) -> u64 {
+            let mut latest = self.latest();
+            done.store(false, Ordering::Release);
+            *latest += 1;
+            *latest
+        }
+
+        fn is_stale(&self, ticket: u64) -> bool {
+            *self.latest() != ticket
+        }
+
+        /// Set `done`, unless a newer detection has started.
+        fn finish(&self, ticket: u64, done: &AtomicBool) -> bool {
+            let latest = self.latest();
+            if *latest == ticket {
+                done.store(true, Ordering::Release);
+            }
+            *latest == ticket
+        }
+    }
+
     /// Detect the encoders for the configured card, then tell the window.
-    pub async fn run_detection(app: tauri::AppHandle, state: Arc<AppState>) {
+    /// `ticket` is from `DETECTIONS.begin`, taken when the need arose.
+    pub async fn run_detection(app: tauri::AppHandle, state: Arc<AppState>, ticket: u64) {
         let sink = tauri_sink::TauriSink::new(app.clone());
-        let ticket = DETECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
         let _one_at_a_time = DETECTING.lock().await;
-        if DETECTIONS.load(Ordering::SeqCst) != ticket {
+        if DETECTIONS.is_stale(ticket) {
             return;
         }
         let options = encoder::DetectOptions {
@@ -831,11 +864,9 @@ mod gui_commands {
         *state.detected_video_encoders.write().await = found.video;
         *state.detected_audio_encoders.write().await = found.audio;
         // A newer choice of card is waiting: it reports instead.
-        if DETECTIONS.load(Ordering::SeqCst) != ticket {
-            return;
+        if DETECTIONS.finish(ticket, &state.encoder_detection_done) {
+            let _ = app.emit("encoder-detection-done", ());
         }
-        state.encoder_detection_done.store(true, Ordering::Release);
-        let _ = app.emit("encoder-detection-done", ());
     }
 
     #[derive(serde::Serialize)]
@@ -861,18 +892,18 @@ mod gui_commands {
         state: tauri::State<'_, Arc<AppState>>,
         device: String,
     ) -> Result<bool, String> {
-        {
+        let ticket = {
             // Held so that no batch starts between the two.
             let batch = state.batch.lock().await;
             if batch.running {
                 return Err("The graphics card cannot change while files are encoding.".into());
             }
-            state.encoder_detection_done.store(false, Ordering::Release);
-        }
+            DETECTIONS.begin(&state.encoder_detection_done)
+        };
         state.config.write().await.gpu_device = device;
         let detect = !state.ffmpeg_missing.load(Ordering::Acquire);
         if detect {
-            tauri::async_runtime::spawn(run_detection(app, state.inner().clone()));
+            tauri::async_runtime::spawn(run_detection(app, state.inner().clone(), ticket));
         }
         Ok(detect)
     }
@@ -910,7 +941,8 @@ mod gui_commands {
         // Re-run encoder detection now that ffmpeg is available
         sink.log("[detect] ffmpeg downloaded, re-running encoder detection...");
         state.ffmpeg_missing.store(false, Ordering::Release);
-        run_detection(app, state.inner().clone()).await;
+        let ticket = DETECTIONS.begin(&state.encoder_detection_done);
+        run_detection(app, state.inner().clone(), ticket).await;
         Ok(())
     }
 
@@ -944,6 +976,23 @@ mod gui_commands {
     #[tauri::command]
     pub async fn download_mp4box(_app: tauri::AppHandle) -> Result<(), String> {
         Err("Download feature not available in this build.".to_string())
+    }
+
+    #[cfg(test)]
+    mod detection_tests {
+        use super::*;
+
+        #[test]
+        fn a_detection_overtaken_by_a_card_change_does_not_report() {
+            let (detections, done) = (Detections(Default::default()), AtomicBool::new(false));
+            let older = detections.begin(&done);
+            // The card changes; the newer detection has yet to run.
+            let newer = detections.begin(&done);
+            assert!(!detections.finish(older, &done));
+            assert!(!done.load(Ordering::Acquire));
+            assert!(detections.finish(newer, &done));
+            assert!(done.load(Ordering::Acquire));
+        }
     }
 }
 
@@ -1087,7 +1136,8 @@ pub fn run() {
                     return;
                 }
 
-                run_detection(handle_for_detect, state_for_detect).await;
+                let ticket = DETECTIONS.begin(&state_for_detect.encoder_detection_done);
+                run_detection(handle_for_detect, state_for_detect, ticket).await;
             });
 
             Ok(())
