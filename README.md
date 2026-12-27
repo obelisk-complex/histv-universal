@@ -10,6 +10,24 @@ It comes as a desktop app and as a command-line tool for servers ([CLI-README.md
 
 ---
 
+## Get the app
+
+These links download the latest stable release, which is 2.x until 3.0 is released.
+
+Each file is the desktop app with ffmpeg included, so there is nothing else to install.
+
+| Platform | File |
+|---|---|
+| Windows | [`histv-windows-full.zip`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-windows-full.zip) |
+| Linux | [`histv-linux-full.AppImage`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-linux-full.AppImage) |
+| Linux, sandboxed | [`histv-linux.flatpak`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-linux.flatpak) |
+| macOS, Apple Silicon | [`histv-macos-arm64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-arm64-full.dmg) |
+| macOS, Intel | [`histv-macos-x64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-x64-full.dmg) |
+
+Unzip on Windows, `chmod +x` the AppImage, or open the DMG and drag the app to Applications. The ffmpeg builds need macOS 11 or later, or Linux with glibc 2.35 or later. Command line builds and builds without ffmpeg are listed under [Download](#download).
+
+---
+
 ### Screenshots
 <details>
 
@@ -41,22 +59,11 @@ Changes on this branch that the 2.x line on `main` does not have.
 - **Classic Dark and Classic Light themes.** Two extra built-in themes hold the colours Default Dark and Default Light had before Doublet. They work under either style.
 - **Dolby Vision profile 5 files that would come out wrong now say so.** With neither MP4Box nor an ffmpeg that can write Dolby Vision, profile 5 is written as plain HDR10, which probably gives wrong colours. The pre-flight check, the CLI dry run and the encode log name the way out: install MP4Box, or use HISTV's own ffmpeg.
 - **More GPUs can encode.** Vulkan encoders (HEVC and H.264, on Linux and Windows) and Direct3D 12 encoders (Windows) are used when the vendor encoders (VAAPI, NVENC, QSV, AMF) are not available. Each is checked with a test encode at start-up. On Linux machines with two or more graphics cards, every card is checked and the fastest is used.
-- **The CLI uses your GPU too.** Auto mode now picks the same hardware encoder as the GUI, per file and per codec family. It used to stay on software.
 - **Dolby Vision needs fewer extra tools.** ffmpeg writes the Dolby Vision data itself for profile 5 and 8 sources, so audio of any codec, subtitles and MKV output all survive, and MP4Box is only needed for profile 7, when a hardware encoder is kept, or when your ffmpeg cannot write Dolby Vision itself (HISTV's own build can). Profile 5 stays profile 5 on that route. A profile 7 source is now written as profile 8.1, because the output has no enhancement layer. See [Dolby Vision and HDR10+](#dolby-vision-and-hdr10).
 - **HDR10+ is found and kept.** HDR10+ is detected wherever in the file it starts, libx265 writes the dynamic metadata itself, and hardware HEVC encoders get it injected afterwards. Where it cannot be kept with the encoder auto mode picks, the pre-flight check and the CLI dry run say so before you start, and the log always says why.
-- **Temporary files stay out of media libraries.** Encodes are staged in a hidden `.histv-tmp` folder beside the destination. After a crash, delete it by hand once no HISTV is running; it can hold a finished encode that could not be moved into place.
-- **Replace mode and Sonarr/Radarr.** A changed extension (for example .mkv to .mp4) makes them see the old file as missing, and they may delete the sidecar files they track. HISTV warns when such files are present. [Details](Sonarr-Radarr-Integration.md#changed-extensions-and-sidecar-files).
-- **Files in a nested output folder are never replaced.** When the output folder is inside a folder you added, or contains one, a file already there is kept, even with overwrite on, and the log says which. In the GUI, originals listed in the queue are not overwritten whatever their row's status.
-- **Replace source asks first.** The app confirms before a batch replaces your originals. Tick "Don't ask again" to stop the question.
-- **Dolby Vision files that only need copying keep their container.** MKV stays MKV. If the copy would lose the file's Dolby Vision record, the file is left as it is.
-- **Originals are never removed when Dolby Vision or HDR10+ is lost.** If a file's dynamic metadata cannot be kept, or a step that keeps it fails, replace mode leaves the file as it is and shows it as "Not converted", and `--delete-source` keeps the source. See [Dolby Vision and HDR10+](#dolby-vision-and-hdr10).
 - **Every source frame is kept.** Video re-encodes no longer duplicate or drop frames, so Dolby Vision and HDR10+ metadata stays lined up with its pictures.
-- **Ubuntu's ffmpeg 6.1 works with `hevc_vaapi`,** and HEVC from VAAPI now has the right frame size instead of coming out padded or a few rows short.
 - **Animated GIF, APNG and WebP work with a forced hardware encoder.** APNG files now report their duration, which they previously failed to.
-- **ffmpeg is HISTV's own build.** The `-full` builds and the Flatpak bundle ffmpeg n8.1.3 (release `ffmpeg-n8.1.3-histv.2`), and the in-app downloader fetches it first and checks its SHA-256.
 - **The encoder summary matches what will happen.** It follows each file's codec family, so H.264 sources show H.264 and a mixed queue lists every encoder in use.
-- **Start-up log lines reach the log panel,** including the encoder detection results, which the panel used to miss.
-- **The CLI no longer panics on non-ASCII file names** in the dry-run table and the live display.
 
 ## Features
 
