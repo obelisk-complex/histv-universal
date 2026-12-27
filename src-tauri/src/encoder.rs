@@ -964,20 +964,6 @@ fn dri_render_nodes(dir: &std::path::Path, sysfs: &std::path::Path, qsv: bool) -
         .collect()
 }
 
-/// The lowest-numbered render node in `dir`.
-#[cfg(all(test, target_os = "linux"))]
-fn find_dri_render_node_in(dir: &std::path::Path) -> Option<String> {
-    // No sysfs entries under `dir` itself, so node number order.
-    dri_render_nodes(dir, dir, false).into_iter().next()
-}
-
-/// Find the first available DRI render node (e.g. /dev/dri/renderD128).
-/// Returns None if no render node is found.
-#[cfg(all(test, target_os = "linux"))]
-fn find_dri_render_node() -> Option<String> {
-    find_dri_render_node_in(std::path::Path::new("/dev/dri"))
-}
-
 fn ensure_fallback(encoders: &mut Vec<EncoderInfo>, name: &str, family: &str) {
     if !encoders.iter().any(|e| e.name == name) {
         encoders.push(EncoderInfo {
@@ -7763,26 +7749,32 @@ esac
     }
 
     // ═══════════════════════════════════════════════════════════════
-    //  find_dri_render_node_in (hardware device detection)
+    //  dri_render_nodes (hardware device detection)
     // ══════════════════════════════════════════════════════════════
+
+    /// The first node in `dir`, which has no sysfs entries: node number order.
+    #[cfg(target_os = "linux")]
+    fn first_node(dir: &std::path::Path) -> Option<String> {
+        dri_render_nodes(dir, dir, false).into_iter().next()
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_found() {
+    fn test_render_nodes_found() {
         let tmp = tempfile::tempdir().unwrap();
         // Create a fake render node entry
         std::fs::File::create(tmp.path().join("renderD128")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert_eq!(result, Some(format!("{}/renderD128", tmp.path().display())));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_picks_first_numeric() {
+    fn test_render_nodes_picks_first_numeric() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::File::create(tmp.path().join("renderD129")).unwrap();
         std::fs::File::create(tmp.path().join("renderD128")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert!(result.is_some());
         let path = result.unwrap();
         assert!(path.ends_with("renderD128"));
@@ -7790,11 +7782,11 @@ esac
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_skips_card_nodes() {
+    fn test_render_nodes_skips_card_nodes() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::File::create(tmp.path().join("card0")).unwrap();
         std::fs::File::create(tmp.path().join("controlD64")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert_eq!(
             result, None,
             "card/control entries must not be treated as render nodes"
@@ -7803,16 +7795,16 @@ esac
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_empty_dir() {
+    fn test_render_nodes_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert_eq!(result, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_nonexistent_dir() {
-        let result = find_dri_render_node_in(std::path::Path::new(
+    fn test_render_nodes_nonexistent_dir() {
+        let result = first_node(std::path::Path::new(
             "/nonexistent/path/that/does/not/exist",
         ));
         assert_eq!(result, None);
@@ -7820,12 +7812,12 @@ esac
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_mixed_entries() {
+    fn test_render_nodes_mixed_entries() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::File::create(tmp.path().join("card0")).unwrap();
         std::fs::File::create(tmp.path().join("renderD128")).unwrap();
         std::fs::File::create(tmp.path().join("controlD64")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert!(result.is_some());
         assert!(result.unwrap().ends_with("renderD128"));
     }
@@ -7842,7 +7834,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_emits_hw_device_init_and_upload() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7925,7 +7917,7 @@ esac
     #[test]
     fn test_assemble_vaapi_emits_hw_device_init_and_upload() {
         // Skip if no DRI render node available (e.g. CI without GPU)
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7967,7 +7959,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_missing_render_node_still_emits_vaapi_device() {
-        // This test verifies the fallback path where find_dri_render_node()
+        // This test verifies the fallback path where no render node is found
         // returns None. We cannot control the real /dev/dri from a test, so
         // we verify the *invariant*: if the encoder is _vaapi, the args must
         // contain -vaapi_device regardless of whether a real node exists.
@@ -8004,7 +7996,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_10bit_tonemap_uses_vaapi_device() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8105,7 +8097,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_tonemap_chains_hwupload() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8148,7 +8140,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_tonemap_chains_hwupload() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8194,7 +8186,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_10bit_uses_hwaccel_decode() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8257,7 +8249,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_8bit_uses_nv12() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8294,7 +8286,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_10bit_uses_p010le() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8334,7 +8326,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_8bit_uses_nv12() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8372,7 +8364,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_colour_metadata_present_for_vaapi_hwaccel_decode() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -8460,7 +8452,7 @@ esac
     #[cfg(target_os = "linux")]
     #[test]
     fn test_colour_metadata_absent_for_vaapi_8bit() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
