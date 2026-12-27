@@ -34,6 +34,7 @@ skip_pin() {
   case "$platform:$1" in
     macos:NVHEADERS_* | macos:AMF_* | macos:LIBVPL_* | macos:VULKAN_*) return 0 ;;
     macos:ZLIB_* | macos:LIBDRM_* | macos:LIBVA_*) return 0 ;;
+    linux:LIBICONV_* | macos:LIBICONV_*) return 0 ;;
     windows:LIBDRM_* | windows:LIBVA_*) return 0 ;;
   esac
   return 1
@@ -56,7 +57,15 @@ workflow_pins() {
     }' "$workflow"
 }
 
-cp "$ffsrc/COPYING.GPLv3" "$stage/LICENSE.txt"
+# The GPL, then the notices of linked libraries whose licence asks for them to
+# travel with binaries. Those libraries are fetched beside the ffmpeg tree.
+{
+  cat "$ffsrc/COPYING.GPLv3"
+  printf '\n\n---- libaribcaption (ARIB caption decoder), MIT licence ----\n\n'
+  cat "$ffsrc/../libaribcaption/LICENSE"
+  printf '\n\n---- libzvbi (teletext decoder), LGPL-2+, built without its GPL-2.0-only files; src/ure.c: ----\n\n'
+  sed -n '1,/\*\//p' "$ffsrc/../zvbi/src/ure.c"
+} >"$stage/LICENSE.txt"
 
 config=$("$stage/ffmpeg$exe" -hide_banner -version | tr -d '\r' | sed -n 's/^configuration: //p')
 version=$("$stage/ffmpeg$exe" -hide_banner -version | tr -d '\r' | sed -n '1p')
@@ -75,7 +84,7 @@ compiler=$(cc --version 2>/dev/null | head -n 1 || true)
     echo "build run: ${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY/actions/runs/${GITHUB_RUN_ID:-}"
   fi
   echo
-  echo "Source pins (all upstream, no source patches applied):"
+  echo "Source pins (all upstream; patches are listed below):"
   workflow_pins | LC_ALL=C sort | while IFS= read -r pin; do
     key=${pin%%=*}
     skip_pin "$key" && continue
@@ -91,14 +100,21 @@ compiler=$(cc --version 2>/dev/null | head -n 1 || true)
     esac
   done <"$HISTV_SOURCES"
   echo
+  echo "Patches applied (SHA-256, under tools/ffmpeg/patches/; a directory names"
+  echo "the library, the rest are for ffmpeg):"
+  (cd "$(dirname "$0")/patches" && for p in *.patch */*.patch; do
+    echo "  $(sha256 "$p" | awk '{ print $1 }')  $p"
+  done)
+  echo
   echo "ffmpeg configuration:"
   echo "  $config"
   echo
   echo "Corresponding source: histv-ffmpeg-sources.tar, published with this"
   echo "archive (same release), holds every source above as fetched (tarballs) or"
-  echo "as a git archive at the listed commit, plus the build recipe. This binary"
-  echo "is built only from those sources, unmodified. LICENSE.txt is the GNU GPL v3"
-  echo "under which the combined binary is distributed."
+  echo "as a git archive at the listed commit, plus the build recipe and the"
+  echo "patches. This binary is built only from those sources and patches."
+  echo "LICENSE.txt is the GNU GPL v3, under which the combined binary is"
+  echo "distributed, followed by third-party notices."
 } >"$stage/BUILDINFO.txt"
 
 # Every pin that applies here must appear in BUILDINFO.txt with the workflow's value.

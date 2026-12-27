@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:19:56 -0700
+Subject: [PATCH] avformat/mov, movenc: keep season and episode numbers above
+ 255
+
+tves and tvsn hold a four-byte integer. The reader used only the last byte of
+it, and the writer held the value in a uint8_t: season 2020 came out as 228.
+---
+ libavformat/mov.c    | 11 ++++++-----
+ libavformat/movenc.c |  2 +-
+ 2 files changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index 0b6d1b77ac..bea12906d6 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -111,13 +111,14 @@ static int mov_metadata_track_or_disc_number(MOVContext *c, AVIOContext *pb,
+ static int mov_metadata_int8_bypass_padding(MOVContext *c, AVIOContext *pb,
+                                             unsigned len, const char *key)
+ {
+-    /* bypass padding bytes */
+-    avio_r8(pb);
+-    avio_r8(pb);
+-    avio_r8(pb);
++    /* A big-endian integer, four bytes as iTunes, movenc and MP4Box write it. */
++    uint32_t val = 0;
++
++    for (unsigned i = 0; i < FFMIN(len, 4); i++)
++        val = val << 8 | avio_r8(pb);
+ 
+     c->fc->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+-    av_dict_set_int(&c->fc->metadata, key, avio_r8(pb), 0);
++    av_dict_set_int(&c->fc->metadata, key, val, 0);
+ 
+     return 0;
+ }
+diff --git a/libavformat/movenc.c b/libavformat/movenc.c
+index 5b66ba4479..400a850d51 100644
+--- a/libavformat/movenc.c
++++ b/libavformat/movenc.c
+@@ -4720,7 +4720,7 @@ static int mov_write_int8_metadata(AVFormatContext *s, AVIOContext *pb,
+                                    int len)
+ {
+     AVDictionaryEntry *t = NULL;
+-    uint8_t num;
++    uint32_t num;
+     int size = 24 + len;
+ 
+     if (len != 1 && len != 4)

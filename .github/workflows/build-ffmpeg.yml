@@ -11,7 +11,9 @@
 # dav1d (software AV1 decode) + zimg (zscale tonemap) + opus/vorbis/lame audio +
 # HW accel, with network/devices/ffplay stripped (lavfi kept: histv's encoder
 # detection reads `-f lavfi`). No Dolby Vision in ffmpeg (histv does DV/HDR10+
-# in Rust). No source patches.
+# in Rust). The few source patches are in tools/ffmpeg/patches/; every job
+# applies all of them (tools/ffmpeg/patch.sh; ffmpeg's at the top level,
+# a library's in a directory of its name).
 #
 # tools/ffmpeg/verify.sh is the conformance check every job runs against the
 # stripped binaries before packaging; tools/ffmpeg/package.sh writes the
@@ -22,9 +24,12 @@
 # and records what it fetched; BUILDINFO.txt lists it, and the linux job packs
 # all of it into histv-ffmpeg-sources.tar (the corresponding source).
 #
-# Publishing: `experimental` (default, and every push) refreshes the moving
-# `ffmpeg-experimental` prerelease. `release` (dispatch from main or a
-# ci/ffmpeg-** branch only) creates the immutable tag
+# The macOS and Windows jobs start only after the Linux job has passed.
+#
+# Publishing happens only on a manual dispatch with `publish` ticked; a push
+# builds and uploads artefacts. `experimental` (default) refreshes the moving
+# `ffmpeg-experimental` prerelease. `release` (from main or a ci/ffmpeg-**
+# branch only) creates the immutable tag
 # ffmpeg-${FFMPEG_TAG}-histv.${HISTV_FFMPEG_REV}; bump HISTV_FFMPEG_REV for
 # every new release of the same ffmpeg version. Both attest build provenance
 # for every published archive.
@@ -36,7 +41,7 @@ on:
       publish:
         description: "Publish the built archives"
         type: boolean
-        default: true
+        default: false
       channel:
         description: "experimental: refresh the ffmpeg-experimental prerelease. release: create the versioned, immutable release"
         type: choice
@@ -59,13 +64,13 @@ concurrency:
 
 env:
   # Bump for every published release of the same FFMPEG_TAG.
-  HISTV_FFMPEG_REV: "2"
+  HISTV_FFMPEG_REV: "1"
   # Source pins, recorded in each archive's BUILDINFO.txt. Tarballs are
   # checked against their SHA-256; git sources are fetched at *_COMMIT and the
   # fetch fails if *_TAG no longer points at it. Bump tag and commit together
   # (git ls-remote <repo> 'refs/tags/<tag>^{}'), never to a floating branch.
-  FFMPEG_TAG: "n8.1.3"
-  FFMPEG_COMMIT: "1041abdc962f4cc4f394aa8de9dc5236c0c3b9e7" # n8.1.3
+  FFMPEG_TAG: "n8.1.4"
+  FFMPEG_COMMIT: "b591b1fc0f69af869a2462963b96ef8aeeb456b6" # n8.1.4
   X264_COMMIT: "b35605ace3ddf7c1a5d67a2eb553f034aef41d55" # videolan/x264 stable
   X265_VER: "4.2" # videolan release tarball; 4.2 CMakeLists is CMake-4.x clean (4.1 set removed policies to OLD)
   X265_SHA256: "40b1ea0453e0309f0eba934e0ddf533f8f6295966679e8894e8f1c1c8d5e1210"
@@ -95,8 +100,21 @@ env:
   # built against this libva version or older. Keep it at the newest release.
   LIBVA_URL: "https://github.com/intel/libva/releases/download/2.24.1/libva-2.24.1.tar.bz2"
   LIBVA_SHA256: "eec6050b52876f229bd35e9df17cd31a06785e18e6f7990c445b584628483d67"
-  NVHEADERS_TAG: "n12.2.72.0"
-  NVHEADERS_COMMIT: "c69278340ab1d5559c7d7bf0edf615dc33ddbba7" # n12.2.72.0
+  # Sets the oldest NVIDIA driver NVENC accepts: SDK 13.0 needs 570.0 on Linux
+  # and Windows (13.1 would need 610.0).
+  NVHEADERS_TAG: "n13.0.19.1"
+  NVHEADERS_COMMIT: "88fee5c37318c991a8762d423530f91681e32e3a" # n13.0.19.1
+  # ARIB STD-B24 caption decoding, MIT. Built without its renderer: HISTV wants
+  # the text, and the renderer needs FreeType and Fontconfig.
+  ARIBCAPTION_TAG: "v1.1.2"
+  ARIBCAPTION_COMMIT: "c64c23b8905ba514b87c9789269e9f66f949ffe0" # v1.1.2
+  # Teletext decoding, LGPL-2+. patches/zvbi/ leaves out its GPL-2.0-only files,
+  # which cannot go into a GPLv3 build.
+  ZVBI_TAG: "v0.2.47"
+  ZVBI_COMMIT: "a6d4b371440e1e43952b8cb2fab0050f1249e23a" # v0.2.47
+  # zvbi needs iconv. Windows has none of its own; LGPL-2.1+. windows only.
+  LIBICONV_URL: "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.19.1.tar.gz"
+  LIBICONV_SHA256: "9a06844846d664d7122161700c10a64480d7c7bcead3091925a785b38c91edab"
   # Vulkan video encode (h264/hevc/av1_vulkan), linux + windows. Header-only:
   # ffmpeg dlopens the system loader (libvulkan.so.1 / vulkan-1.dll) at run
   # time, so the binary starts without one. av1_vulkan needs headers >= 1.4.317.
@@ -139,7 +157,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             nasm cmake ninja-build meson pkg-config build-essential git \
-            autoconf automake libtool curl ca-certificates xz-utils bzip2
+            autoconf automake libtool gettext autopoint curl ca-certificates xz-utils bzip2
           echo "PREFIX=$HOME/ffbuild/prefix" >> "$GITHUB_ENV"
           echo "SRC=$HOME/ffbuild/src" >> "$GITHUB_ENV"
           echo "TOOLS=$GITHUB_WORKSPACE/tools/ffmpeg" >> "$GITHUB_ENV"
@@ -366,11 +384,43 @@ jobs:
           ninja -C libvpl/_build
           ninja -C libvpl/_build install
 
+      - name: Build libaribcaption (ARIB captions, static, decoder only)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/xqq/libaribcaption.git "$ARIBCAPTION_TAG" "$ARIBCAPTION_COMMIT" libaribcaption
+          bash "$TOOLS/patch.sh" libaribcaption libaribcaption
+          cmake -S libaribcaption -B libaribcaption/_build -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+            -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_NO_RENDERER=ON
+          ninja -C libaribcaption/_build install
+          # As for x265: no run-time dependency on libgcc_s.so.1.
+          sed -i 's/-lgcc_s//g' "$PREFIX/lib/pkgconfig/libaribcaption.pc"
+
+      - name: Build zvbi (teletext, static)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/zapping-vbi/zvbi.git "$ZVBI_TAG" "$ZVBI_COMMIT" zvbi
+          bash "$TOOLS/patch.sh" zvbi zvbi
+          cd zvbi
+          ./autogen.sh
+          # Decoding only: no capture drivers, proxy daemon, PNG export or NLS.
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic \
+            --disable-nls --disable-proxy --disable-v4l --disable-dvb --disable-bktr \
+            --disable-examples --disable-tests --without-doxygen --without-x \
+            ac_cv_lib_png_png_destroy_write_struct=no
+          # Serial: the two font rules share one helper program and race under -j.
+          make -C src
+          make -C src install
+          make install-pkgconfigDATA
+
       - name: Configure + build ffmpeg
         run: |
           set -euo pipefail
           cd "$SRC"
           bash "$TOOLS/fetch.sh" --git https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_TAG" "$FFMPEG_COMMIT" ffmpeg
+          bash "$TOOLS/patch.sh" ffmpeg
           cd ffmpeg
           # --disable-autodetect: only what is named here gets linked, so the
           # runner's preinstalled -dev packages (X11, xcb, bz2, lzma, ...) cannot
@@ -390,7 +440,7 @@ jobs:
             --disable-network --disable-indevs --enable-indev=lavfi --disable-outdevs \
             --enable-zlib \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdav1d --enable-libzimg \
-            --enable-libopus --enable-libvorbis --enable-libmp3lame \
+            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption --enable-libzvbi \
             --enable-vaapi --enable-libdrm \
             --enable-ffnvcodec --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc \
             --enable-amf --enable-libvpl --enable-vulkan \
@@ -442,7 +492,8 @@ jobs:
           mkdir -p "$out/tarballs" "$out/git" "$out/recipe/.github/workflows"
           {
             echo "Corresponding source for histv ffmpeg ${FFMPEG_TAG}-histv.${HISTV_FFMPEG_REV}"
-            echo "(all upstream, unmodified; build recipe in recipe/)"
+            echo "(upstream as fetched; ffmpeg is built with the patches in"
+            echo "recipe/tools/ffmpeg/patches/; build recipe in recipe/)"
             echo
           } >"$out/SOURCES.txt"
           while IFS="$(printf '\t')" read -r kind dest a b c; do
@@ -475,7 +526,7 @@ jobs:
           retention-days: 30
 
   macos:
-    needs: guard
+    needs: [guard, linux]
     strategy:
       fail-fast: false
       matrix:
@@ -502,7 +553,7 @@ jobs:
       - name: Install build tooling
         run: |
           set -euo pipefail
-          brew install nasm cmake ninja meson pkg-config autoconf automake libtool
+          brew install nasm cmake ninja meson pkg-config autoconf automake libtool gettext
           echo "PREFIX=$HOME/ffbuild/prefix" >> "$GITHUB_ENV"
           echo "SRC=$HOME/ffbuild/src" >> "$GITHUB_ENV"
           echo "TOOLS=$GITHUB_WORKSPACE/tools/ffmpeg" >> "$GITHUB_ENV"
@@ -612,11 +663,42 @@ jobs:
           make -j"$(sysctl -n hw.ncpu)"
           make install
 
+      - name: Build libaribcaption (ARIB captions, static, decoder only)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/xqq/libaribcaption.git "$ARIBCAPTION_TAG" "$ARIBCAPTION_COMMIT" libaribcaption
+          bash "$TOOLS/patch.sh" libaribcaption libaribcaption
+          cmake -S libaribcaption -B libaribcaption/_build -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+            -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_NO_RENDERER=ON
+          ninja -C libaribcaption/_build install
+
+      - name: Build zvbi (teletext, static)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/zapping-vbi/zvbi.git "$ZVBI_TAG" "$ZVBI_COMMIT" zvbi
+          bash "$TOOLS/patch.sh" zvbi zvbi
+          cd zvbi
+          export PATH="$(brew --prefix gettext)/bin:$PATH"
+          ./autogen.sh
+          # Decoding only: no capture drivers, proxy daemon, PNG export or NLS.
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic \
+            --disable-nls --disable-proxy --disable-v4l --disable-dvb --disable-bktr \
+            --disable-examples --disable-tests --without-doxygen --without-x \
+            ac_cv_lib_png_png_destroy_write_struct=no
+          # Serial: the two font rules share one helper program and race under -j.
+          make -C src
+          make -C src install
+          make install-pkgconfigDATA
+
       - name: Configure + build ffmpeg
         run: |
           set -euo pipefail
           cd "$SRC"
           bash "$TOOLS/fetch.sh" --git https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_TAG" "$FFMPEG_COMMIT" ffmpeg
+          bash "$TOOLS/patch.sh" ffmpeg
           cd ffmpeg
           # --disable-autodetect: Homebrew lives in the default search path on
           # Intel runners (/usr/local), so autodetected xz/iconv/etc. would link
@@ -634,7 +716,7 @@ jobs:
             --disable-network --disable-indevs --enable-indev=lavfi --disable-outdevs \
             --enable-zlib \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdav1d --enable-libzimg \
-            --enable-libopus --enable-libvorbis --enable-libmp3lame \
+            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption --enable-libzvbi \
             --enable-videotoolbox --enable-audiotoolbox \
             --arch=${{ matrix.ffarch }} --enable-runtime-cpudetect
           make -j"$(sysctl -n hw.ncpu)"
@@ -665,7 +747,7 @@ jobs:
           retention-days: 30
 
   windows:
-    needs: guard
+    needs: [guard, linux]
     runs-on: windows-2022
     defaults:
       run:
@@ -689,7 +771,7 @@ jobs:
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-pkgconf
-            autoconf automake libtool
+            autoconf automake libtool gettext-devel
 
       - name: Prepare prefix
         run: |
@@ -864,11 +946,46 @@ jobs:
           ninja -C libvpl/_build
           ninja -C libvpl/_build install
 
+      - name: Build libaribcaption (ARIB captions, static, decoder only)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/xqq/libaribcaption.git "$ARIBCAPTION_TAG" "$ARIBCAPTION_COMMIT" libaribcaption
+          bash "$TOOLS/patch.sh" libaribcaption libaribcaption
+          cmake -S libaribcaption -B libaribcaption/_build -G Ninja -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+            -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_NO_RENDERER=ON
+          ninja -C libaribcaption/_build install
+
+      - name: Build zvbi (teletext, static)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" "$LIBICONV_URL" "$LIBICONV_SHA256" libiconv
+          (cd libiconv &&
+            ./configure --prefix="$PREFIX" --enable-static --disable-shared --disable-nls &&
+            make -j"$(nproc)" && make install)
+          bash "$TOOLS/fetch.sh" --git https://github.com/zapping-vbi/zvbi.git "$ZVBI_TAG" "$ZVBI_COMMIT" zvbi
+          bash "$TOOLS/patch.sh" zvbi zvbi
+          cd zvbi
+          ./autogen.sh
+          # Decoding only: no capture drivers, proxy daemon, PNG export or NLS.
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic \
+            --disable-nls --disable-proxy --disable-v4l --disable-dvb --disable-bktr \
+            --disable-examples --disable-tests --without-doxygen --without-x \
+            ac_cv_lib_png_png_destroy_write_struct=no \
+            CPPFLAGS="-I$PREFIX/include" LDFLAGS="-L$PREFIX/lib"
+          # Serial: the two font rules share one helper program and race under -j.
+          make -C src
+          make -C src install
+          make install-pkgconfigDATA
+
       - name: Configure + build ffmpeg
         run: |
           set -euo pipefail
           cd "$SRC"
           bash "$TOOLS/fetch.sh" --git https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_TAG" "$FFMPEG_COMMIT" ffmpeg
+          bash "$TOOLS/patch.sh" ffmpeg
           cd ffmpeg
           # --disable-autodetect as on linux/macOS: otherwise MSYS2's own bzip2,
           # xz, libiconv and zlib link statically into the exe, unpinned.
@@ -895,7 +1012,7 @@ jobs:
             --disable-network --disable-indevs --enable-indev=lavfi --disable-outdevs \
             --enable-zlib \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdav1d --enable-libzimg \
-            --enable-libopus --enable-libvorbis --enable-libmp3lame \
+            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption --enable-libzvbi \
             --enable-ffnvcodec --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc \
             --enable-d3d11va --enable-dxva2 --enable-d3d12va --enable-amf --enable-libvpl --enable-vulkan \
             --disable-filter=amf_capture,sr_amf,vpp_amf \
@@ -937,7 +1054,7 @@ jobs:
     # experimental: publish whatever built, so one platform still being ironed
     # out does not block the others. release: all four archives or nothing.
     if: >-
-      ${{ !cancelled() && (github.event_name == 'push' || inputs.publish) && (
+      ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && (
         (inputs.channel == 'release' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success') ||
         (inputs.channel != 'release' && (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success'))
       ) }}
@@ -1006,4 +1123,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --latest=false \
             --title "ffmpeg ${FFMPEG_TAG} for histv (build ${HISTV_FFMPEG_REV})" \
-            --notes "Histv-tailored static ffmpeg/ffprobe built from pinned, unmodified upstream source (ffmpeg ${FFMPEG_TAG}). Archives: linux-x64 (.tar.gz), macos-arm64, macos-x64 and windows-x64 (.zip), each with SHA256SUMS, LICENSE.txt (GPL v3) and BUILDINFO.txt. histv-ffmpeg-sources.tar is the corresponding source for all four. SHA256SUMS on this release covers all five assets, and each has a build-provenance attestation (gh attestation verify <file> -R ${GITHUB_REPOSITORY}). Assets on this tag are never replaced."
+            --notes "Histv-tailored static ffmpeg/ffprobe built from pinned upstream source (ffmpeg ${FFMPEG_TAG}, with the patches in tools/ffmpeg/patches/). Archives: linux-x64 (.tar.gz), macos-arm64, macos-x64 and windows-x64 (.zip), each with SHA256SUMS, LICENSE.txt (GPL v3 and third-party notices) and BUILDINFO.txt. histv-ffmpeg-sources.tar is the corresponding source for all four. SHA256SUMS on this release covers all five assets, and each has a build-provenance attestation (gh attestation verify <file> -R ${GITHUB_REPOSITORY}). Assets on this tag are never replaced."
