@@ -62,6 +62,13 @@ for spec in "hevc libx265 hevc_vaapi hevc_vulkan" "h264 libx264 h264_vaapi h264_
       name="$enc $ext $sz"
       run_cli "an-$enc-$ext-$sz" "$src" -c "$fam" -e "$enc" -b 100
       cli_ok "$name" || continue
+      if [ "$ext" = webp ]; then
+        # The WebP pipe prints no command line; ffmpeg names the encoder in the tag.
+        tag=$("$FFPROBE" -v error -select_streams v:0 -show_entries stream_tags=ENCODER -of default=nw=1:nk=1 "$CLI_OUT" | head -n 1)
+        case "$tag" in *" $enc") verdict "$name: encoder" 0 "$tag" ;; *) verdict "$name: encoder" 1 "want $enc, tag '$tag'" ;; esac
+      else
+        expect_encoder "$name" "$enc"
+      fi
       expect_eq "$name: codec" "$(probe_v "$CLI_OUT" codec_name)" "$fam"
       expect_eq "$name: container size" "$(probe_v "$CLI_OUT" width)x$(probe_v "$CLI_OUT" height)" "$want"
       expect_eq "$name: decoded size" "$(frame_v "$CLI_OUT" width)x$(frame_v "$CLI_OUT" height)" "$want"

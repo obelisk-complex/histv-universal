@@ -55,25 +55,25 @@ Exit status is 0 when nothing FAILed, 1 otherwise, 2 for a usage error.
 | XPASS | an assertion marked as a known defect held; the defect may be fixed |
 | SKIP | not run: device, tool or ffmpeg capability absent (the reason is printed) |
 
-An XFAIL is only ever declared in `lib.sh` (`size_defect`) with its reason.
-An unexplained failure stays a FAIL.
+An XFAIL needs a documented reason passed to `verdict`; none is declared at
+present. An unexplained failure stays a FAIL.
 
 ## Suites
 
 | Suite | Covers |
 |---|---|
-| `encoders` | every encoder the app can pick, per codec (H.264, HEVC, AV1) and rate-control arm: VBR; constant quality (CQP); CRF for software encoders. Checks the encode decodes, the codec, the rate-control flag on the command line, that the quality flag changes the output (two values, two sizes; an ignored AVOption is only a warning), and that VBR lands near the target |
-| `size-colour` | picture size at 640x360, 1920x1080 and 1000x562, in the container and as decoded; colour primaries, transfer and matrix (BT.709 SDR, BT.2020 PQ HDR) in the container and in the bitstream; 10-bit output for HDR |
+| `encoders` | every encoder the app can pick, per codec (H.264, HEVC, AV1) and rate-control arm: VBR; constant quality (CQP); CRF for software encoders. Checks the encode decodes, the codec, that the forced encoder is the one that ran, the rate-control flag on the command line, that the quality flag changes the output (two values, two sizes; an ignored AVOption is only a warning), and that VBR lands near the target. Tone-mapped 10-bit sources stay 10-bit; a 10-bit source on a hardware H.264 encoder goes to libx264 |
+| `size-colour` | picture size at 640x360, 1920x1080 and 1000x562, in the container and as decoded; the encoder that ran; colour primaries, transfer and matrix (BT.709 SDR, BT.2020 PQ HDR) in the container and in the bitstream; 10-bit output for HDR |
 | `animated` | GIF and animated WebP (through the app's own compositor) at an even and an odd size, with software and hardware encoders; APNG once, at the even size, with libx265: codec, even-padded size, duration |
 | `hdr10plus` | HDR10+ per-frame metadata compared with the source in display order, with B-frames in the source: the libx265 route, the hardware route (extract, encode without B-frames, inject; static HDR10 only for `hevc_vaapi` on ffmpeg older than 7), the copy route, and the SDR route (metadata must be gone) |
 
-Known defects declared XFAIL:
+### Hardware AV1 sizes
 
-- `av1_vulkan` (n8.1.3): the aligned surface size is written as the AV1 frame
-  size, so the container and the decoder report 640x368, 1920x1088, 1024x576.
-- `av1_vaapi` on AMD VCN (Mesa radeonsi): the stream decodes taller than asked
-  (640x362, 1920x1082, 1024x576); the container is right. Only declared when
-  the lowest render node is an AMD GPU.
+AMD VCN AV1 encoders pad some sizes (640x360, 1920x1080, 1000x562 among them),
+and the app encodes those with libsvtav1. The harness asks ffmpeg itself which
+sizes each encoder writes exactly: the other sizes must show that swap and its
+log line, and the rate-control and colour checks run the hardware encoder at
+640x384 or the next exact size.
 
 ### Not rebuilt
 
@@ -106,23 +106,16 @@ at 320x180.
 
 ## Last run
 
-2026-11-26, Linux x86-64, AMD GPUs with Mesa radeonsi, headless.
+2026-12-27, Linux x86-64, RX 7900 XTX with Mesa radeonsi, headless.
 
 | ffmpeg | PASS | FAIL | XFAIL | XPASS | SKIP |
 |---|---|---|---|---|---|
-| n8.1.3, `ffmpeg-n8.1.3-histv.2` (linux-x64 archive, sha256 checked) | 295 | 0 | 10 | 0 | 12 |
-| 6.1.1-3ubuntu5 (`/usr/bin/ffmpeg`), sources made by the n8.1.3 build | 208 | 0 | 3 | 0 | 22 |
+| n8.1.3, `ffmpeg-n8.1.3-histv.2` | 430 | 0 | 0 | 0 | 12 |
+| n8.1.4 (local build) | 430 | 0 | 0 | 0 | 12 |
+| 6.1.1-3ubuntu5 (`/usr/bin/ffmpeg`), sources made by the n8.1.3 build | 296 | 0 | 0 | 0 | 22 |
 
-The 10 XFAIL on n8.1.3: `av1_vulkan` container and decoded size at three sizes
-(6), once more in the encoder matrix (1), and `av1_vaapi` decoded size at three
-sizes (3). On 6.1.1 only the `av1_vaapi` three remain. The 12 and 22 SKIP are
-the encoders listed above as absent, plus the Vulkan encoders and the libx265
-HDR10+ route on 6.1.1. No XPASS: both known defects are still present.
-
-Nothing failed unexplained. The APNG probe failure of the previous run
-(`histv-cli` could not read a duration from an APNG written by ffmpeg, so the
-`animated` suite failed on both builds) is fixed: the probe reads the largest
-packet pts + duration as a last tier, and the APNG case passes on both builds.
+The 12 and 22 SKIP are the encoders listed above as absent, plus the Vulkan
+encoders and the libx265 HDR10+ route on 6.1.1.
 
 On 6.1.1 the `hevc_vaapi` route of `hdr10plus` passes with the outcome the app
 gives there: static HDR10, not HDR10+. AMD (Mesa) `hevc_vaapi` writes a
