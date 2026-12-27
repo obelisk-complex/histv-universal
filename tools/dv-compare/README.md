@@ -64,7 +64,7 @@ Two more controls cover a source that stores parameter sets after an RPU (`fixtu
 | with HISTV's input filter (`-bsf:v:0 hevc_mp4toannexb,extract_extradata=remove=1`) | `rpu_present`, `rpu_frames`, `ext_blocks` all `PASS` |
 | without it | `ext_blocks` `DIFFERENT` |
 
-The second control is the reason the filter exists. If it starts to fail, ffmpeg's hevc decoder has begun to read an RPU that is not the last NAL unit of its packet, and the filter can go. Last run: 16 of 16 with ffmpeg n8.1.3; 14 of 14 and 2 skipped with ffmpeg 6.1.1.
+The second control is the reason the filter exists. If it starts to fail, ffmpeg's hevc decoder has begun to read an RPU that is not the last NAL unit of its packet, and the filter can go. HISTV's own build from n8.1.4 is patched to do that (`tools/ffmpeg/patches/`), so against it this control fails; the filter stays while the app pins an older build. Last run: 16 of 16 with ffmpeg n8.1.3; 14 of 14 and 2 skipped with ffmpeg 6.1.1.
 
 ## Worked example: profile 5, 4K, software libx265
 

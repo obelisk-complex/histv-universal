@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:19:56 -0700
+Subject: [PATCH] avformat/movenc: write other tags to MP4 as freeform atoms
+
+A file tag without an iTunes atom of its own was dropped unless
+use_metadata_tags was set, which writes no cover art and none of the iTunes
+atoms. Write such tags as "----" atoms (mean com.apple.iTunes), which mov.c
+already reads back under the same name.
+---
+ libavformat/movenc.c | 65 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 65 insertions(+)
+
+diff --git a/libavformat/movenc.c b/libavformat/movenc.c
+index 400a850d51..d8af8d10a0 100644
+--- a/libavformat/movenc.c
++++ b/libavformat/movenc.c
+@@ -4768,6 +4768,69 @@ static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
+     return pos ? update_size(pb, pos) : 0;
+ }
+ 
++/* Whether a file tag has an atom of its own, or is one the muxer makes. */
++static int mov_tag_has_atom(AVFormatContext *s, const AVDictionaryEntry *t)
++{
++    static const char *const keys[] = {
++        "title", "artist", "album_artist", "composer", "album", "date",
++        "encoding_tool", "comment", "genre", "copyright", "grouping", "lyrics",
++        "description", "synopsis", "show", "episode_id", "network", "keywords",
++        "episode_sort", "season_number", "media_type", "hd_video",
++        "gapless_playback", "compilation", "track", "disc", "tmpo", "location",
++        /* written elsewhere, or true only of the input */
++        "major_brand", "minor_version", "compatible_brands", "encoder",
++        "creation_time", "timecode", "duration", "iTunSMPB", "cdec",
++    };
++
++    for (int i = 0; i < FF_ARRAY_ELEMS(keys); i++) {
++        size_t len = strlen(keys[i]);
++        const AVDictionaryEntry *base;
++
++        if (av_strncasecmp(t->key, keys[i], len))
++            continue;
++        if (!t->key[len])
++            return 1;
++        /* "title-eng" beside an equal "title" gives that atom its language. */
++        if (t->key[len] == '-' && strlen(t->key + len + 1) == 3 &&
++            (base = av_dict_get(s->metadata, keys[i], NULL, 0)) &&
++            !strcmp(base->value, t->value))
++            return 1;
++    }
++    return 0;
++}
++
++static void mov_write_freeform_string(AVIOContext *pb, const char *box,
++                                      const char *str)
++{
++    size_t len = strlen(str);
++
++    avio_wb32(pb, 12 + len);
++    ffio_wfourcc(pb, box);
++    avio_wb32(pb, 0); /* version + flags */
++    avio_write(pb, str, len);
++}
++
++/* Tags without an atom of their own, as iTunes "----" freeform atoms. */
++static void mov_write_freeform_tags(AVIOContext *pb, AVFormatContext *s)
++{
++    const AVDictionaryEntry *t = NULL;
++
++    while ((t = av_dict_iterate(s->metadata, t))) {
++        int64_t pos;
++
++        if (!t->key[0] || !t->value[0] || mov_tag_has_atom(s, t))
++            continue;
++
++        pos = avio_tell(pb);
++        avio_wb32(pb, 0); /* size */
++        ffio_wfourcc(pb, "----");
++        mov_write_freeform_string(pb, "mean", "com.apple.iTunes");
++        mov_write_freeform_string(pb, "name", t->key);
++        mov_write_string_data_tag(pb, t->value, 0, 1);
++        update_size(pb, pos);
++    }
++}
++
+ /* iTunes meta data list */
+ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
+                               AVFormatContext *s)
+@@ -4806,6 +4869,8 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
+     mov_write_trkn_tag(pb, mov, s, 0); // track number
+     mov_write_trkn_tag(pb, mov, s, 1); // disc number
+     mov_write_tmpo_tag(pb, s);
++    if (mov->mode & (MODE_MP4 | MODE_IPOD))
++        mov_write_freeform_tags(pb, s);
+     return update_size(pb, pos);
+ }
+ 

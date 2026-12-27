@@ -419,9 +419,11 @@ pub fn carry_args(tags: &Tags, to_mp4: bool) -> Vec<String> {
             }
         }
     }
-    // ffmpeg writes other tags to MP4 only as "mdta" keys, and then writes no
-    // cover and none of the atoms players read. So only where there are
-    // neither; otherwise the completeness check names the tag it misses.
+    // Unpatched ffmpeg writes other tags to MP4 only as "mdta" keys, and then
+    // writes no cover and none of the atoms players read. So only where there
+    // are neither; otherwise the completeness check names the tag it misses.
+    // HISTV's own ffmpeg (tools/ffmpeg/patches/, from n8.1.4) also writes them
+    // beside both, as "----" atoms, with no argument here.
     let (standard, custom): (Vec<&str>, Vec<&str>) = tags
         .file
         .iter()
@@ -619,7 +621,8 @@ mod tests {
         assert!(survive(&of("01", "05"), &of("1", "6")).is_err());
     }
 
-    /// MP4Box holds a season or episode in one byte.
+    /// MP4Box writes all four bytes, but ffprobe without HISTV's patches reads
+    /// the last one only.
     #[test]
     fn mp4box_is_given_no_number_above_a_byte() {
         let source = tags(r#"{"format":{"tags":{"season_number":"2020","episode_sort":"255"}}}"#);

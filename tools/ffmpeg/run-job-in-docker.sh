@@ -17,6 +17,9 @@
 # runs as root), DEBIAN_FRONTEND=noninteractive, and none of the runner image's
 # preinstalled software.
 #
+# DOCKER_ARGS, if set, is passed to docker run (split on spaces), e.g.
+# "--name my-build --cpuset-cpus=0-5 --memory=16g".
+#
 # Needs: docker, python3 with PyYAML on the host.
 
 set -euo pipefail
@@ -101,7 +104,8 @@ exit $status
 SH
 chmod +x "$work/steps/driver.sh"
 
-docker run --rm \
+# shellcheck disable=SC2086 # DOCKER_ARGS is meant to split
+docker run --rm ${DOCKER_ARGS:-} \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
   -v "$work:/work" -v "$work/home:/root" \
   "$image" /work/steps/driver.sh

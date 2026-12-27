@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 09:21:01 -0700
+Subject: [PATCH] avcodec/libaribcaption: build against a libaribcaption
+ without the renderer
+
+With ARIBCC_NO_RENDERER the library decodes caption text and has no renderer,
+so it needs neither FreeType nor Fontconfig. ass and text subtitles work;
+sub_type bitmap returns ENOSYS.
+---
+ libavcodec/libaribcaption.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/libavcodec/libaribcaption.c b/libavcodec/libaribcaption.c
+index daa95c5219..10f281c3b5 100644
+--- a/libavcodec/libaribcaption.c
++++ b/libavcodec/libaribcaption.c
+@@ -65,7 +65,9 @@ typedef struct ARIBCaptionContext {
+ 
+     aribcc_context_t *context;
+     aribcc_decoder_t *decoder;
++#ifndef ARIBCC_NO_RENDERER
+     aribcc_renderer_t *renderer;
++#endif
+ 
+     int subtitle_type;
+     int encoding_scheme;
+@@ -96,7 +98,9 @@ typedef struct ARIBCaptionContext {
+     int readorder;
+ 
+     aribcc_caption_t caption;
++#ifndef ARIBCC_NO_RENDERER
+     aribcc_render_result_t render_result;
++#endif
+     uint32_t *clut;
+     int clut_idx;
+     int clut_overflow;
+@@ -284,6 +288,7 @@ static void clut_add_region(ARIBCaptionContext *ctx, aribcc_caption_region_t *re
+     }
+ }
+ 
++#ifndef ARIBCC_NO_RENDERER
+ /**
+  * aribcaption_trans_{bitmap|ass|text}_subtitle()
+  *
+@@ -499,6 +504,7 @@ fail:
+ 
+     return ret;
+ }
++#endif
+ 
+ static int set_ass_header(ARIBCaptionContext *ctx)
+ {
+@@ -901,9 +907,11 @@ static int aribcaption_decode(AVCodecContext *avctx, AVSubtitle *sub,
+         status = aribcaption_trans_ass_subtitle(ctx);
+         break;
+ 
++#ifndef ARIBCC_NO_RENDERER
+     case SUBTITLE_BITMAP:
+         status = aribcaption_trans_bitmap_subtitle(ctx);
+         break;
++#endif
+ 
+     case SUBTITLE_NONE:
+     default:
+@@ -937,8 +945,10 @@ static void aribcaption_flush(AVCodecContext *avctx)
+ 
+     if (ctx->decoder)
+         aribcc_decoder_flush(ctx->decoder);
++#ifndef ARIBCC_NO_RENDERER
+     if (ctx->renderer)
+         aribcc_renderer_flush(ctx->renderer);
++#endif
+     if (!(avctx->flags2 & AV_CODEC_FLAG2_RO_FLUSH_NOOP))
+         ctx->readorder = 0;
+ }
+@@ -948,8 +958,10 @@ static av_cold int aribcaption_close(AVCodecContext *avctx)
+     ARIBCaptionContext *ctx = avctx->priv_data;
+ 
+     av_freep(&ctx->clut);
++#ifndef ARIBCC_NO_RENDERER
+     if (ctx->renderer)
+         aribcc_renderer_free(ctx->renderer);
++#endif
+     if (ctx->decoder)
+         aribcc_decoder_free(ctx->decoder);
+     if (ctx->context)
+@@ -1032,6 +1044,7 @@ static av_cold int aribcaption_init(AVCodecContext *avctx)
+         }
+         break;
+ 
++#ifndef ARIBCC_NO_RENDERER
+     case SUBTITLE_BITMAP:
+         if(!(ctx->renderer = aribcc_renderer_alloc(ctx->context))) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to alloc libaribcaption renderer.\n");
+@@ -1098,6 +1111,11 @@ static av_cold int aribcaption_init(AVCodecContext *avctx)
+                 return AVERROR(ENOMEM);
+         }
+         break;
++#else
++    case SUBTITLE_BITMAP:
++        av_log(avctx, AV_LOG_ERROR, "This build of libaribcaption cannot render bitmaps.\n");
++        return AVERROR(ENOSYS);
++#endif
+ 
+     case SUBTITLE_TEXT:
+     case SUBTITLE_NONE:
