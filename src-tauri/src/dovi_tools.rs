@@ -11,8 +11,8 @@ use crate::events::EventSink;
 
 // ── Cached MP4Box path and version ────────────────────────────────
 
-/// Subdirectory of the app-data bin directory holding the Windows and macOS
-/// GPAC files, apart from the ffmpeg downloads.
+/// Subdirectory of the app-data bin directory holding a downloaded GPAC, apart
+/// from the ffmpeg downloads.
 const GPAC_DIR: &str = "gpac";
 
 static MP4BOX_PATH: RwLock<Option<PathBuf>> = RwLock::new(None);
@@ -61,7 +61,7 @@ pub fn capabilities() -> DoviCapabilities {
 /// but not expected in normal operation.
 pub fn init(resource_dir: Option<&Path>, sink: &dyn EventSink) {
     let name = format!("MP4Box{EXE_EXT}");
-    let path = resolve_mp4box(resource_dir, &name);
+    let path = resolve_mp4box(resource_dir, &name, sink);
     // resolve_mp4box returns a path that .exists() (or a bare name for PATH lookup).
     // Cache the result to avoid redundant stat syscalls.
     let found = path.exists();
@@ -210,62 +210,75 @@ pub fn mp4box_command() -> tokio::process::Command {
 
 // ── Binary resolution ─────────────────────────────────────────────
 
-fn resolve_mp4box(resource_dir: Option<&Path>, name: &str) -> PathBuf {
+fn resolve_mp4box(resource_dir: Option<&Path>, name: &str, sink: &dyn EventSink) -> PathBuf {
+    let mut files = Vec::new();
+
     // 1. Tauri resource/sidecar directory
     if let Some(dir) = resource_dir {
-        let p = dir.join(name);
-        if p.exists() {
-            return p;
-        }
+        files.push(dir.join(name));
     }
 
     // 2. Same directory as the running executable
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let p = dir.join(name);
-            if p.exists() {
-                return p;
-            }
+            files.push(dir.join(name));
         }
     }
 
     // 3. App-data bin directory (where ffmpeg downloads go too)
-    if let Some(p) = crate::ffmpeg::app_data_bin_dir().and_then(|d| find_in_bin_dir(&d, name)) {
-        return p;
+    if let Some(dir) = crate::ffmpeg::app_data_bin_dir() {
+        files.extend(bin_dir_candidates(&dir, name));
     }
 
     // 4. Well-known platform directories
     #[cfg(target_os = "linux")]
     {
         for dir in &["/usr/bin", "/usr/local/bin", "/snap/bin"] {
-            let p = PathBuf::from(dir).join(name);
-            if p.exists() {
-                return p;
-            }
+            files.push(PathBuf::from(dir).join(name));
         }
     }
     #[cfg(target_os = "macos")]
     {
         for dir in &["/opt/homebrew/bin", "/usr/local/bin"] {
-            let p = PathBuf::from(dir).join(name);
-            if p.exists() {
-                return p;
-            }
+            files.push(PathBuf::from(dir).join(name));
         }
     }
     #[cfg(target_os = "windows")]
     {
         // Check common install locations
         if let Ok(pf) = std::env::var("ProgramFiles") {
-            let p = PathBuf::from(&pf).join("GPAC").join(name);
-            if p.exists() {
-                return p;
-            }
+            files.push(PathBuf::from(&pf).join("GPAC").join(name));
         }
     }
 
     // 5. Bare name fallback (OS PATH lookup at spawn time)
-    PathBuf::from(name)
+    pick_mp4box(files, PathBuf::from(name), &|p| {
+        let runs = can_execute(p);
+        if !runs && p.is_file() {
+            sink.log(&format!("[dovi] {} does not run", p.display()));
+        }
+        runs
+    })
+}
+
+/// The first of `files`, then `bare` (looked up on PATH), that runs. When
+/// none does, the first file present, so the log names it.
+fn pick_mp4box(mut files: Vec<PathBuf>, bare: PathBuf, runs: &dyn Fn(&Path) -> bool) -> PathBuf {
+    files.retain(|p| p.is_file());
+    if let Some(p) = files.iter().find(|p| runs(p)) {
+        return p.clone();
+    }
+    if runs(&bare) {
+        return bare;
+    }
+    files.into_iter().next().unwrap_or(bare)
+}
+
+/// Where a downloaded MP4Box can be in the app-data bin directory: a GPAC
+/// install in `gpac/`, or a file directly in it (left by an older version, or
+/// placed there by hand).
+fn bin_dir_candidates(bin: &Path, name: &str) -> [PathBuf; 2] {
+    [bin.join(GPAC_DIR).join(name), bin.join(name)]
 }
 
 // ── Download ──────────────────────────────────────────────────────
@@ -281,42 +294,26 @@ struct GpacDownload {
 
 /// Hardcoded fallback download info for GPAC 26.07.
 #[cfg(feature = "downloader")]
-fn mp4box_fallback_info() -> Option<GpacDownload> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        Some(GpacDownload {
-            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.07/gpac_26.07-rev0-ga07cbfff-master_amd64.deb".to_string(),
-            sha256: "3c2a8f5f8a7b5c013c3170b1ccad2c6994e6959f49c7e98830fde8dd4fb2f053".to_string(),
-        })
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        Some(GpacDownload {
-            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.07/gpac-26.07-rev0-ga07cbfff-master-x64.exe".to_string(),
-            sha256: String::new(),
-        })
-    }
-    #[cfg(all(
-        target_os = "macos",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    {
-        Some(GpacDownload {
-            url: "https://download.tsi.telecom-paristech.fr/gpac/release/26.07/gpac-26.07-rev0-ga07cbfff-master.pkg".to_string(),
-            sha256: String::new(),
-        })
-    }
-    #[cfg(not(any(
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(
-            target_os = "macos",
-            any(target_arch = "x86_64", target_arch = "aarch64")
+fn mp4box_fallback_info(os: &str, arch: &str) -> Option<GpacDownload> {
+    let (file, sha256) = match (os, arch) {
+        ("linux", "x86_64") => (
+            "gpac_26.07-rev0-ga07cbfff-master_amd64.deb",
+            "3c2a8f5f8a7b5c013c3170b1ccad2c6994e6959f49c7e98830fde8dd4fb2f053",
         ),
-    )))]
-    {
-        None
-    }
+        ("windows", "x86_64") => (
+            "gpac-26.07-rev0-ga07cbfff-master-x64.exe",
+            "f4503b9b11453fde2908a2ea2a096d673b3a3037b15508986d45ddbf24b50cfb",
+        ),
+        ("macos", "x86_64" | "aarch64") => (
+            "gpac-26.07-rev0-ga07cbfff-master.pkg",
+            "d38c1c831e1e9b63ad7ea0d255b9801c27bbc1240933bd1bd7c99060a483fdf4",
+        ),
+        _ => return None,
+    };
+    Some(GpacDownload {
+        url: format!("https://download.tsi.telecom-paristech.fr/gpac/release/26.07/{file}"),
+        sha256: sha256.to_string(),
+    })
 }
 
 /// The asset filename suffix we look for in GPAC GitHub releases.
@@ -477,7 +474,7 @@ pub async fn download_mp4box(sink: &dyn EventSink) -> Result<(), String> {
         Some(info) => info,
         None => {
             sink.log("[dovi] Falling back to hardcoded GPAC download URL");
-            mp4box_fallback_info().ok_or_else(|| {
+            mp4box_fallback_info(std::env::consts::OS, std::env::consts::ARCH).ok_or_else(|| {
                 "Automatic MP4Box download is not available for this platform.".to_string()
             })?
         }
@@ -526,27 +523,20 @@ pub async fn download_mp4box(sink: &dyn EventSink) -> Result<(), String> {
     sink.log("[dovi] Extracting MP4Box...");
 
     #[cfg(target_os = "linux")]
-    extract_from_deb(&bytes, &target_dir, sink)?;
+    let mp4box_path = extract_from_deb(
+        &bytes,
+        &target_dir,
+        sink,
+        "dpkg",
+        Path::new("/usr/bin/MP4Box"),
+        &can_execute,
+    )?;
 
     #[cfg(target_os = "macos")]
-    extract_from_pkg(&bytes, &target_dir, sink)?;
+    let mp4box_path = extract_from_pkg(&bytes, &target_dir)?;
 
     #[cfg(target_os = "windows")]
-    extract_from_exe(&bytes, &target_dir, sink)?;
-
-    // Verify the binary exists and starts
-    let mp4box_path = find_in_bin_dir(&target_dir, &format!("MP4Box{EXE_EXT}"))
-        .ok_or_else(|| "Extraction completed but MP4Box not found".to_string())?;
-    if !can_execute(&mp4box_path) {
-        #[cfg(target_os = "windows")]
-        let hint = ". Install the Microsoft Visual C++ Redistributable (x64), then try again";
-        #[cfg(not(target_os = "windows"))]
-        let hint = "";
-        return Err(format!(
-            "MP4Box was installed to {} but does not run{hint}",
-            mp4box_path.display()
-        ));
-    }
+    let mp4box_path = extract_from_exe(&bytes, &target_dir)?;
 
     sink.log("[dovi] MP4Box ready!");
     sink.log(&format!(
@@ -557,19 +547,79 @@ pub async fn download_mp4box(sink: &dyn EventSink) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract MP4Box from a .deb package.
+/// What to do when a downloaded MP4Box does not run.
+#[cfg(feature = "downloader")]
+fn not_running_hint(os: &str, arch: &str) -> &'static str {
+    match (os, arch) {
+        ("windows", _) => "Install the Microsoft Visual C++ Redistributable (x64), then try again",
+        ("macos", "aarch64") => {
+            "Install Rosetta by running 'softwareupdate --install-rosetta' in Terminal, \
+             then try again, or install GPAC with 'brew install gpac'"
+        }
+        ("macos", _) => "Install GPAC with 'brew install gpac' instead",
+        _ => "Install GPAC with your package manager instead",
+    }
+}
+
+#[cfg(feature = "downloader")]
+fn not_running_error() -> String {
+    format!(
+        "The downloaded MP4Box does not run. {}.",
+        not_running_hint(std::env::consts::OS, std::env::consts::ARCH)
+    )
+}
+
+/// Build a GPAC install with `fill` and move it to `target_dir/gpac` once its
+/// MP4Box runs, returning the MP4Box path. An earlier install stays in place
+/// if any step fails.
+#[cfg(feature = "downloader")]
+fn replace_gpac(
+    target_dir: &Path,
+    name: &str,
+    runs: &dyn Fn(&Path) -> bool,
+    fill: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    let fail = |e: std::io::Error| format!("Could not install GPAC: {e}");
+    let tmp = tempfile::tempdir_in(target_dir).map_err(fail)?;
+    let staging = tmp.path().join(GPAC_DIR);
+    std::fs::create_dir(&staging).map_err(fail)?;
+
+    fill(&staging)?;
+    if !runs(&staging.join(name)) {
+        return Err(not_running_error());
+    }
+
+    let dest = target_dir.join(GPAC_DIR);
+    let previous = tmp.path().join("previous");
+    let had_previous = dest.exists();
+    if had_previous {
+        std::fs::rename(&dest, &previous).map_err(fail)?;
+    }
+    if let Err(e) = std::fs::rename(&staging, &dest) {
+        if had_previous {
+            let _ = std::fs::rename(&previous, &dest);
+        }
+        return Err(fail(e));
+    }
+    Ok(dest.join(name))
+}
+
+/// Extract MP4Box from a .deb package and return the path of the MP4Box that
+/// now runs.
 ///
 /// GPAC's MP4Box is dynamically linked against libgpac and other system libs,
 /// so standalone extraction doesn't work reliably. Strategy:
-/// 1. Try `dpkg -i` (needs root/sudo) for a proper system install
-/// 2. Fall back to `dpkg-deb -x` + copy binary + libs to target_dir
-///    with a wrapper script that sets LD_LIBRARY_PATH
+/// 1. Try `dpkg -i` (needs root/sudo), which installs to `system_mp4box`
+/// 2. Fall back to `dpkg-deb -x` + a local install in `target_dir/gpac`
 #[cfg(all(feature = "downloader", target_os = "linux"))]
 fn extract_from_deb(
     deb_bytes: &[u8],
     target_dir: &Path,
     sink: &dyn EventSink,
-) -> Result<(), String> {
+    dpkg: &str,
+    system_mp4box: &Path,
+    runs: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
     // Use tempfile::TempDir to avoid race conditions when multiple
     // instances attempt to download concurrently.
     let tmp_dir =
@@ -581,7 +631,7 @@ fn extract_from_deb(
     // Strategy 1: try dpkg -i for a full system install
     // (This puts MP4Box in /usr/bin where our resolver will find it)
     sink.log("[dovi] Attempting system install via dpkg...");
-    let dpkg_result = std::process::Command::new("dpkg")
+    let dpkg_result = std::process::Command::new(dpkg)
         .args(["-i", &deb_path.to_string_lossy()])
         .output();
 
@@ -596,7 +646,11 @@ fn extract_from_deb(
             }
             // TempDir auto-cleans on drop
             sink.log("[dovi] GPAC installed system-wide via dpkg");
-            return Ok(());
+            return if runs(system_mp4box) {
+                Ok(system_mp4box.to_path_buf())
+            } else {
+                Err(not_running_error())
+            };
         }
     }
 
@@ -625,50 +679,52 @@ fn extract_from_deb(
         return Err("Could not extract .deb package".to_string());
     }
 
-    // Copy the MP4Box binary as MP4Box.bin (the wrapper becomes "MP4Box")
-    if let Some(src) = find_binary_recursive(&deb_extract, &|n| n == "MP4Box") {
-        let real_dst = target_dir.join("MP4Box.bin");
-        if std::fs::rename(&src, &real_dst).is_err() {
-            std::fs::copy(&src, &real_dst).map_err(|e| format!("Could not copy MP4Box: {e}"))?;
-        }
-        set_executable_mode(&real_dst);
-    } else {
-        return Err("MP4Box binary not found in GPAC .deb package".to_string());
-    }
-
-    // Copy libgpac shared library next to MP4Box
-    let lib_dir = target_dir.join("lib");
-    let _ = std::fs::create_dir_all(&lib_dir);
-    if let Some(libgpac) = find_file_recursive(&deb_extract, "libgpac.so") {
-        let _ = std::fs::copy(
-            &libgpac,
-            lib_dir.join(libgpac.file_name().unwrap_or_default()),
-        );
-        let soname = libgpac.file_name().unwrap_or_default().to_string_lossy();
-        if soname.contains(".so.") {
-            let base = soname.split('.').take(3).collect::<Vec<_>>().join(".");
-            let _ = std::os::unix::fs::symlink(
-                libgpac.file_name().unwrap_or_default(),
-                lib_dir.join(&base),
-            );
-        }
-    }
-
-    // Create a wrapper script as "MP4Box" so the resolver finds it.
-    // The wrapper sets LD_LIBRARY_PATH so libgpac is found at runtime.
-    let wrapper_path = target_dir.join("MP4Box");
-    let wrapper_content = format!(
-        "#!/bin/sh\nLD_LIBRARY_PATH=\"{}:$LD_LIBRARY_PATH\" exec \"{}\" \"$@\"\n",
-        lib_dir.display(),
-        target_dir.join("MP4Box.bin").display(),
-    );
-    std::fs::write(&wrapper_path, &wrapper_content)
-        .map_err(|e| format!("Could not write wrapper script: {e}"))?;
-    set_executable_mode(&wrapper_path);
-
+    let mp4box = install_deb_contents(&deb_extract, target_dir, runs)?;
     // TempDir auto-cleans on drop
     sink.log("[dovi] MP4Box extracted locally with wrapper script");
-    Ok(())
+    Ok(mp4box)
+}
+
+/// Install MP4Box and libgpac from an unpacked .deb into `target_dir/gpac`.
+/// "MP4Box" is a wrapper script that points the loader at `lib/` beside it.
+#[cfg(all(feature = "downloader", target_os = "linux"))]
+fn install_deb_contents(
+    unpacked: &Path,
+    target_dir: &Path,
+    runs: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let fail = |e: std::io::Error| format!("Could not install GPAC: {e}");
+    let binary = find_binary_recursive(unpacked, &|n| n == "MP4Box")
+        .ok_or_else(|| "MP4Box binary not found in GPAC .deb package".to_string())?;
+
+    replace_gpac(target_dir, "MP4Box", runs, |staging| {
+        let real = staging.join("MP4Box.bin");
+        std::fs::rename(&binary, &real).map_err(fail)?;
+        set_executable_mode(&real);
+
+        let lib_dir = staging.join("lib");
+        std::fs::create_dir(&lib_dir).map_err(fail)?;
+        if let Some(libgpac) = find_library(unpacked, "libgpac.so") {
+            let file = libgpac.file_name().unwrap_or_default();
+            std::fs::copy(&libgpac, lib_dir.join(file)).map_err(fail)?;
+            // The loader asks for the major version: libgpac.so.16.
+            let name = file.to_string_lossy();
+            let soname = name.split('.').take(3).collect::<Vec<_>>().join(".");
+            if name.contains(".so.") && soname != name {
+                std::os::unix::fs::symlink(file, lib_dir.join(&soname)).map_err(fail)?;
+            }
+        }
+
+        let wrapper = staging.join("MP4Box");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nd=$(dirname \"$0\")\n\
+             LD_LIBRARY_PATH=\"$d/lib:$LD_LIBRARY_PATH\" exec \"$d/MP4Box.bin\" \"$@\"\n",
+        )
+        .map_err(fail)?;
+        set_executable_mode(&wrapper);
+        Ok(())
+    })
 }
 
 /// Manual .deb extraction using ar + tar (fallback when dpkg-deb is not available).
@@ -721,23 +777,21 @@ fn set_executable_mode(path: &Path) {
     }
 }
 
-/// Recursively find a file whose name starts with the given prefix.
+/// Recursively find a regular file whose name starts with `prefix`. Symlinks
+/// are passed over: the version in the file's own name is needed.
 #[cfg(all(feature = "downloader", target_os = "linux"))]
-fn find_file_recursive(dir: &Path, prefix: &str) -> Option<PathBuf> {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() {
-                if let Some(name) = p.file_name() {
-                    if name.to_string_lossy().starts_with(prefix) {
-                        return Some(p);
-                    }
-                }
-            }
-            if p.is_dir() {
-                if let Some(found) = find_file_recursive(&p, prefix) {
-                    return Some(found);
-                }
+fn find_library(dir: &Path, prefix: &str) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let p = entry.path();
+        if kind.is_file() && entry.file_name().to_string_lossy().starts_with(prefix) {
+            return Some(p);
+        }
+        if kind.is_dir() {
+            if let Some(found) = find_library(&p, prefix) {
+                return Some(found);
             }
         }
     }
@@ -746,11 +800,7 @@ fn find_file_recursive(dir: &Path, prefix: &str) -> Option<PathBuf> {
 
 /// Extract MP4Box from a macOS .pkg.
 #[cfg(all(feature = "downloader", target_os = "macos"))]
-fn extract_from_pkg(
-    pkg_bytes: &[u8],
-    target_dir: &Path,
-    _sink: &dyn EventSink,
-) -> Result<(), String> {
+fn extract_from_pkg(pkg_bytes: &[u8], target_dir: &Path) -> Result<PathBuf, String> {
     let tmp_dir =
         tempfile::tempdir_in(target_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
 
@@ -774,21 +824,15 @@ fn extract_from_pkg(
         return Err("pkgutil extraction failed".to_string());
     }
 
-    install_gpac(&expand_dir, target_dir, "MP4Box")?;
-
     // TempDir auto-cleans on drop
-    Ok(())
+    install_gpac(&expand_dir, target_dir, "MP4Box", &can_execute)
 }
 
 /// Extract MP4Box from a Windows installer.
 /// The GPAC Windows installer is NSIS-based. We use 7z to extract if available,
 /// otherwise prompt the user to install GPAC manually.
 #[cfg(all(feature = "downloader", target_os = "windows"))]
-fn extract_from_exe(
-    exe_bytes: &[u8],
-    target_dir: &Path,
-    _sink: &dyn EventSink,
-) -> Result<(), String> {
+fn extract_from_exe(exe_bytes: &[u8], target_dir: &Path) -> Result<PathBuf, String> {
     let tmp_dir =
         tempfile::tempdir_in(target_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
 
@@ -815,10 +859,8 @@ fn extract_from_exe(
         }
     }
 
-    install_gpac(tmp_dir.path(), target_dir, "MP4Box.exe")?;
-
     // TempDir auto-cleans on drop
-    Ok(())
+    install_gpac(tmp_dir.path(), target_dir, "MP4Box.exe", &can_execute)
 }
 
 /// Copy MP4Box and the files it loads from an unpacked GPAC installer into
@@ -830,54 +872,43 @@ fn extract_from_exe(
     feature = "downloader",
     any(test, target_os = "windows", target_os = "macos")
 ))]
-fn install_gpac(unpacked: &Path, target_dir: &Path, name: &str) -> Result<PathBuf, String> {
+fn install_gpac(
+    unpacked: &Path,
+    target_dir: &Path,
+    name: &str,
+    runs: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
     // The Windows installer spells it "mp4box.exe".
     let exe = find_binary_recursive(unpacked, &|n| n.eq_ignore_ascii_case(name))
         .ok_or_else(|| format!("{name} not found in the GPAC installer"))?;
     let source = exe.parent().unwrap_or(unpacked);
-
     let fail = |e: std::io::Error| format!("Could not install GPAC: {e}");
-    let tmp = tempfile::tempdir_in(target_dir).map_err(fail)?;
-    let staging = tmp.path().join(GPAC_DIR);
-    std::fs::create_dir(&staging).map_err(fail)?;
 
-    for entry in std::fs::read_dir(source).map_err(fail)? {
-        let path = entry.map_err(fail)?.path();
-        let Some(file_name) = path.file_name() else {
-            continue;
-        };
-        let wanted = if path.is_dir() {
-            ["lib", "modules", "share"].iter().any(|d| file_name == *d)
-        } else {
-            path.extension()
-                .is_some_and(|x| x.eq_ignore_ascii_case("dll"))
-        };
-        if wanted {
-            std::fs::rename(&path, staging.join(file_name)).map_err(fail)?;
+    replace_gpac(target_dir, name, runs, |staging| {
+        for entry in std::fs::read_dir(source).map_err(fail)? {
+            let path = entry.map_err(fail)?.path();
+            let Some(file_name) = path.file_name() else {
+                continue;
+            };
+            let wanted = if path.is_dir() {
+                ["lib", "modules", "share"].iter().any(|d| file_name == *d)
+            } else {
+                path.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("dll"))
+            };
+            if wanted {
+                std::fs::rename(&path, staging.join(file_name)).map_err(fail)?;
+            }
         }
-    }
-    std::fs::rename(&exe, staging.join(name)).map_err(fail)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(staging.join(name), std::fs::Permissions::from_mode(0o755))
-            .map_err(fail)?;
-    }
-
-    let dest = target_dir.join(GPAC_DIR);
-    if dest.exists() {
-        std::fs::remove_dir_all(&dest).map_err(fail)?;
-    }
-    std::fs::rename(&staging, &dest).map_err(fail)?;
-    Ok(dest.join(name))
-}
-
-/// MP4Box in the app-data bin directory: a full GPAC install in `gpac/`, or a
-/// file directly in it (Linux wrapper, or placed there by hand).
-fn find_in_bin_dir(bin: &Path, name: &str) -> Option<PathBuf> {
-    [bin.join(GPAC_DIR).join(name), bin.join(name)]
-        .into_iter()
-        .find(|p| p.is_file())
+        std::fs::rename(&exe, staging.join(name)).map_err(fail)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(staging.join(name), std::fs::Permissions::from_mode(0o755))
+                .map_err(fail)?;
+        }
+        Ok(())
+    })
 }
 
 /// Recursively find a file by name in a directory tree.
@@ -950,6 +981,12 @@ mod tests {
         assert!(!mp4box_supports_dvp("not a version string"));
     }
 
+    /// Stands in for running the binary: the fixtures are not programs.
+    #[cfg(feature = "downloader")]
+    fn yes(_: &Path) -> bool {
+        true
+    }
+
     /// Write empty files at the `/`-separated paths under `root`.
     fn lay_out(root: &Path, files: &[&str]) {
         for f in files {
@@ -976,7 +1013,7 @@ mod tests {
                 "$PLUGINSDIR/System.dll",
             ],
         );
-        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box.exe").unwrap();
+        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box.exe", &yes).unwrap();
         assert_eq!(exe.file_name().unwrap(), "MP4Box.exe");
         assert!(exe.is_file());
         let dir = exe.parent().unwrap();
@@ -1006,7 +1043,7 @@ mod tests {
         for f in files {
             lay_out(unpacked.path(), &[&format!("{app}/{f}")]);
         }
-        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box").unwrap();
+        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box", &yes).unwrap();
         for f in files {
             assert!(exe.parent().unwrap().join(f).is_file(), "{f} is missing");
         }
@@ -1019,7 +1056,7 @@ mod tests {
         let install = |files: &[&str]| {
             let unpacked = tempfile::tempdir().unwrap();
             lay_out(unpacked.path(), files);
-            install_gpac(unpacked.path(), bin.path(), "MP4Box").unwrap()
+            install_gpac(unpacked.path(), bin.path(), "MP4Box", &yes).unwrap()
         };
         install(&["MP4Box", "lib/old.dylib"]);
         let exe = install(&["MP4Box", "lib/new.dylib"]);
@@ -1036,8 +1073,129 @@ mod tests {
         let (unpacked, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         lay_out(bin.path(), &["MP4Box"]);
         lay_out(unpacked.path(), &["MP4Box", "lib/libgpac.dylib"]);
-        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box").unwrap();
-        assert_eq!(find_in_bin_dir(bin.path(), "MP4Box"), Some(exe));
+        let exe = install_gpac(unpacked.path(), bin.path(), "MP4Box", &yes).unwrap();
+        let files = bin_dir_candidates(bin.path(), "MP4Box").to_vec();
+        assert_eq!(pick_mp4box(files, "MP4Box".into(), &yes), exe);
+    }
+
+    #[test]
+    fn a_broken_download_does_not_win_over_a_working_system_install() {
+        let dir = tempfile::tempdir().unwrap();
+        lay_out(dir.path(), &["gpac/MP4Box", "system/MP4Box"]);
+        let (broken, system) = (
+            dir.path().join("gpac/MP4Box"),
+            dir.path().join("system/MP4Box"),
+        );
+        let bare = PathBuf::from("MP4Box");
+        let pick = |runs: &dyn Fn(&Path) -> bool| {
+            pick_mp4box(vec![broken.clone(), system.clone()], bare.clone(), runs)
+        };
+        assert_eq!(pick(&|p| p == system), system);
+        assert_eq!(pick(&|p| p == bare), bare, "PATH beats a broken file");
+        assert_eq!(pick(&|_| false), broken, "the log names the broken file");
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn a_download_that_does_not_run_leaves_the_previous_install() {
+        let bin = tempfile::tempdir().unwrap();
+        lay_out(bin.path(), &["gpac/MP4Box", "gpac/lib/old.dylib"]);
+        let unpacked = tempfile::tempdir().unwrap();
+        lay_out(unpacked.path(), &["MP4Box", "lib/new.dylib"]);
+        assert!(install_gpac(unpacked.path(), bin.path(), "MP4Box", &|_| false).is_err());
+        assert!(bin.path().join("gpac/lib/old.dylib").is_file());
+        assert!(!bin.path().join("gpac/lib/new.dylib").exists());
+        assert_eq!(std::fs::read_dir(bin.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn apple_silicon_is_told_to_install_rosetta() {
+        assert!(not_running_hint("macos", "aarch64").contains("--install-rosetta"));
+        for (os, arch) in [("macos", "x86_64"), ("linux", "x86_64")] {
+            assert!(!not_running_hint(os, arch).is_empty());
+        }
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn every_pinned_download_has_a_sha256() {
+        for (os, arch) in [
+            ("linux", "x86_64"),
+            ("windows", "x86_64"),
+            ("macos", "x86_64"),
+            ("macos", "aarch64"),
+        ] {
+            let sha = mp4box_fallback_info(os, arch).unwrap().sha256;
+            assert!(
+                sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "{os} {arch}: {sha:?}"
+            );
+        }
+    }
+
+    /// The .deb holds libgpac.so.16.21.0 and two symlinks to it.
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn a_local_linux_install_names_libgpac_as_the_loader_asks_for_it() {
+        let (unpacked, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        lay_out(
+            unpacked.path(),
+            &["usr/bin/MP4Box", "usr/lib/libgpac.so.16.21.0"],
+        );
+        for link in ["libgpac.so", "libgpac.so.16"] {
+            std::os::unix::fs::symlink(
+                "libgpac.so.16.21.0",
+                unpacked.path().join("usr/lib").join(link),
+            )
+            .unwrap();
+        }
+        let exe = install_deb_contents(unpacked.path(), bin.path(), &yes).unwrap();
+        let lib = exe.parent().unwrap().join("lib");
+        assert!(lib.join("libgpac.so.16.21.0").is_file());
+        assert!(lib.join("libgpac.so.16").is_file());
+    }
+
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn a_library_search_passes_over_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", dir.path().join("libgpac.so")).unwrap();
+        assert_eq!(find_library(dir.path(), "libgpac.so"), None);
+    }
+
+    /// The wrapper has to keep working after the install is moved into place.
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn the_local_linux_wrapper_runs_from_where_it_ends_up() {
+        let (unpacked, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        lay_out(unpacked.path(), &["usr/bin/MP4Box"]);
+        std::fs::write(
+            unpacked.path().join("usr/bin/MP4Box"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        let exe = install_deb_contents(unpacked.path(), bin.path(), &yes).unwrap();
+        assert!(can_execute(&exe));
+    }
+
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn a_dpkg_install_reports_the_system_mp4box() {
+        let bin = tempfile::tempdir().unwrap();
+        let system = Path::new("/system/MP4Box");
+        let install = |runs: &dyn Fn(&Path) -> bool| {
+            extract_from_deb(
+                b"deb",
+                bin.path(),
+                &crate::test_helpers::NoopSink,
+                "true",
+                system,
+                runs,
+            )
+        };
+        assert_eq!(install(&yes), Ok(system.to_path_buf()));
+        assert!(install(&|_| false).is_err());
     }
 
     /// A missing library makes the process start and then exit with an error.
