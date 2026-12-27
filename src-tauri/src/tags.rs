@@ -619,7 +619,7 @@ mod tests {
         assert!(survive(&of("01", "05"), &of("1", "6")).is_err());
     }
 
-    /// MP4Box holds a season or episode in one byte.
+    /// MP4Box writes all four bytes, but ffprobe reads the last one only.
     #[test]
     fn mp4box_is_given_no_number_above_a_byte() {
         let source = tags(r#"{"format":{"tags":{"season_number":"2020","episode_sort":"255"}}}"#);

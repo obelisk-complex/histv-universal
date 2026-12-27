@@ -11,7 +11,10 @@
 # zimg (zscale tonemap) + HW accel, with network/devices/ffplay stripped. No
 # Dolby Vision in ffmpeg (histv does DV/HDR10+ in Rust). No source patches.
 #
-# Output is published to the `ffmpeg-experimental` prerelease for test builds.
+# The macOS and Windows jobs start only after the Linux job has passed.
+#
+# Publishing to the `ffmpeg-experimental` prerelease happens only on a manual
+# dispatch with `publish` ticked; a push builds and uploads artefacts.
 name: Build ffmpeg (custom)
 
 on:
@@ -20,7 +23,7 @@ on:
       publish:
         description: "Publish built binaries to the ffmpeg-experimental prerelease"
         type: boolean
-        default: true
+        default: false
   # Rebuild whenever this workflow itself changes (so we can iterate on the build
   # from a feature branch without it being on the default branch for dispatch, and
   # without running on unrelated pushes).
@@ -215,6 +218,7 @@ jobs:
           retention-days: 30
 
   macos:
+    needs: linux
     runs-on: macos-15 # Apple Silicon (arm64) - native build, fixes the Rosetta defect
     steps:
       - name: Install build tooling
@@ -346,6 +350,7 @@ jobs:
           retention-days: 30
 
   windows:
+    needs: linux
     runs-on: windows-2022
     defaults:
       run:
@@ -515,7 +520,7 @@ jobs:
     needs: [linux, macos, windows]
     # Publish whatever built: ship Linux to experimental even while macOS/Windows
     # are still being ironed out (don't let one platform block the others).
-    if: ${{ !cancelled() && (github.event_name == 'push' || inputs.publish) && (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && (needs.linux.result == 'success' || needs.macos.result == 'success' || needs.windows.result == 'success') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
