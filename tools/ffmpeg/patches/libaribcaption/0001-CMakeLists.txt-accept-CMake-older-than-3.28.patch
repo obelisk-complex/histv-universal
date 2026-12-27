@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: owner <github.9jx5g@slmails.com>
+Date: Sun, 27 Dec 2026 09:31:52 -0700
+Subject: [PATCH] CMakeLists.txt: accept CMake older than 3.28
+
+3.28 is asked for by the embedded FreeType option alone, which this build does
+not use; Ubuntu 22.04 has CMake 3.22.
+---
+ CMakeLists.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 7046ddb..3e0d1c6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -16,7 +16,7 @@
+ # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ #
+ 
+-cmake_minimum_required(VERSION 3.28)
++cmake_minimum_required(VERSION 3.11...3.28)
+ 
+ project(libaribcaption
+     VERSION
