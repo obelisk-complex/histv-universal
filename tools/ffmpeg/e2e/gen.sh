@@ -47,6 +47,13 @@ gen_pq() {
     -pix_fmt yuv420p10le $PQ_FLAGS "$5"
 }
 
+# gen_pq8 <w> <h> <frames> <out>   8-bit BT.2020 PQ HEVC source: tone-mapping it
+# keeps 8 bits, so the hardware H.264 encoders can be given it.
+gen_pq8() {
+  _gff -f lavfi -i "$(_gen_lavfi "$1" "$2" "$3"),${PQ_FILTER/yuv420p10le/yuv420p}" \
+    -c:v libx265 -preset ultrafast -b:v 12M -x265-params log-level=error -pix_fmt yuv420p $PQ_FLAGS "$4"
+}
+
 # gen_gif <w> <h> <frames> <out>
 gen_gif() {
   _gff -f lavfi -i "testsrc2=s=$1x$2:r=10:d=$(awk -v n="$3" 'BEGIN { printf "%.2f", n / 10 }'),format=rgb24" "$4"

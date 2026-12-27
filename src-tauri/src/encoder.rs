@@ -3858,7 +3858,7 @@ async fn encode_single_file(
         && !is_image_source
         && crate::probe::is_high_bit_depth(&item_pix_fmt);
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
-        sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
+        sink.log("  10-bit source: using libx264, as hardware H.264 encoders write 8-bit");
         resolved.encoder_name = software_fallback("h264").to_string();
     }
 

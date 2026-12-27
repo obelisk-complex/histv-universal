@@ -96,6 +96,7 @@ fi
 # SDR route: tone-mapped, so no HDR10+ may remain.
 run_cli h10p-sdr "$SRC" -c hevc -e libx265 -b 100 --no-hdr
 if cli_ok "SDR route"; then
-  expect_eq "SDR route: pix_fmt" "$(probe_v "$CLI_OUT" pix_fmt)" yuv420p
+  expect_eq "SDR route: pix_fmt (depth kept)" "$(probe_v "$CLI_OUT" pix_fmt)" yuv420p10le
+  expect_eq "SDR route: transfer (tone-mapped)" "$(probe_v "$CLI_OUT" color_transfer)" bt709
   expect_eq "SDR route: no HDR10+ left" "$(hdr10plus_frames "$CLI_OUT" | awk '$1 != "none"' | wc -l)" 0
 fi

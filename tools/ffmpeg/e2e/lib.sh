@@ -177,15 +177,62 @@ why_not() {
   esac
 }
 
-# size_defect <encoder> <container|decoded>: the documented defect that makes an encoder's picture
-# size wrong in the bitstream (empty when none applies on this host). Used as
-# the XFAIL reason; anything else that is wrong stays a FAIL.
-size_defect() {
+# av1_writes_size <encoder> <w> <h>: the hardware AV1 encoder, run by ffmpeg
+# alone, writes this size into the bitstream. AMD VCN pads some sizes, and the
+# app encodes those with libsvtav1 instead. Asked of ffmpeg directly so that the
+# app's own answer is not its own oracle. Encoders with no probe here are taken
+# to be exact.
+av1_writes_size() {
+  local enc=$1 w=$2 h=$3 node out
+  out="$WORK/av1-size-$enc-${w}x$h.mkv"
+  if [ ! -f "$out" ]; then
+    node=$(render_node)
+    set --
+    case "$enc" in
+      av1_vaapi) set -- -vaapi_device "$node" ;;
+      av1_vulkan) set -- -init_hw_device "drm=dr:$node" -init_hw_device vulkan=vk@dr -filter_hw_device vk ;;
+      *) return 0 ;;
+    esac
+    "$FFMPEG" -hide_banner -nostdin -v error -y "$@" -f lavfi -i "color=black:s=${w}x$h:d=0.04:r=25" \
+      -frames:v 1 -vf format=nv12,hwupload -c:v "$enc" "$out" >/dev/null 2>&1 || return 1
+  fi
+  [ "$(frame_v "$out" width)x$(frame_v "$out" height)" = "${w}x$h" ]
+}
+
+# expected_encoder <encoder> <w> <h>: what the app should run when that encoder
+# is forced on a source of this (even) size.
+expected_encoder() {
   case "$1" in
-    av1_vulkan) echo "known: n8.1.3 av1_vulkan writes the 16-aligned surface size as the AV1 frame size, no render size" ;;
-    av1_vaapi) [ "$2" = decoded ] && [ "$GPU" = amd ] && echo "known: av1_vaapi on AMD VCN (Mesa radeonsi) codes a taller picture, e.g. 2 rows at 360p and 1080p" ;;
+    av1_*) av1_writes_size "$1" "$2" "$3" || { echo libsvtav1; return; } ;;
   esac
-  return 0
+  echo "$1"
+}
+
+# exact_size <encoder>: a WxH the encoder itself encodes: 640x360 for all but
+# the hardware AV1 encoders that pad it. Empty when none of the candidates is.
+exact_size() {
+  local s
+  case "$1" in
+    av1_*) ;;
+    *) echo 640x360; return ;;
+  esac
+  for s in 640x360 640x384 1280x720 1280x768; do
+    av1_writes_size "$1" "${s%x*}" "${s#*x}" && { echo "$s"; return; }
+  done
+}
+
+# expect_encoder <name> <encoder>: the ffmpeg command line ran that encoder.
+expect_encoder() {
+  case "$CLI_CMD " in
+    *" -c:v $2 "*) verdict "$1: encoder" 0 "$2" ;;
+    *) verdict "$1: encoder" 1 "want '-c:v $2' in: $CLI_CMD" ;;
+  esac
+}
+
+# expect_log <name> <text>: the run's log says <text>.
+expect_log() {
+  grep -qF -- "$2" "$CLI_LOG"
+  verdict "$1" $? "log: $2"
 }
 
 # gpu_vendor: PCI vendor of the lowest render node (the one the app uses).
