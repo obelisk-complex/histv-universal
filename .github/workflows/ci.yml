@@ -6,6 +6,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # Cancel an in-flight run when a newer commit lands on the same branch/PR, so
 # force-pushes and rapid pushes don't queue up redundant macOS/Windows runners.
@@ -85,8 +86,9 @@ jobs:
       - name: Frontend JS tests
         run: node --test src/js/lib.test.js src/js/app.test.js
 
-  # Cross-platform compile check and tests
+  # Cross-platform compile check and tests. Starts only once Linux is green.
   check-platforms:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
