@@ -9,6 +9,10 @@
 # (src-tauri/src/encoder.rs, hevc_utils.rs, webp_decode.rs, mkv_tags.rs,
 # dovi_pipeline.rs, hdr10plus_pipeline.rs, probe.rs).
 #
+# HISTV_VERIFY_PINNED=1 leaves out what the sources here add but the pinned
+# release does not have yet (patches, libaribcaption, libzvbi, nv-codec-headers
+# 13). For the jobs that check the download; drop it at the repin.
+#
 # Exits 0 when everything passes. Otherwise prints one "FAIL: ..." line per
 # missing item and a summary line, and exits 1.
 #
@@ -42,6 +46,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/histv-verify.XXXXXX") || { echo "FAIL: mktemp"
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK" || exit 1
 
+PINNED=${HISTV_VERIFY_PINNED:-}
 NPASS=0
 NFAIL=0
 FAILED=""
@@ -116,7 +121,8 @@ need decoders h264 hevc libdav1d vp9 vp8 mpeg2video mpeg1video mpeg4 msmpeg4 \
   vc1 wmv3 rv40 prores dnxhd mjpeg gif apng webp png ffv1 rawvideo theora \
   aac ac3 eac3 mp3 mp2 alac flac opus vorbis truehd dca wmav2 cook \
   pcm_s16le pcm_s24le \
-  subrip ass ssa mov_text pgssub dvdsub libaribcaption libzvbi_teletextdec
+  subrip ass ssa mov_text pgssub dvdsub
+[ -n "$PINNED" ] || need decoders libaribcaption libzvbi_teletextdec
 need demuxers matroska mov avi mpegts asf flv ogg rm mpeg gif apng webp_pipe \
   image2 yuv4mpegpipe rawvideo hevc h264 lavfi aac ac3 mp3 wav srt ass
 need muxers mp4 mov matroska hevc rawvideo null adts
@@ -157,7 +163,7 @@ for enc in libx265 libsvtav1; do
 done
 
 # NVENC H.264 10-bit is compiled in only with nv-codec-headers 13.0 or newer.
-if [ "$PLATFORM" != macos ]; then
+if [ "$PLATFORM" != macos ] && [ -z "$PINNED" ]; then
   if "$FF" -hide_banner -h encoder=h264_nvenc 2>/dev/null | tr -d '\r' | grep -q '^ *high10 '; then
     ok
   else
@@ -198,8 +204,8 @@ want_config="--disable-autodetect --disable-iconv --enable-gpl --enable-version3
   --enable-static --enable-ffprobe --enable-indev=lavfi --enable-runtime-cpudetect
   --enable-zlib --enable-libx264 --enable-libx265 --enable-libsvtav1
   --enable-libdav1d --enable-libzimg --enable-libopus --enable-libvorbis
-  --enable-libmp3lame --enable-libaribcaption
-  --enable-libzvbi"
+  --enable-libmp3lame"
+[ -n "$PINNED" ] || want_config="$want_config --enable-libaribcaption --enable-libzvbi"
 case "$PLATFORM" in
   linux) want_config="$want_config --enable-vaapi --enable-libdrm --enable-ffnvcodec
     --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc --enable-amf
@@ -401,6 +407,8 @@ else
   bad "ffprobe -show_streams -show_format -print_format json"
 fi
 
+if [ -z "$PINNED" ]; then
+
 # --- 5. What tools/ffmpeg/patches/, libaribcaption and libzvbi add ------------------
 
 # Season and episode numbers above 255, custom tags beside cover art.
@@ -531,6 +539,8 @@ ttx_ts >ttx.ts
 if run "teletext to srt" "$FF" $Q -txt_page subtitle -txt_format text -i ttx.ts -map 0:s:0 -c:s srt ttx.srt; then
   if grep -q 'HISTV teletext' ttx.srt; then ok; else bad "teletext page text not decoded"; fi
 fi
+
+fi # HISTV_VERIFY_PINNED
 
 # --- Summary ------------------------------------------------------------------
 
