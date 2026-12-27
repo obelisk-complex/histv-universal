@@ -218,7 +218,7 @@ async fn subtitle_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<
         }
         let mut codec = String::new();
         let mut flags = Vec::new();
-        for (key, value) in line.split('|').filter_map(|f| f.split_once('=')) {
+        for (key, value) in crate::probe::compact_fields(line) {
             if key == "codec_name" {
                 codec = value.to_string();
             } else if let (Some(flag), "1") = (key.strip_prefix("disposition:"), value) {
@@ -236,6 +236,321 @@ async fn subtitle_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<
     Ok(tracks)
 }
 
+/// The subtitle tracks of `path` made of pictures, numbered among its
+/// subtitle tracks. MP4 cannot take them as text, and ffmpeg fails on them.
+pub(crate) async fn picture_tracks(
+    path: &Path,
+    control: &dyn BatchControl,
+) -> Result<Vec<usize>, String> {
+    let tracks = subtitle_tracks(path, control).await?;
+    Ok((0..tracks.len())
+        .filter(|&n| BITMAP_SUBTITLES.contains(&tracks[n].codec.as_str()))
+        .collect())
+}
+
+/// Keep the subtitle tracks numbered `tracks` out of ffmpeg's `args`, which
+/// end with the output path.
+pub(crate) fn leave_out(args: &mut Vec<String>, tracks: &[usize]) {
+    let at = args.len().saturating_sub(1);
+    let maps = tracks
+        .iter()
+        .flat_map(|n| ["-map".to_string(), format!("-0:s:{n}")]);
+    args.splice(at..at, maps);
+}
+
+/// Mark as default in the MP4 at `output` only the subtitle tracks that are so
+/// in `source`. ffmpeg's muxer also marks the first one when none is, and has
+/// no option against it.
+pub(crate) async fn keep_defaults(
+    source: &Path,
+    output: &Path,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    let wanted: Vec<bool> = subtitle_tracks(source, control)
+        .await?
+        .iter()
+        .filter(|t| !BITMAP_SUBTITLES.contains(&t.codec.as_str()))
+        .map(|t| t.disposition.split('+').any(|flag| flag == "default"))
+        .collect();
+    if wanted.iter().all(|&default| default) {
+        return Ok(());
+    }
+    disable_tracks(output, &wanted).map_err(|e| e.to_string())
+}
+
+/// What MP4 writes in a track's `kind` box to mark it forced.
+const FORCED_KIND: &str = "urn:mpeg:dash:role:2011=forced-subtitle";
+
+/// Whether each subtitle track of the file is forced, by its stream flag or
+/// by the MP4 mark, which ffprobe 4.4 does not read. An error where the marks
+/// cannot be told apart by track.
+async fn forced_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<bool>, String> {
+    let tracks = subtitle_tracks(path, control).await?;
+    let mp4 = mp4_subtitle_tracks(path).map_err(|e| e.to_string())?;
+    let flags = tracks
+        .iter()
+        .map(|t| t.disposition.split('+').any(|flag| flag == "forced"))
+        .collect();
+    with_marks(flags, &mp4)
+}
+
+/// Add each MP4 mark to the flag of its stream. The two are paired by
+/// position, so every mark must be on a track known here, and the counts must
+/// agree.
+fn with_marks(mut flags: Vec<bool>, mp4: &Mp4Subtitles) -> Result<Vec<bool>, String> {
+    if mp4.marks == 0 {
+        return Ok(flags);
+    }
+    let paired = mp4.tracks.iter().filter(|&&(_, forced)| forced).count();
+    if mp4.tracks.len() != flags.len() || paired != mp4.marks {
+        return Err("the forced subtitle marks of this MP4 cannot be matched to its tracks".into());
+    }
+    for (flag, &(_, forced)) in flags.iter_mut().zip(&mp4.tracks) {
+        *flag |= forced;
+    }
+    Ok(flags)
+}
+
+/// Keep the forced flag of each subtitle track of `source` in `output`.
+/// ffmpeg 4.4 writes none into MP4, so MP4Box marks the tracks there. An
+/// error means the output lacks a flag the source has.
+pub(crate) async fn keep_forced(
+    source: &Path,
+    output: &Path,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
+    let mp4 = output.extension().is_some_and(|e| e == "mp4");
+    let mut wanted = forced_tracks(source, control).await?;
+    if mp4 {
+        // Only the text tracks of the source reach an MP4, in their order.
+        let had = subtitle_tracks(source, control).await?;
+        let mut text = had
+            .iter()
+            .map(|t| !BITMAP_SUBTITLES.contains(&t.codec.as_str()));
+        wanted.retain(|_| text.next() == Some(true));
+    }
+    if !wanted.contains(&true) {
+        return Ok(());
+    }
+    let lacking = |has: &[bool]| -> Vec<usize> {
+        (0..wanted.len())
+            .filter(|&n| wanted[n] && has.get(n) != Some(&true))
+            .collect()
+    };
+    let missing = lacking(&forced_tracks(output, control).await?);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    if !mp4 {
+        return Err("the output lacks the forced subtitle flag".into());
+    }
+    let cannot = |why: &str| format!("MP4 output cannot keep the forced subtitle flag ({why})");
+    let tracks = mp4_subtitle_tracks(output)
+        .map_err(|e| cannot(&e.to_string()))?
+        .tracks;
+    let marked = output.with_extension("histv-kind.mp4");
+    let _cleanup = RemoveOnDrop(Some(marked.clone()));
+    let mut mp4box = crate::dovi_tools::mp4box_command();
+    if tracks.len() != wanted.len() {
+        return Err(cannot("tracks could not be matched"));
+    }
+    for n in missing {
+        let &(id, _) = tracks.get(n).ok_or_else(|| cannot("track not found"))?;
+        mp4box.arg("-kind").arg(format!("{id}={FORCED_KIND}"));
+    }
+    mp4box.arg(output).arg("-out").arg(&marked);
+    mp4box
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let done = crate::suspend::scope(control, crate::suspend::helper_output(&mut mp4box))
+        .await
+        .map_err(|e| cannot(&format!("MP4Box: {e}")))?;
+    if !done.status.success() {
+        return Err(cannot("MP4Box failed"));
+    }
+    crate::output_install::install(&marked, output).map_err(|e| cannot(&e.to_string()))?;
+    if !lacking(&forced_tracks(output, control).await?).is_empty() {
+        return Err(cannot("MP4Box did not mark the track"));
+    }
+    Ok(())
+}
+
+/// The subtitle tracks of an MP4.
+#[derive(Default)]
+struct Mp4Subtitles {
+    /// Track ID and forced mark, in file order.
+    tracks: Vec<(u32, bool)>,
+    /// How many tracks of the whole file are marked forced.
+    marks: usize,
+}
+
+/// Empty for a file that is not MP4.
+fn mp4_subtitle_tracks(path: &Path) -> std::io::Result<Mp4Subtitles> {
+    let mut file = std::fs::File::open(path)?;
+    let mut found = Mp4Subtitles::default();
+    let Some((_, moov)) = read_moov(&mut file)? else {
+        return Ok(found);
+    };
+    let forced = FORCED_KIND.replace('=', "\0");
+    let traks: Vec<&[u8]> = boxes(&moov)
+        .filter(|(name, _)| *name == b"trak")
+        .map(|(_, trak)| &moov[trak])
+        .collect();
+    // ffprobe lists a chapter list as data, whatever its samples are.
+    let chapters: Vec<u32> = traks
+        .iter()
+        .filter_map(|trak| {
+            let tref = &trak[child(trak, b"tref")?];
+            Some(tref[child(tref, b"chap")?].to_vec())
+        })
+        .flat_map(|ids| {
+            ids.chunks_exact(4)
+                .map(|id| u32::from_be_bytes([id[0], id[1], id[2], id[3]]))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for trak in traks {
+        let marked = child(trak, b"udta").is_some_and(|udta| {
+            boxes(&trak[udta.clone()]).any(|(name, kind)| {
+                name == b"kind"
+                    && trak[udta.clone()][kind]
+                        .windows(forced.len())
+                        .any(|w| w == forced.as_bytes())
+            })
+        });
+        found.marks += usize::from(marked);
+        let Some(id) = track_id(trak) else { continue };
+        if holds_subtitles(trak) && !chapters.contains(&id) {
+            found.tracks.push((id, marked));
+        }
+    }
+    Ok(found)
+}
+
+fn track_id(trak: &[u8]) -> Option<u32> {
+    let tkhd = &trak[child(trak, b"tkhd")?];
+    // Version 1 holds 64-bit times ahead of the ID.
+    let at = if tkhd.first() == Some(&1) { 20 } else { 12 };
+    Some(u32::from_be_bytes(tkhd.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Whether the track's samples are subtitles. The handler does not say:
+/// MP4Box writes "text" for the timed text ffmpeg writes "sbtl" for.
+fn holds_subtitles(trak: &[u8]) -> bool {
+    let entry = || {
+        let mut at = child(trak, b"mdia")?;
+        for name in [b"minf", b"stbl", b"stsd"] {
+            let inner = child(&trak[at.clone()], name)?;
+            at = at.start + inner.start..at.start + inner.end;
+        }
+        // Version, flags and entry count, then the first entry's header.
+        trak[at].get(12..16)
+    };
+    matches!(
+        entry(),
+        Some(b"tx3g" | b"wvtt" | b"stpp" | b"mp4s" | b"c608")
+    )
+}
+
+/// The type and body of each box in `data`.
+fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], std::ops::Range<usize>)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        let header = data.get(at..at + 8)?;
+        let size = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let body = at + 8..at.checked_add(size)?;
+        if size < 8 || body.end > data.len() {
+            return None;
+        }
+        at = body.end;
+        Some((&header[4..], body))
+    })
+}
+
+fn child(data: &[u8], name: &[u8]) -> Option<std::ops::Range<usize>> {
+    boxes(data).find(|(n, _)| *n == name).map(|(_, body)| body)
+}
+
+/// Clear the "enabled" flag, which a player reads as default, of each subtitle
+/// track of the MP4 whose entry in `wanted` is false. The file is left alone
+/// unless it holds as many subtitle tracks as `wanted`.
+fn disable_tracks(path: &Path, wanted: &[bool]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    if let Some((at, mut moov)) = read_moov(&mut file)? {
+        if clear_enabled(&mut moov, wanted) {
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&moov)?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the body of the file's `moov` box starts, and that body.
+fn read_moov(file: &mut std::fs::File) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = file.metadata()?.len();
+    let mut at = 0;
+    while at + 8 <= len {
+        file.seek(SeekFrom::Start(at))?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8])?;
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let mut head = 8;
+        if size == 1 {
+            file.read_exact(&mut header[8..])?;
+            let mut large = [0u8; 8];
+            large.copy_from_slice(&header[8..]);
+            size = u64::from_be_bytes(large);
+            head = 16;
+        }
+        if size < head || size > len - at {
+            break;
+        }
+        if &header[4..8] != b"moov" {
+            at += size;
+            continue;
+        }
+        let mut moov = vec![0; (size - head) as usize];
+        file.read_exact(&mut moov)?;
+        return Ok(Some((at + head, moov)));
+    }
+    Ok(None)
+}
+
+/// `disable_tracks` on the body of a `moov` box. False when nothing changes.
+fn clear_enabled(moov: &mut [u8], wanted: &[bool]) -> bool {
+    // Where each subtitle track's flags end. A chapter list is "text", not
+    // "sbtl".
+    let flags: Vec<usize> = boxes(moov)
+        .filter(|(name, _)| *name == b"trak")
+        .filter_map(|(_, trak)| {
+            let body = &moov[trak.clone()];
+            let mdia = child(body, b"mdia")?;
+            let hdlr = child(&body[mdia.clone()], b"hdlr")?;
+            let handler = body[mdia][hdlr].get(8..12)?;
+            let tkhd = child(body, b"tkhd")?;
+            (handler == b"sbtl" && tkhd.len() > 3).then(|| trak.start + tkhd.start + 3)
+        })
+        .collect();
+    if flags.len() != wanted.len() {
+        return false;
+    }
+    let mut changed = false;
+    for (at, &default) in flags.into_iter().zip(wanted) {
+        if !default && moov[at] & 1 != 0 {
+            moov[at] &= !1;
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Rewrite the finished MP4 at `output` so that none of the lines of `source`
 /// that overlap is cut short.
 pub async fn merge_overlaps(
@@ -245,13 +560,11 @@ pub async fn merge_overlaps(
 ) -> Result<(), String> {
     let had = subtitle_tracks(source, control).await?;
     let has = subtitle_tracks(output, control).await?;
-    if had.len() != has.len() {
-        return Ok(());
-    }
+    // The source's text tracks, which are the output's tracks in order.
     let text: Vec<usize> = (0..had.len())
         .filter(|&n| !BITMAP_SUBTITLES.contains(&had[n].codec.as_str()))
         .collect();
-    if text.is_empty() {
+    if text.is_empty() || text.len() != has.len() {
         return Ok(());
     }
     let cues = extract(source, &text, control).await?;
@@ -261,15 +574,11 @@ pub async fn merge_overlaps(
     let mut settings: Vec<OsString> = Vec::new();
     let mut files = Vec::new();
     for (n, track) in has.iter().enumerate() {
-        let overlapping = text
-            .iter()
-            .position(|&t| t == n)
-            .map(|at| &cues[at])
-            .filter(|cues| overlap(cues));
-        let Some(cues) = overlapping else {
+        let cues = &cues[n];
+        if !overlap(cues) {
             maps.extend(["-map".into(), format!("0:s:{n}").into()]);
             continue;
-        };
+        }
         let path = crate::output_install::staged_output_path(&output.with_extension("srt"));
         files.push(RemoveOnDrop(Some(path.clone())));
         let srt: String = merge(cues)
@@ -297,6 +606,25 @@ pub async fn merge_overlaps(
         return Ok(());
     }
 
+    // Mapping one stream's tags by hand stops ffmpeg copying the others'.
+    let tags = crate::tags::read(output).await?;
+    for kind in ['v', 'a', 's'] {
+        for n in 0..tags.of(kind).count() {
+            // The rebuilt text tracks take theirs from the old ones below.
+            if kind != 's' || !cues.get(n).is_some_and(|c| overlap(c)) {
+                settings.extend([
+                    format!("-map_metadata:s:{kind}:{n}").into(),
+                    format!("0:s:{kind}:{n}").into(),
+                ]);
+            }
+        }
+    }
+    settings.extend(
+        crate::tags::carry_args(&tags, true)
+            .into_iter()
+            .map(OsString::from),
+    );
+
     let rebuilt = crate::output_install::staged_output_path(output);
     let _rebuilt_guard = RemoveOnDrop(Some(rebuilt.clone()));
     let mut cmd = crate::ffmpeg::ffmpeg_command();
@@ -304,8 +632,9 @@ pub async fn merge_overlaps(
         .args(inputs)
         .args(maps)
         .args(["-c", "copy"])
-        .args(settings)
         .args(["-strict", "unofficial", "-movflags", "+faststart"])
+        // After the line above: its "-movflags" gives way to one in here.
+        .args(settings)
         .arg(&rebuilt);
     run(cmd, false, control, |_| {}).await?;
     std::fs::rename(&rebuilt, output).map_err(|e| format!("could not replace the encode: {e}"))
@@ -314,6 +643,22 @@ pub async fn merge_overlaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mark that cannot be put on one stream keeps the original.
+    #[test]
+    fn marks_are_paired_only_when_the_tracks_agree() {
+        let mp4 = |tracks: &[(u32, bool)], marks| Mp4Subtitles {
+            tracks: tracks.to_vec(),
+            marks,
+        };
+        let paired = with_marks(vec![false, false], &mp4(&[(2, false), (3, true)], 1));
+        assert_eq!(paired.unwrap(), [false, true]);
+        // No marks: the stream flags stand, however the counts differ.
+        assert_eq!(with_marks(vec![true], &mp4(&[], 0)).unwrap(), [true]);
+        // A stream with no track here, and a marked track with no stream here.
+        assert!(with_marks(vec![false, false], &mp4(&[(3, true)], 1)).is_err());
+        assert!(with_marks(vec![false], &mp4(&[(2, false)], 1)).is_err());
+    }
 
     fn cue(from: u64, to: u64, text: &str) -> Cue {
         Cue {

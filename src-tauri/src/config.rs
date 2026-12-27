@@ -14,6 +14,8 @@ pub struct AppConfig {
     pub output_mode: String, // "folder" | "beside" | "replace"
     pub overwrite: bool,
     pub delete_source: bool,
+    /// "Don't ask again" on the Replace source confirmation.
+    pub skip_replace_confirm: bool,
     pub save_log: bool,
     pub show_toast: bool,
     pub post_action: String,
@@ -53,6 +55,7 @@ impl Default for AppConfig {
             output_mode: "folder".to_string(),
             overwrite: false,
             delete_source: false,
+            skip_replace_confirm: false,
             save_log: false,
             show_toast: false,
             post_action: "None".to_string(),
@@ -243,5 +246,17 @@ mod tests {
         assert!(json.contains("rateControlMode"));
         assert!(json.contains("peakMultiplier"));
         assert!(!json.contains("output_folder")); // Should NOT have snake_case
+    }
+
+    /// An older config, or one without the key, asks before replacing.
+    #[test]
+    fn replacing_asks_until_told_not_to() {
+        let old: AppConfig = serde_json::from_str(r#"{"outputMode":"replace"}"#).unwrap();
+        assert!(!old.skip_replace_confirm);
+        let told: AppConfig = serde_json::from_str(r#"{"skipReplaceConfirm":true}"#).unwrap();
+        assert!(told.skip_replace_confirm);
+        assert!(serde_json::to_string(&told)
+            .unwrap()
+            .contains(r#""skipReplaceConfirm":true"#));
     }
 }

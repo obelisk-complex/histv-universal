@@ -35,6 +35,12 @@ const ID_SEEKHEAD: u32 = 0x114D9B74;
 const ID_SEEK: u32 = 0x4DBB;
 const ID_SEEKID: u32 = 0x53AB;
 const ID_SEEKPOSITION: u32 = 0x53AC;
+const ID_TRACKS: u32 = 0x1654AE6B;
+const ID_TRACK_ENTRY: u32 = 0xAE;
+const ID_TRACK_TYPE: u32 = 0x83;
+const ID_BLOCK_ADDITION_MAPPING: u32 = 0x41E4;
+const ID_BLOCK_ADD_ID_TYPE: u32 = 0x41E7;
+const ID_BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
 
 // ── EBML primitives ────────────────────────────────────────────
 
@@ -387,6 +393,67 @@ fn open_and_find_tags(
     let tags_data_end = tags_data_start + tags_header.data_size;
 
     Ok(Some((file, tags_data_start, tags_data_end)))
+}
+
+// ── Dolby Vision record ────────────────────────────────────────
+
+/// Profile and compatibility id of the Dolby Vision record on the first video
+/// track. ffprobe 4.4 does not read it from Matroska. `None` for a file that
+/// has none or is not Matroska.
+pub fn dovi_record(path: &Path) -> Option<(u8, u8)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let ebml = read_element_header(&mut file).ok()?;
+    file.seek(SeekFrom::Current(i64::try_from(ebml.data_size).ok()?))
+        .ok()?;
+    let segment = read_element_header(&mut file).ok()?;
+    if segment.id != ID_SEGMENT {
+        return None;
+    }
+    let start = file.stream_position().ok()?;
+    let end = if segment.unknown_size {
+        file.metadata().ok()?.len()
+    } else {
+        start.saturating_add(segment.data_size)
+    };
+    let tracks = find_child(&mut file, ID_TRACKS, end).ok()??;
+    let tracks_end = file.stream_position().ok()?.checked_add(tracks.data_size)?;
+    loop {
+        let entry = find_child(&mut file, ID_TRACK_ENTRY, tracks_end).ok()??;
+        let entry_start = file.stream_position().ok()?;
+        let entry_end = entry_start.checked_add(entry.data_size)?;
+        let kind = find_child(&mut file, ID_TRACK_TYPE, entry_end).ok()?;
+        let video = kind.and_then(|k| read_uint(&mut file, k.data_size).ok()) == Some(1);
+        if video {
+            file.seek(SeekFrom::Start(entry_start)).ok()?;
+            return dovi_mapping(&mut file, entry_end);
+        }
+        file.seek(SeekFrom::Start(entry_end)).ok()?;
+    }
+}
+
+/// The record among a track entry's block addition mappings.
+fn dovi_mapping(file: &mut std::fs::File, entry_end: u64) -> Option<(u8, u8)> {
+    loop {
+        let mapping = find_child(file, ID_BLOCK_ADDITION_MAPPING, entry_end).ok()??;
+        let start = file.stream_position().ok()?;
+        let end = start.checked_add(mapping.data_size)?;
+        let kind = find_child(file, ID_BLOCK_ADD_ID_TYPE, end).ok()?;
+        let kind = kind.and_then(|k| read_uint(file, k.data_size).ok());
+        // "dvcC" and "dvvC"
+        if matches!(kind, Some(0x6476_6343 | 0x6476_7643)) {
+            file.seek(SeekFrom::Start(start)).ok()?;
+            let data = find_child(file, ID_BLOCK_ADD_ID_EXTRA_DATA, end).ok()??;
+            // Version (2 bytes), profile (7 bits), level (6), three flags,
+            // compatibility id (4 bits).
+            let mut record = [0u8; 5];
+            if data.data_size < record.len() as u64 {
+                return None;
+            }
+            file.read_exact(&mut record).ok()?;
+            return Some((record[2] >> 1, record[4] >> 4));
+        }
+        file.seek(SeekFrom::Start(end)).ok()?;
+    }
 }
 
 // ── Formatting helpers ─────────────────────────────────────────
@@ -1064,5 +1131,53 @@ mod tests {
             let mut cur = Cursor::new(&data);
             let _ = read_element_header(&mut cur);
         }
+    }
+}
+
+#[cfg(test)]
+mod dovi_record_tests {
+    use super::*;
+
+    /// An element with a one-byte size.
+    fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
+        [id, &[0x80 | body.len() as u8], body].concat()
+    }
+
+    fn matroska(first_track_type: u8, mapping_type: &[u8; 4]) -> Vec<u8> {
+        // Version 1.0, profile 8, level 1, RPU and base layer, compatibility 1.
+        let record = [1, 0, 0x10, 0x0d, 0x10, 0, 0, 0];
+        let mapping = [
+            element(&[0x41, 0xE7], mapping_type),
+            element(&[0x41, 0xED], &record),
+        ]
+        .concat();
+        let track = [
+            element(&[0x83], &[first_track_type]),
+            element(&[0x41, 0xE4], &mapping),
+        ]
+        .concat();
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track));
+        [
+            element(&[0x1A, 0x45, 0xDF, 0xA3], &[]),
+            element(&[0x18, 0x53, 0x80, 0x67], &tracks),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn reads_the_record_of_the_video_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mkv");
+        for (track, kind, want) in [
+            (1, b"dvvC", Some((8, 1))),
+            (1, b"dvcC", Some((8, 1))),
+            (1, b"hvcE", None),
+            (2, b"dvvC", None),
+        ] {
+            std::fs::write(&path, matroska(track, kind)).unwrap();
+            assert_eq!(dovi_record(&path), want, "{track} {kind:?}");
+        }
+        std::fs::write(&path, b"not a Matroska file").unwrap();
+        assert_eq!(dovi_record(&path), None);
     }
 }

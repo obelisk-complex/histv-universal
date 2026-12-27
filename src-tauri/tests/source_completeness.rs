@@ -33,6 +33,8 @@ struct Sink {
     logs: Mutex<Vec<String>>,
     /// Cancel the current file as soon as its output is being checked.
     cancel_at_check: bool,
+    /// Each step of the check and how far through it was.
+    checks: Mutex<Vec<(String, f64)>>,
 }
 
 impl EventSink for Sink {
@@ -51,6 +53,12 @@ impl EventSink for Sink {
     fn ffmpeg_download_progress(&self, _: &str) {}
     fn toast(&self, _: &str) {}
     fn post_batch(&self, _: &str, _: u32) {}
+    fn check_progress(&self, step: &str, percent: f64) {
+        self.checks
+            .lock()
+            .unwrap()
+            .push((step.to_string(), percent));
+    }
 }
 
 struct Control<'a>(&'a Sink);
@@ -217,6 +225,7 @@ fn run_into(
         name: "libx264".into(),
         codec_family: "h264".into(),
         is_hardware: false,
+        pads_sizes: false,
     }];
     let plan = staged.then(|| {
         vec![WaveItem::Wave {
@@ -671,6 +680,51 @@ fn attachments_are_carried_into_mkv_output() {
     assert_eq!(item.status, QueueItemStatus::Done, "{log}");
     assert!(tracks(&src).contains("attachment"), "{log}");
     assert!(layout(&src).contains("attached_pic=1"), "{log}");
+}
+
+/// The remux that stands in for a larger encode marks no subtitle track
+/// default, as the encode marks none.
+#[test]
+fn the_larger_output_remux_keeps_the_subtitle_flags() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let srt = dir.path().join("a.srt");
+    std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nhello\n").unwrap();
+    let srt = srt.to_string_lossy().into_owned();
+    let made = dir.path().join("small.mkv");
+    #[rustfmt::skip]
+    make(&made, VIDEO, &[
+        "-i", &srt, "-i", &srt, "-map", "0:v", "-map", "1:a", "-map", "2", "-map", "3",
+        "-c:v", "mpeg4", "-q:v", "31", "-c:a", "aac", "-c:s", "srt",
+        "-disposition:s:0", "0", "-disposition:s:1", "0",
+    ]);
+    // Named .webm so that its stated bitrate is not corrected from the file.
+    let src = dir.path().join("small.webm");
+    std::fs::rename(made, &src).unwrap();
+    let before = subtitle_dispositions(&src);
+    let mut s = settings("replace", dir.path(), 50.0);
+    s.output_container = "mkv".to_string();
+    let (item, log) = run_as(&src, &s, false, Some(1000.0));
+    assert!(log.contains("remuxing"), "{log}");
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(
+        subtitle_dispositions(&dir.path().join("small.mkv")),
+        before,
+        "{log}"
+    );
+}
+
+fn subtitle_dispositions(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "stream_disposition=default,forced"])
+        .args(["-of", "compact=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
 }
 
 #[test]
@@ -1249,4 +1303,594 @@ fn a_transport_stream_cut_inside_a_packet_is_kept() {
             }
         }
     }
+}
+
+/// A `.sup` file: one PGS picture shown from 1 s to 3 s. ffmpeg has no PGS
+/// encoder, so the segments are written by hand.
+fn pgs() -> Vec<u8> {
+    fn segment(out: &mut Vec<u8>, seconds: u32, kind: u8, body: &[u8]) {
+        out.extend(b"PG");
+        out.extend((seconds * 90_000).to_be_bytes());
+        out.extend([0; 4]);
+        out.push(kind);
+        out.extend((body.len() as u16).to_be_bytes());
+        out.extend(body);
+    }
+    let mut out = Vec::new();
+    // 320x240, composition 0, epoch start, one object at (10, 10).
+    let shown = [
+        1, 64, 0, 240, 0x10, 0, 0, 0x80, 0, 0, 1, 0, 0, 0, 0, 0, 10, 0, 10,
+    ];
+    let window = [1, 0, 0, 10, 0, 10, 0, 4, 0, 2];
+    segment(&mut out, 1, 0x16, &shown);
+    segment(&mut out, 1, 0x17, &window);
+    segment(&mut out, 1, 0x14, &[0, 0, 1, 235, 128, 128, 255]);
+    // Object 0: 4x2 pixels of colour 1, run-length coded.
+    let mut object = vec![0, 0, 0, 0xC0, 0, 0, 16, 0, 4, 0, 2];
+    object.extend([1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0]);
+    segment(&mut out, 1, 0x15, &object);
+    segment(&mut out, 1, 0x80, &[]);
+    segment(&mut out, 3, 0x16, &[1, 64, 0, 240, 0x10, 0, 1, 0, 0, 0, 0]);
+    segment(&mut out, 3, 0x17, &window);
+    segment(&mut out, 3, 0x80, &[]);
+    out
+}
+
+/// An MKV with a PGS track ahead of a text track whose lines overlap.
+fn make_with_pictures(path: &Path) {
+    let sup = path.with_file_name("p.sup");
+    let srt = path.with_file_name("t.srt");
+    std::fs::write(&sup, pgs()).unwrap();
+    let lines = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
+                 2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
+    std::fs::write(&srt, lines).unwrap();
+    let (sup_arg, srt_arg) = (sup.to_string_lossy(), srt.to_string_lossy());
+    make(
+        path,
+        VIDEO,
+        &[
+            "-i", &sup_arg, "-i", &srt_arg, "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map",
+            "3:s", "-c:v", "libx264", "-c:a", "aac", "-c:s", "copy",
+        ],
+    );
+    std::fs::remove_file(sup).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn picture_subtitles_are_left_out_of_mp4_and_the_original_is_kept() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("p.mkv");
+        make_with_pictures(&src);
+        assert_eq!(tracks(&src).matches("subtitle").count(), 2);
+        let before = std::fs::read(&src).unwrap();
+        let mut s = settings("replace", dir.path(), threshold);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("0 of 1") || log.contains("1 of 2"), "{log}");
+        let output = dir.path().join("p.unverified.mp4");
+        assert_eq!(tracks(&output).matches("subtitle").count(), 1, "{log}");
+        // The overlapping lines are still merged beside the missing track.
+        let got = shown(&output).replace(",023", ",000");
+        assert!(got.contains("stays up\nmeanwhile"), "{got}\n{log}");
+    }
+}
+
+/// With `-e libsvtav1` alone the MP4 was tagged `hvc1`, on which ffmpeg 6.1
+/// never exits.
+#[test]
+fn a_forced_av1_encoder_writes_mp4() {
+    if !setup() || !common::has_encoder("libsvtav1") {
+        common::skipped("no ffmpeg with libsvtav1");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("f.mp4");
+    plain(&src);
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = settings("folder", &out, ENCODE);
+    s.video_encoder = "libsvtav1".to_string();
+    s.codec_family = "auto".to_string();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(video_codec(&out.join("f.mp4")).trim(), "av1", "{log}");
+}
+
+/// An MPEG-TS whose picture changes size halfway, as broadcasts do. ffmpeg
+/// scales or crops the second half to the first size and exits 0.
+#[test]
+fn a_picture_that_changes_size_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for sizes in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let parts: Vec<Vec<u8>> = sizes
+            .iter()
+            .map(|size| {
+                let part = dir.path().join(format!("{size}.ts"));
+                let video = format!("testsrc2=s={size}:r=24:d=6");
+                make(&part, &video, &["-c:v", "libx264", "-c:a", "aac"]);
+                let bytes = std::fs::read(&part).unwrap();
+                std::fs::remove_file(part).unwrap();
+                bytes
+            })
+            .collect();
+        let src = dir.path().join("r.ts");
+        std::fs::write(&src, parts.concat()).unwrap();
+        let before = std::fs::read(&src).unwrap();
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("changes picture size"), "{log}");
+    }
+}
+
+/// Which of `path`'s subtitle tracks are marked default.
+fn subtitle_defaults(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "s"])
+        .args(["-show_entries", "stream_disposition=default"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().replace('\n', " ")
+}
+
+#[test]
+fn mp4_marks_only_the_sources_default_subtitle_tracks() {
+    if !setup() {
+        return;
+    }
+    for (first, second, wanted) in [
+        ("0", "0", "0 0 "),
+        ("0", "default", "0 1 "),
+        ("default", "0", "1 0 "),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let srt = dir.path().join("t.srt");
+        std::fs::write(&srt, "1\n00:00:01,000 --> 00:00:02,000\nline\n").unwrap();
+        let srt = srt.to_string_lossy().into_owned();
+        let src = dir.path().join("d.mkv");
+        let args = [
+            "-i",
+            &srt,
+            "-i",
+            &srt,
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:s",
+            "-map",
+            "3:s",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-c:s",
+            "copy",
+            "-disposition:s:0",
+            first,
+            "-disposition:s:1",
+            second,
+            // Or ffmpeg 4.4 marks the first track default when none is.
+            "-default_mode",
+            "passthrough",
+        ];
+        make(&src, VIDEO, &args);
+        assert_eq!(subtitle_defaults(&src), wanted);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.compatibility_mode = true;
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert_eq!(
+            subtitle_defaults(&dir.path().join("d.mp4")),
+            wanted,
+            "{log}"
+        );
+    }
+}
+
+/// An MP4 that starts ten seconds in, with a text track. The track holds an
+/// empty sample from zero up to its first line.
+fn make_late_with_text(path: &Path) {
+    let plain_part = path.with_file_name("plain.mp4");
+    plain(&plain_part);
+    let srt = path.with_file_name("late.srt");
+    std::fs::write(&srt, "1\n00:00:00,500 --> 00:00:01,000\nline\n").unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&plain_part)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s", "mov_text"])
+        .args(["-output_ts_offset", "10", "-movflags", "+faststart"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(plain_part).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+#[test]
+fn a_late_mp4_with_a_text_track_is_replaced_and_a_damaged_one_is_not() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("late.mp4");
+        make_late_with_text(&src);
+        let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+
+        for damage in [truncate, hole] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("late.mp4");
+            make_late_with_text(&src);
+            damage(&src);
+            let before = std::fs::read(&src).unwrap();
+            let (item, log) = run(&src, &settings("replace", dir.path(), threshold), false);
+            assert_ne!(item.status, QueueItemStatus::Done, "{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        }
+    }
+}
+
+/// An MPEG-TS of `parts` end to end, each the arguments that make it. The
+/// second number is how many video packets are dropped from a part's start.
+fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
+    let mut whole = Vec::new();
+    for (video, args, drop) in parts {
+        let part = path.with_file_name("part.ts");
+        make(&part, video, args);
+        if *drop > 0 {
+            let cut = path.with_file_name("cut.ts");
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&part)
+                // Parts that drop run at 24 pictures a second. The noise filter's
+                // `drop` is newer than ffmpeg 4.4.
+                .args(["-c", "copy", "-copyinkf", "-ss"])
+                .arg(format!("{:.6}", f64::from(*drop) / 24.0))
+                .arg(&cut)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::rename(cut, &part).unwrap();
+        }
+        whole.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(part).unwrap();
+    }
+    std::fs::write(path, whole).unwrap();
+}
+
+fn assert_original_kept(src: &Path, s: &BatchSettings, why: &str) {
+    let before = std::fs::read(src).unwrap();
+    let (item, log) = run(src, s, false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(src).unwrap() == before, "{log}");
+    assert!(log.contains(why), "{log}");
+}
+
+/// Intra refresh writes no keyframe after the first, so the new size starts on
+/// a frame that is not one.
+#[test]
+fn a_picture_that_changes_size_between_keyframes_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let args = [
+        "-c:v",
+        "libx264",
+        "-x264-params",
+        "intra-refresh=1:repeat-headers=1:keyint=12:bframes=0",
+        "-c:a",
+        "aac",
+    ];
+    for [a, b] in [["320x240", "640x360"], ["640x360", "320x240"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let video = |size| format!("testsrc2=s={size}:r=24:d=4");
+        // Twelve dropped: the second part starts on a refresh boundary and
+        // decodes without an error.
+        spliced(&src, &[(&video(a), &args, 0), (&video(b), &args, 12)]);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "changes picture size");
+    }
+}
+
+#[test]
+fn a_pixel_aspect_that_changes_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for [a, b] in [["16/15", "64/45"], ["64/45", "16/15"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let video = "testsrc2=s=720x576:r=25:d=4";
+        let (a, b) = (format!("setsar={a}"), format!("setsar={b}"));
+        let args = |sar| ["-vf", sar, "-c:v", "mpeg2video", "-c:a", "aac"];
+        spliced(&src, &[(video, &args(&a), 0), (video, &args(&b), 0)]);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "pixel aspect");
+    }
+}
+
+/// Six seconds of AC-3 in each of `channels` in turn.
+fn changing_audio(path: &Path, channels: &[&str]) {
+    let args: Vec<[&str; 6]> = channels
+        .iter()
+        .map(|n| ["-c:v", "libx264", "-c:a", "ac3", "-ac", n])
+        .collect();
+    let parts: Vec<(&str, &[&str], u32)> = args.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+    spliced(path, &parts);
+}
+
+#[test]
+fn audio_that_changes_to_more_channels_partway_keeps_the_original_when_transcoded() {
+    if !setup() {
+        return;
+    }
+    for channels in [&["2", "6", "2"][..], &["2", "6"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_audio(&src, channels);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.audio_encoder = "aac".into();
+        assert_original_kept(&src, &s, "audio channels");
+    }
+}
+
+/// A copy keeps every change, and a transcode that starts with the most
+/// channels loses none.
+#[test]
+fn a_source_that_changes_partway_and_loses_nothing_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for (channels, encoder) in [(["2", "6", "2"], "auto"), (["6", "2", "6"], "aac")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_audio(&src, &channels);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.audio_encoder = encoder.into();
+        let (item, log) = run(&src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{encoder} {log}");
+    }
+}
+
+/// Six seconds of film starting at `offset`, with text subtitles timed from
+/// zero.
+fn late_start(path: &Path, offset: &str, cues: &str) {
+    let film = path.with_file_name("film.mp4");
+    plain(&film);
+    let srt = path.with_file_name("cues.srt");
+    std::fs::write(&srt, cues).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-itsoffset", offset, "-i"])
+        .arg(&film)
+        .arg("-i")
+        .arg(&srt)
+        .args(["-map", "0", "-map", "1", "-c", "copy", "-c:s"])
+        .arg(if path.extension().unwrap() == "mp4" {
+            "mov_text"
+        } else {
+            "srt"
+        })
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(film).unwrap();
+    std::fs::remove_file(srt).unwrap();
+}
+
+/// ffmpeg writes such a cue at a negative time and stretches the lines after
+/// it.
+#[test]
+fn a_cue_before_a_late_starting_mp4_film_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let later = "2\n00:00:05,000 --> 00:00:06,000\nINFILM\n\n";
+    for (offset, first) in [
+        ("10", "1\n00:00:03,000 --> 00:00:04,000\nEARLY\n\n"),
+        ("2", "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n"),
+        ("2", "1\n00:00:01,000 --> 00:00:04,000\nSTRADDLE\n\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("l.mp4");
+        let cues = if offset == "10" {
+            format!("{first}2\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n")
+        } else {
+            format!("{first}{later}")
+        };
+        late_start(&src, offset, &cues);
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "Original kept: ");
+    }
+}
+
+#[test]
+fn a_late_starting_film_whose_cues_survive_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    let early = "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n";
+    let inside = "1\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n";
+    for (name, offset, cues) in [("in.mp4", "10", inside), ("early.mkv", "2", early)] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        late_start(&src, offset, cues);
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
+    }
+}
+
+/// Six seconds of AAC in each (channels, sample rate) in turn, as broadcasts
+/// change it.
+fn changing_aac(path: &Path, parts: &[(&str, &str)]) {
+    let args: Vec<[&str; 8]> = parts
+        .iter()
+        .map(|(n, rate)| ["-c:v", "libx264", "-c:a", "aac", "-ac", n, "-ar", rate])
+        .collect();
+    let parts: Vec<(&str, &[&str], u32)> = args.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+    spliced(path, &parts);
+}
+
+/// A copy keeps every packet but only the first part's decoder setup.
+#[test]
+fn copied_aac_that_changes_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for (parts, why) in [
+        (
+            [("6", "48000"), ("2", "48000")],
+            "the new file's sound does not decode",
+        ),
+        ([("2", "48000"), ("2", "32000")], "changes sample rate"),
+        // Decodes without an error, at the wrong speed.
+        ([("2", "48000"), ("2", "44100")], "changes sample rate"),
+    ] {
+        for threshold in [ENCODE, COPY] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("r.ts");
+            changing_aac(&src, &parts);
+            let s = settings("replace", dir.path(), threshold);
+            assert_original_kept(&src, &s, why);
+        }
+    }
+}
+
+/// Every common audio codec, copied or converted as the defaults have it.
+#[test]
+fn healthy_audio_codecs_are_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for (name, audio) in [
+        ("a.mkv", &["ac3", "-ac", "6"][..]),
+        ("a.mkv", &["eac3", "-ac", "6"]),
+        // ffmpeg 4.4's DTS encoder takes 5.1 only with side speakers.
+        (
+            "a.mkv",
+            &["dca", "-af", "aformat=cl=5.1(side)", "-strict", "-2"],
+        ),
+        ("a.mkv", &["truehd", "-strict", "-2"]),
+        ("a.mkv", &["flac", "-ac", "8"]),
+        ("a.mkv", &["libmp3lame"]),
+        ("a.mkv", &["libopus", "-ac", "6"]),
+        ("a.mkv", &["aac", "-ac", "6"]),
+        ("a.ts", &["aac", "-ac", "6"]),
+        ("a.ts", &["ac3", "-ac", "6"]),
+        ("a.ts", &["eac3"]),
+        ("a.ts", &["libmp3lame"]),
+        ("a.ts", &["aac", "-ar", "44100"]),
+        ("a.avi", &["libmp3lame"]),
+        ("a.mp4", &["aac"]),
+    ] {
+        let mut args = vec!["-c:v", "libx264", "-c:a"];
+        args.extend(audio);
+        assert_replaced(&format!("{name} {audio:?}"), name, VIDEO, &args, false);
+    }
+}
+
+/// An MP4 or MKV that states one aspect over a bitstream that changes it.
+#[test]
+fn a_pixel_aspect_hidden_by_the_containers_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for name in ["c.mp4", "c.mkv"] {
+        for codec in ["libx264", "mpeg2video"] {
+            let dir = tempfile::tempdir().unwrap();
+            let ts = dir.path().join("r.ts");
+            let video = "testsrc2=s=720x576:r=25:d=4";
+            let args = |sar| ["-vf", sar, "-c:v", codec, "-c:a", "aac"];
+            let (a, b) = (args("setsar=16/15"), args("setsar=64/45"));
+            spliced(&ts, &[(video, &a, 0), (video, &b, 0)]);
+            let src = dir.path().join(name);
+            let status = Command::new("ffmpeg")
+                .args(["-v", "error", "-i"])
+                .arg(&ts)
+                .args(["-c", "copy", "-aspect", "4:3"])
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::remove_file(ts).unwrap();
+            let s = settings("replace", dir.path(), ENCODE);
+            assert_original_kept(&src, &s, "pixel aspect");
+        }
+    }
+}
+
+/// The check reads the whole file, several times over: it says how far it is.
+#[test]
+fn the_check_reports_its_progress() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("p.mkv");
+    plain(&src);
+    let sink = Sink::default();
+    let (item, log) = run_into(
+        &sink,
+        &src,
+        &settings("replace", dir.path(), ENCODE),
+        false,
+        None,
+    );
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    let seen = sink.checks.lock().unwrap();
+    for step in [
+        "Reading the original",
+        "Checking the original",
+        "Checking the original's picture",
+        "Checking the original's sound",
+        "Checking the new file's sound",
+    ] {
+        let percents: Vec<f64> = seen.iter().filter(|c| c.0 == step).map(|c| c.1).collect();
+        assert!(percents.len() > 1, "{step}: {seen:?}");
+        assert!(percents.windows(2).all(|w| w[0] < w[1]), "{step}: {seen:?}");
+        assert!(percents[percents.len() - 1] > 90.0, "{step}: {seen:?}");
+    }
+}
+
+/// The header gives the first part's depth, and the encode writes it all at
+/// that depth. A copy keeps each part's own.
+#[test]
+fn a_bit_depth_that_rises_partway_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    let args = |format| ["-c:v", "libx264", "-pix_fmt", format, "-c:a", "aac"];
+    let (a, b) = (args("yuv420p"), args("yuv420p10le"));
+    spliced(&src, &[(VIDEO, &a, 0), (VIDEO, &b, 0)]);
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_original_kept(
+        &src,
+        &s,
+        "the output is 8-bit and the original is 10-bit partway",
+    );
+
+    std::fs::remove_file(dir.path().join("r.unverified.mkv")).unwrap();
+    let (item, log) = run(&src, &settings("replace", dir.path(), COPY), false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
 }

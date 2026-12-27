@@ -90,7 +90,7 @@ When `--hdr` is active (the default for HDR sources), the CLI automatically pres
 
 | Source | Tools needed | Result |
 |--------|-------------|--------|
-| Dolby Vision (any profile) | MP4Box on PATH | Full DV preservation. Output forced to MP4. |
+| Dolby Vision (any profile) | MP4Box on PATH | Full DV preservation. A re-encode is written as MP4; a copy keeps its container. |
 | HDR10+ | None | Full dynamic metadata preservation. |
 | DV without MP4Box | None | Falls back to HDR10 base layer. Warning logged. |
 | HDR10 / HLG | None | Preserved as-is. |
@@ -100,7 +100,7 @@ A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata n
 - `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed.
 - `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
 
-Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output or a missing track, the original is kept, the file is shown as `Original kept`, and it counts as failed.
+Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output, a missing track or a lost forced subtitle flag, the original is kept, the file is shown as `Original kept`, and it counts as failed.
 
 The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
 
@@ -184,7 +184,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--local-tmp <DIR>` | system temp | Where to put local copies of network files |
 | `--disk-limit <PCT>` | `off` | Pause when disk usage hits this % (50-99). Turns on `--delete-source`. |
 | `--disk-resume <PCT>` | baseline | Resume when disk drops below this % |
-| `--post-command <CMD>` | | Run a command when the batch finishes |
+| `--post-command <CMD>` | | Run a command when the batch finishes, unless it was cancelled |
 | `--save-log` | | Save a log file to the output folder |
 | `--log-level <LEVEL>` | `normal` | `quiet`, `normal`, `verbose` |
 
@@ -280,7 +280,7 @@ Partial output files and temp copies are cleaned up automatically.
 | 1 | Some files failed |
 | 2 | Cancelled |
 | 3 | Nothing to encode |
-| 4 | Something went wrong before encoding could start (ffmpeg missing, can't write to output, etc.) |
+| 4 | Something went wrong before encoding could start (ffmpeg missing, can't create the output folder, etc.) |
 
 ## Unattended usage
 

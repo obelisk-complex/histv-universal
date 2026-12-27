@@ -12,11 +12,13 @@ fn sw_encoders() -> Vec<EncoderInfo> {
             name: "libx265".to_string(),
             codec_family: "hevc".to_string(),
             is_hardware: false,
+            pads_sizes: false,
         },
         EncoderInfo {
             name: "libx264".to_string(),
             codec_family: "h264".to_string(),
             is_hardware: false,
+            pads_sizes: false,
         },
     ]
 }
@@ -246,6 +248,7 @@ fn precision_mode_forces_software() {
             name: "hevc_nvenc".to_string(),
             codec_family: "hevc".to_string(),
             is_hardware: true,
+            pads_sizes: false,
         },
     );
 
@@ -408,4 +411,21 @@ fn resolve_container_auto_derives_from_source() {
         "mkv"
     );
     assert_eq!(encoder::resolve_container("video.ts", "auto", false), "mkv");
+}
+
+#[test]
+fn a_forced_encoder_decides_the_codec_family() {
+    for (encoder, family) in [
+        ("libsvtav1", "av1"),
+        ("libx264", "h264"),
+        ("hevc_nvenc", "hevc"),
+        ("av1_vaapi", "av1"),
+    ] {
+        let mut settings = base_settings();
+        settings.video_encoder = encoder.to_string();
+        let resolved = encoder::resolve_file_settings("hevc", "mkv", &settings, &[]);
+        assert_eq!(resolved.codec_family, family, "{encoder}");
+        assert_eq!(resolved.encoder_name, encoder);
+        assert_eq!(resolved.source_family, "hevc", "{encoder}");
+    }
 }

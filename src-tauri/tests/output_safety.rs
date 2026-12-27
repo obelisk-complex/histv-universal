@@ -98,6 +98,8 @@ struct Control {
     /// Answer to every overwrite prompt; `None` answers "yes".
     answer: Option<&'static str>,
     decline_fallback: bool,
+    delete_unticked: bool,
+    cancelled: bool,
 }
 
 impl BatchControl for Control {
@@ -105,12 +107,15 @@ impl BatchControl for Control {
         false
     }
     fn should_cancel_all(&self) -> bool {
-        false
+        self.cancelled
     }
     fn is_paused(&self) -> bool {
         false
     }
     fn clear_cancel_current(&self) {}
+    fn delete_source_allowed(&self) -> bool {
+        !self.delete_unticked
+    }
     fn overwrite_always(&self) -> bool {
         false
     }
@@ -163,11 +168,13 @@ fn encoders() -> Vec<EncoderInfo> {
             name: "libx264".into(),
             codec_family: "h264".into(),
             is_hardware: false,
+            pads_sizes: false,
         },
         EncoderInfo {
             name: "h264_nvenc".into(),
             codec_family: "h264".into(),
             is_hardware: true,
+            pads_sizes: false,
         },
     ]
 }
@@ -286,6 +293,47 @@ fn second_hardware_failure_never_replaces_its_source() {
 #[test]
 fn second_hardware_failure_never_deletes_its_source_or_leaves_an_output() {
     second_hardware_failure("folder", true);
+}
+
+#[test]
+fn unticking_delete_source_mid_batch_keeps_the_originals() {
+    setup();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let src = dir.path().join("STUBSRC-unticked.mkv");
+    let mut queue = vec![source(&src)];
+    let mut s = settings("folder", &out, "libx264", "h264");
+    s.delete_source = true;
+    let ctrl = Control {
+        delete_unticked: true,
+        ..Control::default()
+    };
+
+    let (done, failed, _, _) = run(&Sink::default(), &ctrl, &mut queue, &s, local_plan(1));
+
+    assert_eq!((done, failed), (1, 0));
+    assert!(src.exists(), "the original was deleted");
+    assert_eq!(names(&out), vec!["STUBSRC-unticked.mkv"]);
+}
+
+#[test]
+fn the_post_command_runs_only_if_the_batch_was_not_cancelled() {
+    setup();
+    for cancelled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let mut queue = vec![source(&dir.path().join("STUBSRC-post.mkv"))];
+        let mut s = settings("folder", &dir.path().join("out"), "libx264", "h264");
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        s.post_command = Some(format!("touch '{}'", marker.display()));
+        let ctrl = Control {
+            cancelled,
+            ..Control::default()
+        };
+        run(&Sink::default(), &ctrl, &mut queue, &s, local_plan(1));
+        assert_eq!(marker.exists(), !cancelled, "cancelled: {cancelled}");
+    }
 }
 
 /// Folder mode with the output folder spelled as the source's own folder.

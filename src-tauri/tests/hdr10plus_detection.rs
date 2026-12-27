@@ -174,11 +174,21 @@ fn hdr10plus_starting_at_picture_10_is_found_and_the_source_kept() {
     }];
     // The probe's flag is cleared: the encode's own read has to find it.
     queue[0].probe.has_hdr10plus = false;
+    let (done, failed) = replace(&rt, &mut queue, "mp4");
+    assert_eq!((done, failed), (0, 1));
+    assert!(
+        std::fs::read(&source).unwrap() == before,
+        "source changed or removed"
+    );
+}
+
+/// Re-encode the queued file in Replace mode with libx265.
+fn replace(rt: &tokio::runtime::Runtime, queue: &mut [QueueItem], container: &str) -> (u32, u32) {
     let settings = BatchSettings {
         compatibility_mode: false,
         preserve_av1: false,
         precision_mode: false,
-        output_folder: dir.path().to_string_lossy().into_owned(),
+        output_folder: "output".into(),
         output_mode: "replace".into(),
         threshold: 0.001,
         qp_i: 30,
@@ -197,25 +207,85 @@ fn hdr10plus_starting_at_picture_10_is_found_and_the_source_kept() {
         codec_family: "hevc".into(),
         audio_encoder: "auto".into(),
         audio_cap: 640,
-        output_container: "mp4".into(),
+        output_container: container.into(),
     };
     let encoders = [EncoderInfo {
         name: "libx265".into(),
         codec_family: "hevc".into(),
         is_hardware: false,
+        pads_sizes: false,
     }];
     let (done, failed, _, _) = rt.block_on(run_encode_loop(
         &Sink,
         &Yes,
-        &mut queue,
+        queue,
         &settings,
         &encoders,
         Some(vec![WaveItem::Local { queue_index: 0 }]),
         None,
     ));
-    assert_eq!((done, failed), (0, 1));
-    assert!(
-        std::fs::read(&source).unwrap() == before,
-        "source changed or removed"
+    (done, failed)
+}
+
+/// The fonts that subtitles use stay with a file whose HDR10+ is re-injected.
+#[cfg(feature = "dovi")]
+#[test]
+fn hdr10plus_conversion_keeps_attachments() {
+    if !common::require_ffmpeg() {
+        return;
+    }
+    histv_lib::ffmpeg::init(None, None, &Sink);
+    let dir = tempfile::tempdir().unwrap();
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=d=1:r=25:s=320x240", "-pix_fmt", "yuv420p10le",
+        "-c:v", "libx265", "-x265-params",
+        "log-level=error:bframes=0:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc",
+        "plain.h265",
+    ], dir.path());
+    let plain = std::fs::read(dir.path().join("plain.h265")).unwrap();
+    std::fs::write(
+        dir.path().join("hdr.h265"),
+        hdr10plus_from_picture(&plain, 0),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("font.ttf"), [7u8; 2000]).unwrap();
+    ffmpeg(
+        &["-r", "25", "-i", "hdr.h265", "-c", "copy", "hdr.mp4"],
+        dir.path(),
     );
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-i", "hdr.mp4", "-c", "copy", "-attach", "font.ttf",
+        "-metadata:s:t", "mimetype=application/x-truetype-font", "film.mkv",
+    ], dir.path());
+
+    let source = dir.path().join("film.mkv");
+    let before = std::fs::read(&source).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let probe = rt
+        .block_on(histv_lib::probe::probe_file(
+            source.to_str().unwrap(),
+            &Sink,
+        ))
+        .unwrap();
+    assert!(probe.has_hdr10plus);
+    let mut queue = vec![QueueItem {
+        full_path: source.to_string_lossy().into_owned(),
+        file_name: "film.mkv".into(),
+        base_name: "film".into(),
+        status: QueueItemStatus::Pending,
+        source_bytes: before.len() as u64,
+        probe,
+    }];
+    assert_eq!(replace(&rt, &mut queue, "mkv"), (1, 0));
+    assert!(std::fs::read(&source).unwrap() != before, "not converted");
+    assert_eq!(queue[0].status, QueueItemStatus::Done);
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "t"])
+        .args(["-show_entries", "stream_tags=filename", "-of", "csv=p=0"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "font.ttf");
 }

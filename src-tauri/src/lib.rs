@@ -16,8 +16,10 @@ pub mod probe;
 pub mod queue;
 pub mod remote;
 pub mod staging;
+mod stall;
 pub mod subtitles;
 pub mod suspend;
+pub mod tags;
 pub mod webp_decode;
 
 #[cfg(test)]
@@ -62,9 +64,8 @@ pub struct AppState {
     /// The running batch, to stop it when the app closes.
     #[cfg(feature = "custom-protocol")]
     pub batch_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Stops the running post-batch command.
     #[cfg(feature = "custom-protocol")]
-    pub command_cancel: tokio::sync::Notify,
+    pub post_command: encoder::PostCommand,
 }
 
 // ── Tauri commands ──────────────────────────────────────────────
@@ -74,80 +75,8 @@ pub struct AppState {
 #[cfg(feature = "custom-protocol")]
 mod gui_commands {
     use super::*;
+    use crate::events::IndexMappingSink;
     use tauri::Emitter;
-
-    /// Wraps an `EventSink` and translates local (compact) queue indices
-    /// back to original queue positions for `queue_item_updated` /
-    /// `queue_item_probed` events, so the frontend sees the right rows.
-    struct IndexMappingSink {
-        inner: Arc<dyn EventSink>,
-        /// `index_map[local_idx] == original_queue_idx`
-        index_map: Vec<usize>,
-    }
-
-    impl EventSink for IndexMappingSink {
-        fn log(&self, message: &str) {
-            self.inner.log(message);
-        }
-        fn file_progress(
-            &self,
-            percent: f64,
-            time_secs: f64,
-            total_secs: f64,
-            pass: Option<(u8, u8)>,
-        ) {
-            self.inner
-                .file_progress(percent, time_secs, total_secs, pass);
-        }
-        fn batch_progress(&self, current: u32, total: usize) {
-            self.inner.batch_progress(current, total);
-        }
-        fn batch_status(&self, message: &str) {
-            self.inner.batch_status(message);
-        }
-        fn queue_item_updated(&self, index: usize, status: &str) {
-            let mapped = self.index_map.get(index).copied().unwrap_or(index);
-            self.inner.queue_item_updated(mapped, status);
-        }
-        fn queue_item_probed(&self, index: usize, item: &queue::QueueItem) {
-            let mapped = self.index_map.get(index).copied().unwrap_or(index);
-            self.inner.queue_item_probed(mapped, item);
-        }
-        fn batch_started(&self) {
-            self.inner.batch_started();
-        }
-        fn batch_finished(&self, done: u32, failed: u32, skipped: u32, duration: &str) {
-            self.inner.batch_finished(done, failed, skipped, duration);
-        }
-        fn ffmpeg_stderr(&self, line: &str) {
-            self.inner.ffmpeg_stderr(line);
-        }
-        fn batch_command(&self, cmd: &str) {
-            self.inner.batch_command(cmd);
-        }
-        fn ffmpeg_download_progress(&self, message: &str) {
-            self.inner.ffmpeg_download_progress(message);
-        }
-        fn toast(&self, message: &str) {
-            self.inner.toast(message);
-        }
-        fn post_batch(&self, action: &str, countdown: u32) {
-            self.inner.post_batch(action, countdown);
-        }
-        fn wave_progress(&self, wave: u32, total_waves: u32, file_in_wave: u32, wave_size: u32) {
-            self.inner
-                .wave_progress(wave, total_waves, file_in_wave, wave_size);
-        }
-        fn wave_status(&self, message: &str) {
-            self.inner.wave_status(message);
-        }
-        fn batch_time_estimate(&self, elapsed_secs: f64, remaining_secs: f64) {
-            self.inner.batch_time_estimate(elapsed_secs, remaining_secs);
-        }
-        fn wave_time_estimate(&self, elapsed_secs: f64, remaining_secs: f64) {
-            self.inner.wave_time_estimate(elapsed_secs, remaining_secs);
-        }
-    }
 
     #[tauri::command]
     pub fn is_flatpak() -> bool {
@@ -627,17 +556,7 @@ mod gui_commands {
         }
 
         // Reset batch state and set running
-        {
-            let mut b = state_arc.batch.lock().await;
-            b.running = true;
-            b.cancel_current = false;
-            b.cancel_all = false;
-            b.paused = false;
-            b.overwrite_always = overwrite;
-            b.hw_fallback_offered = false;
-            b.overwrite_response = None;
-            b.fallback_response = None;
-        }
+        state_arc.batch.lock().await.start(overwrite)?;
 
         // Clone only the pending items for the encoding loop.
         // Previously the entire queue was cloned; now we build a compact
@@ -704,6 +623,13 @@ mod gui_commands {
         });
 
         let task = tokio::spawn(async move {
+            let _release = queue::ReleaseOnPanic {
+                batch: &state_for_task.batch,
+                then: || {
+                    mapping_sink.batch_finished(0, 0, 0, "");
+                    let _ = app_for_task.emit("queue-sync-complete", ());
+                },
+            };
             let (done, failed, skipped, was_cancelled) = encoder::run_encode_loop(
                 mapping_sink.as_ref(),
                 batch_ctrl.as_ref(),
@@ -727,6 +653,12 @@ mod gui_commands {
                     }
                 }
             }
+
+            // Read before `running` is released: the next batch resets it.
+            let cancelled = was_cancelled || batch_ctrl.should_cancel_all();
+            // Released before the event that makes the frontend start a batch
+            // for files added during this one.
+            state_for_task.batch.lock().await.running = false;
             let _ = app_for_task.emit("queue-sync-complete", ());
 
             // GUI-specific post-batch actions
@@ -738,15 +670,8 @@ mod gui_commands {
                 ));
             }
 
-            let cancelled = was_cancelled || batch_ctrl.should_cancel_all();
             if encoder::post_batch_wanted(&post_action, cancelled) {
                 mapping_sink.post_batch(&post_action, post_countdown);
-            }
-
-            // Mark batch as finished
-            {
-                let mut b = state_for_task.batch.lock().await;
-                b.running = false;
             }
         });
         if let Ok(mut slot) = state_arc.batch_task.lock() {
@@ -775,6 +700,17 @@ mod gui_commands {
         let mut b = state.batch.lock().await;
         b.paused = !b.paused;
         Ok(b.paused)
+    }
+
+    /// The "Delete source" box, so that unticking it mid-batch counts.
+    #[tauri::command]
+    pub async fn set_delete_source(
+        state: tauri::State<'_, Arc<AppState>>,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut b = state.batch.lock().await;
+        b.delete_source_unticked = !enabled;
+        Ok(())
     }
 
     #[tauri::command]
@@ -815,7 +751,7 @@ mod gui_commands {
         command: String,
     ) -> Result<(), String> {
         let sink = tauri_sink::TauriSink::new(app);
-        encoder::run_custom_command(&command, &sink, &state.command_cancel).await;
+        state.post_command.run(&command, &sink).await;
         Ok(())
     }
 
@@ -823,7 +759,7 @@ mod gui_commands {
     pub async fn cancel_custom_command(
         state: tauri::State<'_, Arc<AppState>>,
     ) -> Result<(), String> {
-        state.command_cancel.notify_waiters();
+        state.post_command.cancel();
         Ok(())
     }
 
@@ -930,7 +866,7 @@ pub fn run() {
         ffmpeg_missing: AtomicBool::new(false),
         themes: RwLock::new(Vec::new()),
         batch_task: std::sync::Mutex::new(None),
-        command_cancel: tokio::sync::Notify::new(),
+        post_command: Default::default(),
     });
     let state_for_exit = app_state.clone();
 
@@ -967,6 +903,7 @@ pub fn run() {
             cancel_current,
             cancel_all,
             toggle_pause,
+            set_delete_source,
             is_batch_running,
             respond_overwrite,
             respond_fallback,
@@ -1047,9 +984,17 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(move |_, event| {
-            // Closing the window or quitting must not leave ffmpeg running.
+            // Closing the window or quitting must not leave ffmpeg, or the
+            // user's post-batch command, running.
             if let tauri::RunEvent::Exit = event {
                 stop_running_batch(&state_for_exit);
+                tauri::async_runtime::block_on(async {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        state_for_exit.post_command.stop(),
+                    )
+                    .await;
+                });
             }
         });
 }

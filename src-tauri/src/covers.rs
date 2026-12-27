@@ -35,8 +35,7 @@ async fn pictures(path: &Path, control: &dyn BatchControl) -> Result<Pictures, S
     let mut found = Pictures::default();
     run(cmd, false, control, |line| {
         let field = |key: &str| {
-            line.split('|')
-                .filter_map(|f| f.split_once('='))
+            crate::probe::compact_fields(line)
                 .find_map(|(k, v)| k.eq_ignore_ascii_case(key).then(|| v.to_string()))
         };
         match field("codec_type").as_deref() {
@@ -155,6 +154,14 @@ pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> 
     }
     args.extend(["-c", "copy"].map(OsString::from));
     args.append(&mut settings);
+    if !mkv {
+        let tags = crate::tags::read(output).await?;
+        args.extend(
+            crate::tags::carry_args(&tags, true)
+                .into_iter()
+                .map(OsString::from),
+        );
+    }
 
     let (rebuilt, _rebuilt_guard) = scratch(output, &ext);
     args.push(rebuilt.as_os_str().into());

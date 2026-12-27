@@ -84,6 +84,51 @@ pub struct BatchState {
     pub hw_fallback_offered: bool,
     pub overwrite_response: Option<String>,
     pub fallback_response: Option<String>,
+    /// The "Delete source" box was unticked. Follows the box, so it is not
+    /// reset when a batch starts.
+    pub delete_source_unticked: bool,
+}
+
+impl BatchState {
+    /// Mark a batch as running and reset what the last one left behind. A
+    /// second batch is refused, leaving the running one's flags alone.
+    pub fn start(&mut self, overwrite: bool) -> Result<(), String> {
+        if self.running {
+            return Err("A batch is already running.".into());
+        }
+        *self = BatchState {
+            running: true,
+            overwrite_always: overwrite,
+            delete_source_unticked: self.delete_source_unticked,
+            ..Default::default()
+        };
+        Ok(())
+    }
+}
+
+/// Held by the batch task, so that a panic in it does not leave `running` set,
+/// which would refuse every later batch. `then` tells the interface.
+pub struct ReleaseOnPanic<'a, F: FnMut()> {
+    pub batch: &'a tokio::sync::Mutex<BatchState>,
+    pub then: F,
+}
+
+impl<F: FnMut()> Drop for ReleaseOnPanic<'_, F> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // Commands hold the lock only to set a field, and waiting for it here
+        // would mean blocking a runtime thread.
+        for _ in 0..1000 {
+            if let Ok(mut batch) = self.batch.try_lock() {
+                batch.running = false;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        (self.then)();
+    }
 }
 
 /// Result from add_paths_to_queue - includes the starting index so the
@@ -392,6 +437,19 @@ mod tests {
     }
 
     #[test]
+    fn a_second_batch_is_refused_until_the_first_ends() {
+        let mut b = BatchState::default();
+        b.start(false).unwrap();
+        b.cancel_all = true;
+        assert!(b.start(true).is_err());
+        assert!(b.cancel_all && !b.overwrite_always);
+
+        b.running = false;
+        b.start(true).unwrap();
+        assert!(b.running && b.overwrite_always && !b.cancel_all);
+    }
+
+    #[test]
     fn staging_files_are_never_queued() {
         let dir = tempfile::tempdir().unwrap();
         // This version's names, its DV and HDR10+ steps', and 2.6.0's.
@@ -547,5 +605,26 @@ mod tests {
         move_item(&mut queue, 3, 1);
         let names: Vec<&str> = queue.iter().map(|i| i.file_name.as_str()).collect();
         assert_eq!(names, vec!["A", "D", "B", "C"]);
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_batch_task_that_panics_lets_the_next_batch_start() {
+        let state = std::sync::Arc::new(tokio::sync::Mutex::new(BatchState::default()));
+        state.lock().await.start(false).unwrap();
+        let held = state.clone();
+        let task = tokio::spawn(async move {
+            let _release = ReleaseOnPanic {
+                batch: &held,
+                then: || {},
+            };
+            panic!("in the batch");
+        });
+        assert!(task.await.is_err());
+        state.lock().await.start(false).unwrap();
     }
 }
