@@ -155,8 +155,9 @@ pub fn find<'a>(cards: &'a [Card], wanted: &str) -> Option<&'a Card> {
 /// NVENC numbers NVIDIA cards in PCI order (`CUDA_DEVICE_ORDER=PCI_BUS_ID`,
 /// set on every ffmpeg run). The slots to try an NVENC encoder on: one per
 /// NVIDIA card where there are two or more, else ffmpeg's default. None when
-/// `chosen` is not an NVIDIA card.
-pub fn nvenc_slots(cards: &[Card], chosen: Option<&Card>) -> Vec<Slot> {
+/// `chosen` is not an NVIDIA card, or cannot be addressed. `visible` is
+/// `CUDA_VISIBLE_DEVICES`, which renumbers the cards.
+pub fn nvenc_slots(cards: &[Card], chosen: Option<&Card>, visible: Option<&str>) -> Vec<Slot> {
     if chosen.is_some_and(|c| c.vendor != VENDOR_NVIDIA) {
         return Vec::new();
     }
@@ -168,6 +169,19 @@ pub fn nvenc_slots(cards: &[Card], chosen: Option<&Card>) -> Vec<Slot> {
     by_address.sort_unstable();
     if by_address.len() < 2 {
         return vec![Slot::default()];
+    }
+    if let Some(visible) = visible {
+        // CUDA stops at the first entry it cannot use.
+        let listed: Vec<&str> = visible
+            .split(',')
+            .map_while(|n| n.trim().parse::<usize>().ok())
+            .map_while(|n| by_address.get(n).copied())
+            .collect();
+        if listed.is_empty() {
+            // UUIDs, which no node can be matched to.
+            return chosen.map_or_else(|| vec![Slot::default()], |_| Vec::new());
+        }
+        by_address = listed;
     }
     cards
         .iter()
@@ -202,12 +216,23 @@ pub fn fastest(times: &[Duration]) -> usize {
         .map_or(0, |(i, _)| i)
 }
 
+const TEMPORARY_SECS: u64 = 24 * 60 * 60;
+
+fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Speed test results kept between starts: encoder to card id, valid while
 /// `key` matches.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Cache {
     key: String,
     winners: BTreeMap<String, String>,
+    /// Unix time at which a winner is to be timed again.
+    #[serde(default)]
+    until: BTreeMap<String, u64>,
     #[serde(skip)]
     changed: bool,
 }
@@ -215,7 +240,9 @@ pub struct Cache {
 impl Cache {
     /// The cache at `path` if it was made for `key`, else an empty one.
     pub fn load(path: Option<&Path>, key: String) -> Self {
-        path.and_then(|p| std::fs::read(p).ok())
+        // Reading a FIFO would block until someone wrote to it.
+        path.filter(|p| p.is_file())
+            .and_then(|p| std::fs::read(p).ok())
             .and_then(|b| serde_json::from_slice::<Cache>(&b).ok())
             .filter(|c| c.key == key)
             .unwrap_or(Cache {
@@ -225,14 +252,33 @@ impl Cache {
     }
 
     pub fn winner(&self, encoder: &str) -> Option<&str> {
-        self.winners.get(encoder).map(String::as_str)
+        // A time further off than it could have been set is a changed clock.
+        let now = unix_time();
+        let lapsed = self
+            .until
+            .get(encoder)
+            .is_some_and(|&t| t <= now || t > now + TEMPORARY_SECS);
+        self.winners
+            .get(encoder)
+            .filter(|_| !lapsed)
+            .map(String::as_str)
     }
 
     pub fn set(&mut self, encoder: &str, id: &str) {
-        if self.winner(encoder) != Some(id) {
+        if self.winner(encoder) != Some(id) || self.until.contains_key(encoder) {
             self.winners.insert(encoder.to_string(), id.to_string());
+            self.until.remove(encoder);
             self.changed = true;
         }
+    }
+
+    /// `set` for a card that beat the preferred one, which may only have been
+    /// busy: it is timed again after a day.
+    pub fn set_for_a_day(&mut self, encoder: &str, id: &str) {
+        self.winners.insert(encoder.to_string(), id.to_string());
+        self.until
+            .insert(encoder.to_string(), unix_time() + TEMPORARY_SECS);
+        self.changed = true;
     }
 
     /// Write the cache if it changed. A failure only costs a new test.
@@ -342,7 +388,7 @@ fn driver_libraries(dirs: &[PathBuf]) -> String {
 pub fn cache_key(ffmpeg_version: &str, cards: &[Card], drivers: &str) -> String {
     use sha2::{Digest, Sha256};
     // Raised when the speed test changes what it measures.
-    let mut text = format!("1\n{ffmpeg_version}\n{drivers}\n");
+    let mut text = format!("2\n{ffmpeg_version}\n{drivers}\n");
     let mut present: Vec<String> = cards
         .iter()
         .map(|c| format!("{} {:04x}:{:04x}", c.id, c.vendor, c.device))
@@ -391,6 +437,15 @@ pub(crate) mod tests {
         let (sys, nodes) = fake_sysfs(&[
             ("renderD128", "0000:03:00.0", "0x1002", "0x744c"),
             ("renderD129", "0000:13:00.0", "0x1002", "0x164e"),
+        ]);
+        cards_from(&nodes, sys.path(), IDS)
+    }
+
+    #[cfg(unix)]
+    fn two_nvidia_cards() -> Vec<Card> {
+        let (sys, nodes) = fake_sysfs(&[
+            ("renderD128", "0000:41:00.0", "0x10de", "0x2684"),
+            ("renderD129", "0000:01:00.0", "0x10de", "0x2684"),
         ]);
         cards_from(&nodes, sys.path(), IDS)
     }
@@ -452,13 +507,41 @@ pub(crate) mod tests {
         ]);
         let cards = cards_from(&nodes, sys.path(), IDS);
         let gpus = |chosen| -> Vec<Option<u32>> {
-            nvenc_slots(&cards, chosen).iter().map(|s| s.gpu).collect()
+            nvenc_slots(&cards, chosen, None)
+                .iter()
+                .map(|s| s.gpu)
+                .collect()
         };
         assert_eq!(gpus(None), [Some(1), Some(0)]);
         assert_eq!(gpus(Some(&cards[0])), [Some(1)]);
         assert_eq!(gpus(Some(&cards[1])), [] as [Option<u32>; 0]);
         // One NVIDIA card: no `-gpu`, as before.
-        assert_eq!(nvenc_slots(&cards[..2], None), [Slot::default()]);
+        assert_eq!(nvenc_slots(&cards[..2], None, None), [Slot::default()]);
+    }
+
+    /// `-gpu N` counts the cards CUDA can see, in the order the variable
+    /// lists them.
+    #[cfg(unix)]
+    #[test]
+    fn nvenc_numbers_follow_cuda_visible_devices() {
+        let cards = two_nvidia_cards();
+        let gpus = |visible, chosen: Option<usize>| -> Vec<Option<u32>> {
+            nvenc_slots(&cards, chosen.map(|i| &cards[i]), Some(visible))
+                .iter()
+                .map(|s| s.gpu)
+                .collect()
+        };
+        let low = if cards[0].id < cards[1].id { 0 } else { 1 };
+        let high = 1 - low;
+        // Reordered.
+        assert_eq!(gpus("1,0", Some(low)), [Some(1)]);
+        assert_eq!(gpus("1,0", Some(high)), [Some(0)]);
+        // A subset: the hidden card cannot be addressed.
+        assert_eq!(gpus("1", Some(high)), [Some(0)]);
+        assert_eq!(gpus("1", Some(low)), [] as [Option<u32>; 0]);
+        // UUIDs cannot be matched to a node: only ffmpeg's default is safe.
+        assert_eq!(gpus("GPU-5e3a,GPU-91bc", Some(low)), [] as [Option<u32>; 0]);
+        assert_eq!(gpus("GPU-5e3a,GPU-91bc", None), [None]);
     }
 
     #[test]
@@ -485,6 +568,41 @@ pub(crate) mod tests {
         assert_ne!(cache_key("8.1", &cards, "mesa 25"), key);
         assert_ne!(cache_key("8.0", &cards[..1], "mesa 25"), key);
         assert_ne!(cache_key("8.0", &cards, "mesa 26"), key);
+    }
+
+    /// A win over the preferred card may only mean that card was busy.
+    #[test]
+    fn a_temporary_winner_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu-choice.json");
+        let mut cache = Cache::load(Some(&path), "a".into());
+        cache.set_for_a_day("hevc_vaapi", "slow");
+        cache.set("h264_vaapi", "preferred");
+        cache.save(Some(&path));
+        let winners = || {
+            let cache = Cache::load(Some(&path), "a".into());
+            ["hevc_vaapi", "h264_vaapi"].map(|e| cache.winner(e).map(str::to_string))
+        };
+        assert_eq!(winners(), [Some("slow".into()), Some("preferred".into())]);
+        for when in [1, u64::MAX] {
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            json["until"]["hevc_vaapi"] = when.into();
+            std::fs::write(&path, json.to_string()).unwrap();
+            assert_eq!(winners(), [None, Some("preferred".into())], "{when}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_cache_path_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpu-choice.json");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let (sent, loaded) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sent.send(Cache::load(Some(&path), "a".into()).winners.len()));
+        assert_eq!(loaded.recv_timeout(Duration::from_secs(5)), Ok(0));
     }
 
     #[test]
