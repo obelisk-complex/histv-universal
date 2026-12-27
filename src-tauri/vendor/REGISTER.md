@@ -7,7 +7,6 @@ licence file, `UPSTREAM.md` (crate, version, `.crate` sha256) and `changes.diff`
 
 | Item | Upstream | Removal or revisit trigger | Owner | Next review |
 |---|---|---|---|---|
-| `vendor/urlpattern` | 0.3.0 | Nothing resolves urlpattern 0.3.0 any more (Tauri upgrade) | Mac User | next Tauri minor release, or 2027-05-29 if sooner |
 | `vendor/selectors` | 0.24.0 (MPL-2.0) | Nothing enables `tauri-utils/build` | Linux User | next Tauri minor release, or 2027-05-29 if sooner |
 | `vendor/glib-macros` | 0.18.5 | Tauri on gtk 0.19 / glib 0.22 (nothing resolves glib-macros 0.18.5) | Linux User | next Tauri minor release, or 2027-05-29 if sooner |
 | `vendor/gtk3-macros` | 0.18.2 | Tauri on gtk 0.19 (nothing resolves gtk3-macros 0.18.2) | Linux User | next Tauri minor release, or 2027-05-29 if sooner |
