@@ -7,15 +7,87 @@ A file tag without an iTunes atom of its own was dropped unless
 use_metadata_tags was set, which writes no cover art and none of the iTunes
 atoms. Write such tags as "----" atoms (mean com.apple.iTunes), which mov.c
 already reads back under the same name.
----
- libavformat/movenc.c | 65 ++++++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 65 insertions(+)
 
+The demuxer names an atom that is not one UTF-8 text value under that mean
+"----:mean:name" (written back as it was) or "----binary:mean:name" (not
+written), so that neither is rewritten as something else.
+---
+ libavformat/mov.c    | 22 +++++++++++++--
+ libavformat/movenc.c | 78 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index bea1290..fe91b7f 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -5451,6 +5451,7 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     int ret = 0;
+     AVStream *st;
+     MOVStreamContext *sc;
++    uint32_t type = 1; /* of the data atom; 1 is UTF-8 */
+ 
+     if (c->fc->nb_streams < 1)
+         return 0;
+@@ -5459,14 +5460,14 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ 
+     for (i = 0; i < 3; i++) {
+         uint8_t **p;
+-        uint32_t len, tag;
++        uint32_t len, tag, flags;
+ 
+         if (end - avio_tell(pb) <= 12)
+             break;
+ 
+         len = avio_rb32(pb);
+         tag = avio_rl32(pb);
+-        avio_skip(pb, 4); // flags
++        flags = avio_rb32(pb);
+ 
+         if (len < 12 || len - 12 > end - avio_tell(pb))
+             break;
+@@ -5480,6 +5481,7 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+             avio_skip(pb, 4);
+             len -= 4;
+             p = &val;
++            type = flags;
+         } else
+             break;
+ 
+@@ -5508,6 +5510,21 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+             }
+         }
+         if (strcmp(key, "cdec") != 0) {
++            /* A bare name stands for UTF-8 text under com.apple.iTunes, which is
++             * what the muxer writes. Say so in the name of anything else, so
++             * that it is not rewritten as that. More than one data atom, or a
++             * type that is not text, cannot be written back at all. */
++            int text = type == 1 && end - avio_tell(pb) <= 12;
++
++            if (!text || strcmp(mean, "com.apple.iTunes")) {
++                char *full = av_asprintf("----%s:%s:%s", text ? "" : "binary", mean, key);
++                if (!full) {
++                    ret = AVERROR(ENOMEM);
++                    goto done;
++                }
++                av_free(key);
++                key = full;
++            }
+             av_dict_set(&c->fc->metadata, key, val,
+                         AV_DICT_DONT_STRDUP_KEY | AV_DICT_DONT_STRDUP_VAL);
+             key = val = NULL;
+@@ -5517,6 +5534,7 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+                "Unhandled or malformed custom metadata of size %"PRId64"\n", atom.size);
+     }
+ 
++done:
+     avio_seek(pb, end, SEEK_SET);
+     av_freep(&key);
+     av_freep(&val);
 diff --git a/libavformat/movenc.c b/libavformat/movenc.c
-index 400a850d51..d8af8d10a0 100644
+index 9128aa6..44f38c7 100644
 --- a/libavformat/movenc.c
 +++ b/libavformat/movenc.c
-@@ -4768,6 +4768,69 @@ static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
+@@ -4774,6 +4774,82 @@ static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
      return pos ? update_size(pb, pos) : 0;
  }
  
@@ -67,25 +139,38 @@ index 400a850d51..d8af8d10a0 100644
 +    const AVDictionaryEntry *t = NULL;
 +
 +    while ((t = av_dict_iterate(s->metadata, t))) {
++        const char *mean = "com.apple.iTunes", *name = t->key, *rest, *colon;
++        char *own_mean = NULL;
 +        int64_t pos;
 +
 +        if (!t->key[0] || !t->value[0] || mov_tag_has_atom(s, t))
 +            continue;
++        /* "----:mean:name" is text under another mean, as mov.c names it;
++         * any other "----" key it makes cannot be written back. */
++        if (av_strstart(t->key, "----:", &rest) && (colon = strchr(rest, ':'))) {
++            if (!(own_mean = av_strndup(rest, colon - rest)))
++                continue;
++            mean = own_mean;
++            name = colon + 1;
++        } else if (av_strstart(t->key, "----", NULL)) {
++            continue;
++        }
 +
 +        pos = avio_tell(pb);
 +        avio_wb32(pb, 0); /* size */
 +        ffio_wfourcc(pb, "----");
-+        mov_write_freeform_string(pb, "mean", "com.apple.iTunes");
-+        mov_write_freeform_string(pb, "name", t->key);
++        mov_write_freeform_string(pb, "mean", mean);
++        mov_write_freeform_string(pb, "name", name);
 +        mov_write_string_data_tag(pb, t->value, 0, 1);
 +        update_size(pb, pos);
++        av_free(own_mean);
 +    }
 +}
 +
  /* iTunes meta data list */
  static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
                                AVFormatContext *s)
-@@ -4806,6 +4869,8 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
+@@ -4812,6 +4888,8 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
      mov_write_trkn_tag(pb, mov, s, 0); // track number
      mov_write_trkn_tag(pb, mov, s, 1); // disc number
      mov_write_tmpo_tag(pb, s);
