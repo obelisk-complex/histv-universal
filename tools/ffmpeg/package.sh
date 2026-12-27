@@ -34,6 +34,7 @@ skip_pin() {
   case "$platform:$1" in
     macos:NVHEADERS_* | macos:AMF_* | macos:LIBVPL_* | macos:VULKAN_*) return 0 ;;
     macos:ZLIB_* | macos:LIBDRM_* | macos:LIBVA_*) return 0 ;;
+    linux:LIBICONV_* | macos:LIBICONV_*) return 0 ;;
     windows:LIBDRM_* | windows:LIBVA_*) return 0 ;;
   esac
   return 1
@@ -57,11 +58,13 @@ workflow_pins() {
 }
 
 # The GPL, then the notices of linked libraries whose licence asks for them to
-# travel with binaries. libaribcaption is fetched beside the ffmpeg tree.
+# travel with binaries. Those libraries are fetched beside the ffmpeg tree.
 {
   cat "$ffsrc/COPYING.GPLv3"
   printf '\n\n---- libaribcaption (ARIB caption decoder), MIT licence ----\n\n'
   cat "$ffsrc/../libaribcaption/LICENSE"
+  printf '\n\n---- libzvbi (teletext decoder), LGPL-2+, built without its GPL-2.0-only files; src/ure.c: ----\n\n'
+  sed -n '1,/\*\//p' "$ffsrc/../zvbi/src/ure.c"
 } >"$stage/LICENSE.txt"
 
 config=$("$stage/ffmpeg$exe" -hide_banner -version | tr -d '\r' | sed -n 's/^configuration: //p')

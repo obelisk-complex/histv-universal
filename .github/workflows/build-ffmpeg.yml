@@ -108,6 +108,13 @@ env:
   # the text, and the renderer needs FreeType and Fontconfig.
   ARIBCAPTION_TAG: "v1.1.2"
   ARIBCAPTION_COMMIT: "c64c23b8905ba514b87c9789269e9f66f949ffe0" # v1.1.2
+  # Teletext decoding, LGPL-2+. patches/zvbi/ leaves out its GPL-2.0-only files,
+  # which cannot go into a GPLv3 build.
+  ZVBI_TAG: "v0.2.47"
+  ZVBI_COMMIT: "a6d4b371440e1e43952b8cb2fab0050f1249e23a" # v0.2.47
+  # zvbi needs iconv. Windows has none of its own; LGPL-2.1+. windows only.
+  LIBICONV_URL: "https://ftp.gnu.org/pub/gnu/libiconv/libiconv-1.19.1.tar.gz"
+  LIBICONV_SHA256: "9a06844846d664d7122161700c10a64480d7c7bcead3091925a785b38c91edab"
   # Vulkan video encode (h264/hevc/av1_vulkan), linux + windows. Header-only:
   # ffmpeg dlopens the system loader (libvulkan.so.1 / vulkan-1.dll) at run
   # time, so the binary starts without one. av1_vulkan needs headers >= 1.4.317.
@@ -150,7 +157,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             nasm cmake ninja-build meson pkg-config build-essential git \
-            autoconf automake libtool curl ca-certificates xz-utils bzip2
+            autoconf automake libtool gettext autopoint curl ca-certificates xz-utils bzip2
           echo "PREFIX=$HOME/ffbuild/prefix" >> "$GITHUB_ENV"
           echo "SRC=$HOME/ffbuild/src" >> "$GITHUB_ENV"
           echo "TOOLS=$GITHUB_WORKSPACE/tools/ffmpeg" >> "$GITHUB_ENV"
@@ -390,6 +397,24 @@ jobs:
           # As for x265: no run-time dependency on libgcc_s.so.1.
           sed -i 's/-lgcc_s//g' "$PREFIX/lib/pkgconfig/libaribcaption.pc"
 
+      - name: Build zvbi (teletext, static)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/zapping-vbi/zvbi.git "$ZVBI_TAG" "$ZVBI_COMMIT" zvbi
+          bash "$TOOLS/patch.sh" zvbi zvbi
+          cd zvbi
+          ./autogen.sh
+          # Decoding only: no capture drivers, proxy daemon, PNG export or NLS.
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic \
+            --disable-nls --disable-proxy --disable-v4l --disable-dvb --disable-bktr \
+            --disable-examples --disable-tests --without-doxygen --without-x \
+            ac_cv_lib_png_png_destroy_write_struct=no
+          # Serial: the two font rules share one helper program and race under -j.
+          make -C src
+          make -C src install
+          make install-pkgconfigDATA
+
       - name: Configure + build ffmpeg
         run: |
           set -euo pipefail
@@ -415,7 +440,7 @@ jobs:
             --disable-network --disable-indevs --enable-indev=lavfi --disable-outdevs \
             --enable-zlib \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdav1d --enable-libzimg \
-            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption \
+            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption --enable-libzvbi \
             --enable-vaapi --enable-libdrm \
             --enable-ffnvcodec --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc \
             --enable-amf --enable-libvpl --enable-vulkan \
@@ -528,7 +553,7 @@ jobs:
       - name: Install build tooling
         run: |
           set -euo pipefail
-          brew install nasm cmake ninja meson pkg-config autoconf automake libtool
+          brew install nasm cmake ninja meson pkg-config autoconf automake libtool gettext
           echo "PREFIX=$HOME/ffbuild/prefix" >> "$GITHUB_ENV"
           echo "SRC=$HOME/ffbuild/src" >> "$GITHUB_ENV"
           echo "TOOLS=$GITHUB_WORKSPACE/tools/ffmpeg" >> "$GITHUB_ENV"
@@ -649,6 +674,25 @@ jobs:
             -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_NO_RENDERER=ON
           ninja -C libaribcaption/_build install
 
+      - name: Build zvbi (teletext, static)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" --git https://github.com/zapping-vbi/zvbi.git "$ZVBI_TAG" "$ZVBI_COMMIT" zvbi
+          bash "$TOOLS/patch.sh" zvbi zvbi
+          cd zvbi
+          export PATH="$(brew --prefix gettext)/bin:$PATH"
+          ./autogen.sh
+          # Decoding only: no capture drivers, proxy daemon, PNG export or NLS.
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic \
+            --disable-nls --disable-proxy --disable-v4l --disable-dvb --disable-bktr \
+            --disable-examples --disable-tests --without-doxygen --without-x \
+            ac_cv_lib_png_png_destroy_write_struct=no
+          # Serial: the two font rules share one helper program and race under -j.
+          make -C src
+          make -C src install
+          make install-pkgconfigDATA
+
       - name: Configure + build ffmpeg
         run: |
           set -euo pipefail
@@ -672,7 +716,7 @@ jobs:
             --disable-network --disable-indevs --enable-indev=lavfi --disable-outdevs \
             --enable-zlib \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdav1d --enable-libzimg \
-            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption \
+            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption --enable-libzvbi \
             --enable-videotoolbox --enable-audiotoolbox \
             --arch=${{ matrix.ffarch }} --enable-runtime-cpudetect
           make -j"$(sysctl -n hw.ncpu)"
@@ -727,7 +771,7 @@ jobs:
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-pkgconf
-            autoconf automake libtool
+            autoconf automake libtool gettext-devel
 
       - name: Prepare prefix
         run: |
@@ -913,6 +957,29 @@ jobs:
             -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_NO_RENDERER=ON
           ninja -C libaribcaption/_build install
 
+      - name: Build zvbi (teletext, static)
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          bash "$TOOLS/fetch.sh" "$LIBICONV_URL" "$LIBICONV_SHA256" libiconv
+          (cd libiconv &&
+            ./configure --prefix="$PREFIX" --enable-static --disable-shared --disable-nls &&
+            make -j"$(nproc)" && make install)
+          bash "$TOOLS/fetch.sh" --git https://github.com/zapping-vbi/zvbi.git "$ZVBI_TAG" "$ZVBI_COMMIT" zvbi
+          bash "$TOOLS/patch.sh" zvbi zvbi
+          cd zvbi
+          ./autogen.sh
+          # Decoding only: no capture drivers, proxy daemon, PNG export or NLS.
+          ./configure --prefix="$PREFIX" --enable-static --disable-shared --with-pic \
+            --disable-nls --disable-proxy --disable-v4l --disable-dvb --disable-bktr \
+            --disable-examples --disable-tests --without-doxygen --without-x \
+            ac_cv_lib_png_png_destroy_write_struct=no \
+            CPPFLAGS="-I$PREFIX/include" LDFLAGS="-L$PREFIX/lib"
+          # Serial: the two font rules share one helper program and race under -j.
+          make -C src
+          make -C src install
+          make install-pkgconfigDATA
+
       - name: Configure + build ffmpeg
         run: |
           set -euo pipefail
@@ -945,7 +1012,7 @@ jobs:
             --disable-network --disable-indevs --enable-indev=lavfi --disable-outdevs \
             --enable-zlib \
             --enable-libx264 --enable-libx265 --enable-libsvtav1 --enable-libdav1d --enable-libzimg \
-            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption \
+            --enable-libopus --enable-libvorbis --enable-libmp3lame --enable-libaribcaption --enable-libzvbi \
             --enable-ffnvcodec --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc \
             --enable-d3d11va --enable-dxva2 --enable-d3d12va --enable-amf --enable-libvpl --enable-vulkan \
             --disable-filter=amf_capture,sr_amf,vpp_amf \

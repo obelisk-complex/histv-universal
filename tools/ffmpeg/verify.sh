@@ -116,7 +116,7 @@ need decoders h264 hevc libdav1d vp9 vp8 mpeg2video mpeg1video mpeg4 msmpeg4 \
   vc1 wmv3 rv40 prores dnxhd mjpeg gif apng webp png ffv1 rawvideo theora \
   aac ac3 eac3 mp3 mp2 alac flac opus vorbis truehd dca wmav2 cook \
   pcm_s16le pcm_s24le \
-  subrip ass ssa mov_text pgssub dvdsub libaribcaption
+  subrip ass ssa mov_text pgssub dvdsub libaribcaption libzvbi_teletextdec
 need demuxers matroska mov avi mpegts asf flv ogg rm mpeg gif apng webp_pipe \
   image2 yuv4mpegpipe rawvideo hevc h264 lavfi aac ac3 mp3 wav srt ass
 need muxers mp4 mov matroska hevc rawvideo null adts
@@ -198,7 +198,8 @@ want_config="--disable-autodetect --disable-iconv --enable-gpl --enable-version3
   --enable-static --enable-ffprobe --enable-indev=lavfi --enable-runtime-cpudetect
   --enable-zlib --enable-libx264 --enable-libx265 --enable-libsvtav1
   --enable-libdav1d --enable-libzimg --enable-libopus --enable-libvorbis
-  --enable-libmp3lame --enable-libaribcaption"
+  --enable-libmp3lame --enable-libaribcaption
+  --enable-libzvbi"
 case "$PLATFORM" in
   linux) want_config="$want_config --enable-vaapi --enable-libdrm --enable-ffnvcodec
     --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc --enable-amf
@@ -400,7 +401,7 @@ else
   bad "ffprobe -show_streams -show_format -print_format json"
 fi
 
-# --- 5. What tools/ffmpeg/patches/ and libaribcaption add --------------------
+# --- 5. What tools/ffmpeg/patches/, libaribcaption and libzvbi add ------------------
 
 # Season and episode numbers above 255, custom tags beside cover art.
 run "cover picture" "$FF" $Q -f lavfi -i "color=red:s=64x64:d=0.04" -frames:v 1 cover.png
@@ -477,6 +478,26 @@ arib_ts() {
 arib_ts >arib.ts
 if run "ARIB caption to srt" "$FF" $Q -i arib.ts -map 0:s:0 -c:s srt arib.srt; then
   if grep -q 'HISTV' arib.srt; then ok; else bad "ARIB caption text not decoded"; fi
+fi
+
+# Teletext: PAT, PMT with the teletext descriptor, subtitle page 888 showing one
+# row, then the same page erased.
+ttx_ts() {
+  printf '\x47\x40\x00\x10\x00\x00\xb0\x0d\x00\x01\xc1\x00\x00\x00\x01\xf0\x00\x2a\xb1\x04\xb2'
+  ff_bytes 167
+  printf '\x47\x50\x00\x10\x00\x02\xb0\x19\x00\x01\xc1\x00\x00\xe1\x00\xf0\x00\x06\xe1\x00\xf0\x07\x56\x05\x65\x6e\x67\x10\x88\x1a\x46\xa0\x9d'
+  ff_bytes 155
+  printf '\x47\x01\x00\x20\xb7\x10\x00\x00\xa9\xec\x7e\x00'
+  ff_bytes 176
+  printf '\x47\x41\x00\x10\x00\x00\x01\xbd\x00\xb2\x80\x84\x24\x21\x00\x05\xbf\x21\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x10\x03\x2c\xe7\xe4\xa8\xa8\x0b\x0b\xa8\x0b\xa8\x0b\x40\xa8\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x03\x2c\xe8\xe4\xa8\x31\xd0\xd0\x13\x92\xcb\x2a\x6b\x04\x2f\xa7\x37\xa7\x2f\xa7\x1f\x2f\x51\x51\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x03\x2c\xe9\xe4\xa8\xa8\x57\x57\xa8\xa8\xa8\x0b\x40\xa8\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04'
+  printf '\x47\x01\x00\x20\xb7\x10\x00\x02\x09\x7c\x7e\x00'
+  ff_bytes 176
+  printf '\x47\x41\x00\x11\x00\x00\x01\xbd\x00\xb2\x80\x84\x24\x21\x00\x11\x3d\x61\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x10\x03\x2c\xe7\xe4\xa8\xa8\x0b\x0b\xa8\x0b\xa8\x0b\x40\xa8\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x03\x2c\xe8\xe4\xa8\xa8\x57\x57\xa8\xa8\xa8\x0b\x40\xa8\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\x04\xff\x2c'
+  ff_bytes 44
+}
+ttx_ts >ttx.ts
+if run "teletext to srt" "$FF" $Q -txt_page subtitle -txt_format text -i ttx.ts -map 0:s:0 -c:s srt ttx.srt; then
+  if grep -q 'HISTV teletext' ttx.srt; then ok; else bad "teletext page text not decoded"; fi
 fi
 
 # --- Summary ------------------------------------------------------------------
