@@ -1051,8 +1051,9 @@ jobs:
 
   publish:
     needs: [linux, macos, windows]
-    # experimental: publish whatever built, so one platform still being ironed
-    # out does not block the others. release: all four archives or nothing.
+    # experimental: publish whatever built. macOS and Windows build after Linux,
+    # so a Linux failure publishes nothing; a failure of either of them blocks
+    # only itself. release: all four archives or nothing.
     if: >-
       ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && (
         (inputs.channel == 'release' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success') ||
