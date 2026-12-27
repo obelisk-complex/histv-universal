@@ -582,3 +582,69 @@ describe('Tauri plugins', () => {
     }
   });
 });
+
+describe('Graphics card choice', () => {
+  const CARDS = [{ id: '0000:03:00.0', name: 'AMD Radeon RX 7900 XTX' }, { id: '0000:13:00.0', name: 'AMD Raphael' }];
+
+  async function withCards({ devices = CARDS, note = null, saved = '', replies = {} } = {}) {
+    const app = loadApp({ replies: { get_gpu_devices: () => ({ devices, note }), set_gpu_device: () => true, ...replies } });
+    const options = [];
+    app.$('#sel-gpu').appendChild = o => options.push(o);
+    app.run(`gpuDevice = ${JSON.stringify(saved)}`);
+    await app.run('loadGpuDevices()');
+    return { app, options, select: app.$('#sel-gpu') };
+  }
+
+  async function choose(app, select, id) {
+    select.value = id;
+    select.dispatch('change');
+    await app.settle();
+  }
+
+  it('lists Automatic first, then each card by name', async () => {
+    const { app, options, select } = await withCards();
+    assert.deepEqual(options.map(o => o.textContent), ['Automatic', 'AMD Radeon RX 7900 XTX', 'AMD Raphael']);
+    assert.equal(select.value, '');
+    assert.equal(app.$('#row-gpu').classList.contains('hidden'), false);
+  });
+
+  it('is hidden with one card and nothing chosen', async () => {
+    const { app } = await withCards({ devices: CARDS.slice(0, 1) });
+    assert.equal(app.$('#row-gpu').classList.contains('hidden'), true);
+  });
+
+  it('keeps a chosen card that is not there, and says so', async () => {
+    const note = 'The chosen graphics card was not found, so HISTV chose one automatically.';
+    const { app, options, select } = await withCards({ devices: CARDS.slice(0, 1), saved: '0000:41:00.0', note });
+    assert.equal(select.value, '0000:41:00.0');
+    assert.equal(options.at(-1).textContent, 'Chosen card (not found)');
+    assert.equal(app.$('#row-gpu').classList.contains('hidden'), false);
+    assert.equal(app.$('#gpu-note').textContent, note);
+  });
+
+  it('sends the choice, waits for detection before Start, and saves it', async () => {
+    const { app, select } = await withCards();
+    app.run('setTimeout = fn => { fn(); return 0; }');
+    await choose(app, select, '0000:13:00.0');
+    assert.equal(app.calls.find(c => c.command === 'set_gpu_device').args.device, '0000:13:00.0');
+    assert.equal(app.calls.find(c => c.command === 'save_config').args.config.gpuDevice, '0000:13:00.0');
+    assert.equal(app.$('#btn-start').disabled, true);
+    await app.emit('encoder-detection-done', {});
+    assert.equal(app.$('#btn-start').disabled, false);
+  });
+
+  it('goes back to the old card when the change is refused', async () => {
+    const refused = 'The graphics card cannot change while files are encoding.';
+    const { app, select } = await withCards({ replies: { set_gpu_device: () => Promise.reject(refused) } });
+    await choose(app, select, '0000:13:00.0');
+    assert.equal(select.value, '');
+    assert.equal(app.$('#gpu-note').textContent, refused);
+    assert.equal(app.$('#btn-start').disabled, false);
+  });
+
+  it('cannot be changed while a batch runs', async () => {
+    const { app, select } = await withCards();
+    await app.emit('batch-started', {});
+    assert.equal(select.disabled, true);
+  });
+});

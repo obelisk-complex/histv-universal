@@ -25,6 +25,7 @@ fn text(path: &Path) -> &str {
 /// Run histv-cli on `src` with a private HOME; returns its log.
 fn cli(home: &Path, mode: &str, flags: &[&str], src: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(["--output-mode", mode, "--overwrite", "yes"])
         .args(flags)
         .arg(src)

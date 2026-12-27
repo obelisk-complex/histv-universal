@@ -54,6 +54,17 @@ fn main() {
         }
     }
 
+    if args.list_devices {
+        for card in encoder::graphics_cards() {
+            println!("{}  {}  {}", card.id, card.node, card.name);
+        }
+        std::process::exit(0);
+    }
+    if args.device.is_some() && !cfg!(target_os = "linux") {
+        eprintln!("ERROR: --device works on Linux only.");
+        std::process::exit(4);
+    }
+
     // Create the CLI event sink (Arc-wrapped for sharing across probe tasks)
     let sink = Arc::new(cli_sink::CliSink::new(args.log_level.clone()));
 
@@ -71,7 +82,21 @@ fn main() {
     }
 
     // Run encoder detection
-    let (video_encoders, _audio_encoders) = rt.block_on(encoder::detect_encoders(&*sink));
+    let options = encoder::DetectOptions {
+        device: args.device.clone(),
+        speed_test: true,
+        cache: histv_lib::gpu::default_cache_path(),
+    };
+    let found = rt.block_on(encoder::detect_encoders_with(&*sink, &options));
+    let video_encoders = found.video;
+    // A card named on the command line is used or nothing is: a script must
+    // not end up on another card unnoticed. Tag repair encodes nothing.
+    if !(args.repair_tags || args.deep_repair) {
+        if let Some(error) = device_error(&args, found.device_problem.as_ref(), &video_encoders) {
+            eprintln!("ERROR: {error}");
+            std::process::exit(4);
+        }
+    }
 
     // Resolve which video encoder to use
     let video_encoder = resolve_encoder(&args, &video_encoders);
@@ -1281,6 +1306,32 @@ fn dovi_warning_lines(
         .collect()
 }
 
+/// Why `--device` cannot be honoured.
+fn device_error(
+    args: &cli::CliArgs,
+    problem: Option<&encoder::DeviceProblem>,
+    working: &[EncoderInfo],
+) -> Option<String> {
+    let wanted = args.device.as_deref().filter(|d| !d.is_empty())?;
+    match problem {
+        Some(encoder::DeviceProblem::Absent) => Some(format!(
+            "No graphics card matches --device {wanted}. Run histv-cli --list-devices to see them."
+        )),
+        Some(encoder::DeviceProblem::CannotEncode(name)) => Some(format!(
+            "{name} cannot encode video. Leave out --device to choose automatically."
+        )),
+        None => {
+            // av1_vulkan is never tested, so it is not held to the list.
+            let forced = args.encoder.as_deref().filter(|e| {
+                !e.starts_with("lib") && *e != "av1_vulkan" && !working.iter().any(|w| w.name == *e)
+            })?;
+            Some(format!(
+                "{forced} does not work on the card --device names."
+            ))
+        }
+    }
+}
+
 /// The encoder auto mode would pick for the batch's main codec family, for
 /// the dry-run plan and the start-up summary.
 fn resolve_encoder(args: &cli::CliArgs, video_encoders: &[EncoderInfo]) -> String {
@@ -1332,6 +1383,9 @@ fn merge_job_into_args(args: &mut cli::CliArgs, job: &cli::JobFile) {
         if let Ok(c) = codec.parse::<cli::CodecFamily>() {
             args.codec = c;
         }
+    }
+    if let Some(ref device) = job.device {
+        args.device = Some(device.clone());
     }
     if let Some(bitrate) = job.bitrate {
         args.bitrate = bitrate;
@@ -1900,6 +1954,32 @@ mod tests {
         merge_job_into_args(&mut args, &job);
         // Should remain at default (auto)
         assert!(matches!(args.codec, cli::CodecFamily::Auto));
+    }
+
+    #[test]
+    fn an_unusable_device_is_an_error() {
+        use encoder::DeviceProblem;
+        let working = [EncoderInfo {
+            name: "hevc_nvenc".into(),
+            codec_family: "hevc".into(),
+            is_hardware: true,
+        }];
+        let error = |argv: &[&str], problem: Option<DeviceProblem>| {
+            let args = cli::CliArgs::parse_from([&["histv-cli"], argv, &["a.mkv"]].concat());
+            device_error(&args, problem.as_ref(), &working)
+        };
+        assert_eq!(error(&[], None), None);
+        let device = ["--device", "13:00.0"];
+        assert_eq!(error(&device, None), None);
+        assert!(error(&device, Some(DeviceProblem::Absent))
+            .unwrap()
+            .contains("13:00.0"));
+        let card = DeviceProblem::CannotEncode("AMD Raphael".into());
+        assert!(error(&device, Some(card)).unwrap().contains("AMD Raphael"));
+        let forced = |e| error(&["--device", "13:00.0", "-e", e], None);
+        assert_eq!(forced("hevc_nvenc"), None);
+        assert_eq!(forced("libx265"), None);
+        assert!(forced("av1_vaapi").is_some());
     }
 
     // ── resolve_encoder ────────────────────────────────────────

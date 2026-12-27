@@ -47,6 +47,9 @@ pub struct AppConfig {
     pub preserve_av1: bool,
     #[serde(default)]
     pub force_local: bool,
+    /// The graphics card to encode on (`gpu::Card::id`); empty: automatic.
+    #[serde(default)]
+    pub gpu_device: String,
 }
 
 impl Default for AppConfig {
@@ -82,6 +85,7 @@ impl Default for AppConfig {
             compatibility_mode: false,
             preserve_av1: false,
             force_local: false,
+            gpu_device: String::new(),
         }
     }
 }

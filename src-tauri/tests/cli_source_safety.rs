@@ -36,6 +36,7 @@ fn names(dir: &Path) -> Vec<String> {
 /// Run histv-cli on `src` with a private HOME; returns stderr.
 fn cli(home: &Path, flags: &[&str], src: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(flags)
         .arg(src)
         .env("HOME", home)
@@ -129,6 +130,7 @@ fn source_survives_output_over_it(relative: bool) {
     };
 
     let run = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .arg(input)
         .arg("-o")
         .arg(output)
@@ -177,6 +179,7 @@ fn a_chosen_output_folder_inside_the_scan_keeps_its_sources() {
         let before = std::fs::metadata(&original).unwrap().len();
 
         let run = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+            .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
             .args(["lib", "-o", &format!("lib/{chosen}"), "--overwrite", "yes"])
             .args(["-e", "libx264", "-b", "0.05"])
             .env("HOME", home.path())
@@ -275,6 +278,7 @@ fn run_locked(cwd: &Path, locked: &Path, args: &[&str]) -> Option<String> {
     set(0o555);
     let out = std::fs::write(locked.join("try"), b"").is_err().then(|| {
         Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+            .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
             .args(args)
             .args(["-e", "libx264", "-b", "0.001"])
             .env("HOME", home.path())
@@ -343,6 +347,7 @@ fn a_read_only_output_folder_does_not_stop_skipping() {
     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let run = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args([
             "--overwrite",
             "skip",

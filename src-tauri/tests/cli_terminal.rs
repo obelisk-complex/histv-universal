@@ -131,7 +131,8 @@ impl Session {
             libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_histv-cli"));
-        cmd.args(args)
+        cmd.env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
+            .args(args)
             .arg("--output")
             .arg(home.path().join("out"))
             .args(sources)

@@ -94,6 +94,7 @@ fn replace_keeps_the_marks(handlers: [&str; 2]) {
     let original = std::fs::read(&film).unwrap();
 
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(["--output-mode", "replace", "--overwrite", "yes", "-b", "50"])
         .arg(&film)
         .env("HOME", home.path())

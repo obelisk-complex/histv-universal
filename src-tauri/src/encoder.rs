@@ -2,6 +2,7 @@
 use crate::dovi_pipeline;
 use crate::events::{BatchControl, EventSink};
 use crate::ffmpeg as ffbin;
+use crate::gpu;
 #[cfg(feature = "dovi")]
 use crate::hdr10plus_pipeline;
 use crate::hevc_utils;
@@ -1554,6 +1555,70 @@ pub fn dovi_native_args(
 /// each hardware encoder with a single-frame test encode.
 /// Software encoders (libx265/libx264) skip the test - they always work.
 pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<String>) {
+    let found = detect_encoders_with(sink, &DetectOptions::default()).await;
+    (found.video, found.audio)
+}
+
+/// What detection does about computers with more than one graphics card. The
+/// default takes the first card that passes, in preference order.
+#[derive(Debug, Clone, Default)]
+pub struct DetectOptions {
+    /// The card to use (`gpu::find`). `None` or empty: choose automatically.
+    pub device: Option<String>,
+    /// Time the cards that pass and take the fastest.
+    pub speed_test: bool,
+    /// Where speed test results are kept between starts.
+    pub cache: Option<std::path::PathBuf>,
+}
+
+/// Why the chosen card was not used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceProblem {
+    Absent,
+    CannotEncode(String),
+}
+
+impl DeviceProblem {
+    /// What the GUI says.
+    pub fn message(&self) -> &'static str {
+        match self {
+            Self::Absent => {
+                "The chosen graphics card was not found, so HISTV chose one automatically."
+            }
+            Self::CannotEncode(_) => {
+                "The chosen graphics card cannot encode video, so HISTV chose one automatically."
+            }
+        }
+    }
+}
+
+pub struct Detection {
+    pub video: Vec<EncoderInfo>,
+    pub audio: Vec<String>,
+    /// Set when `DetectOptions::device` could not be honoured; the encoders
+    /// are then those of the automatic choice.
+    pub device_problem: Option<DeviceProblem>,
+}
+
+/// The graphics cards in this computer, preferred first. Empty off Linux,
+/// where ffmpeg picks the card.
+pub fn graphics_cards() -> Vec<gpu::Card> {
+    #[cfg(target_os = "linux")]
+    {
+        gpu::cards_from(
+            &dri_render_nodes_for(""),
+            std::path::Path::new("/sys/class/drm"),
+            &gpu::pci_ids(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+/// `detect_encoders`, choosing between graphics cards as `options` says.
+pub async fn detect_encoders_with(sink: &dyn EventSink, options: &DetectOptions) -> Detection {
     sink.log("[detect] Starting encoder detection...");
 
     let output = match ffbin::ffmpeg_command()
@@ -1566,12 +1631,12 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
             Ok(o) => o,
             Err(e) => {
                 sink.log(&format!("[detect] ffmpeg wait error: {e}"));
-                return fallback_encoders();
+                return fallback_detection();
             }
         },
         Err(e) => {
             sink.log(&format!("[detect] ffmpeg not found: {e}"));
-            return fallback_encoders();
+            return fallback_detection();
         }
     };
 
@@ -1623,7 +1688,22 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
         hw_candidates.push((enc_name, family));
     }
 
-    video_encoders.extend(test_hardware_encoders(sink, &hw_candidates, test_encode).await);
+    let cards = graphics_cards();
+    let wanted = options.device.as_deref().filter(|d| !d.is_empty());
+    let chosen = wanted.and_then(|w| gpu::find(&cards, w)).cloned();
+    let mut device_problem =
+        (wanted.is_some() && chosen.is_none()).then_some(DeviceProblem::Absent);
+    let mut chooser = Chooser::new(cards, chosen, options).await;
+    let mut hardware = chooser.test(sink, &hw_candidates).await;
+    if hardware.is_empty() {
+        if let Some(card) = chooser.chosen.take() {
+            device_problem = Some(DeviceProblem::CannotEncode(card.name));
+            chooser = Chooser::new(chooser.cards, None, options).await;
+            hardware = chooser.test(sink, &hw_candidates).await;
+        }
+    }
+    chooser.finish(options);
+    video_encoders.extend(hardware);
 
     let caps = probe_ffmpeg_caps(
         available.contains("libx265"),
@@ -1667,7 +1747,20 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
         audio_encoders.len()
     ));
 
-    (video_encoders, audio_encoders)
+    Detection {
+        video: video_encoders,
+        audio: audio_encoders,
+        device_problem,
+    }
+}
+
+fn fallback_detection() -> Detection {
+    let (video, audio) = fallback_encoders();
+    Detection {
+        video,
+        audio,
+        device_problem: None,
+    }
 }
 
 /// Run `passes` on each `(name, family)` candidate and return those that pass.
@@ -1700,73 +1793,298 @@ async fn test_hardware_encoders<F: std::future::Future<Output = bool>>(
     working
 }
 
-/// Test a hardware encoder by encoding a single black frame to a temp file.
-/// Returns true if the encoder produced output successfully.
-async fn test_encode(encoder_name: &str) -> bool {
-    let nodes = detection_nodes(encoder_name);
-    detect_on_nodes(
+/// Test a hardware encoder on the card or cards it could use, and remember
+/// where it runs. Returns true if it works on one.
+async fn test_encode(encoder_name: &str, sink: &dyn EventSink, chooser: &Chooser) -> bool {
+    let slots = slots_for(encoder_name, chooser, TargetOs::current());
+    detect_on(
         ffbin::ffmpeg_command,
+        sink,
         encoder_name,
-        &nodes,
+        &slots,
         TargetOs::current(),
+        chooser.bench.as_ref(),
     )
     .await
 }
 
-/// The render nodes to try `encoder` on, in order. A single `None` where no
-/// node is involved, or there is none to try.
-fn detection_nodes(encoder: &str) -> Vec<Option<String>> {
-    #[cfg(target_os = "linux")]
-    if is_vaapi_encoder(encoder) || is_qsv_encoder(encoder) || is_vulkan_encoder(encoder) {
-        let nodes = dri_render_nodes_for(encoder);
-        if !nodes.is_empty() {
-            return nodes.into_iter().map(Some).collect();
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = encoder;
-    vec![None]
+/// One detection run's view of the graphics cards.
+struct Chooser {
+    cards: Vec<gpu::Card>,
+    /// The card the user picked, if it is present.
+    chosen: Option<gpu::Card>,
+    /// Set where cards are to be timed.
+    bench: Option<std::sync::Mutex<Bench>>,
 }
 
-/// The node each encoder passed detection on. Every later step for that
-/// encoder uses it (`render_node_for`).
-static PASSED_NODES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, String>>,
-> = std::sync::LazyLock::new(std::sync::Mutex::default);
+struct Bench {
+    cache: gpu::Cache,
+    /// A speed test hung, so no more are run.
+    gave_up: bool,
+    /// How long one speed test may take.
+    limit: std::time::Duration,
+}
 
-/// Test `encoder` on each of `nodes` until one passes, and remember which.
-async fn detect_on_nodes(
-    ffmpeg: impl Fn() -> tokio::process::Command,
-    encoder: &str,
-    nodes: &[Option<String>],
-    os: TargetOs,
-) -> bool {
-    let mut passed = None;
-    for node in nodes {
-        let cmd = ffmpeg();
-        if encoded_frame_on(cmd, encoder, node.as_deref(), os, DETECT_SIZE)
-            .await
-            .is_some()
-        {
-            passed = Some(node.clone());
-            break;
+impl Chooser {
+    async fn new(
+        cards: Vec<gpu::Card>,
+        chosen: Option<gpu::Card>,
+        options: &DetectOptions,
+    ) -> Self {
+        *lock(&CHOSEN_CARD) = chosen.clone();
+        // With one card there is nothing to time, and nothing is read.
+        let bench = if options.speed_test && chosen.is_none() && cards.len() > 1 {
+            let version = ffmpeg_stdout_stderr(&["-version"])
+                .await
+                .map_or_else(String::new, |(out, _)| out);
+            let key = gpu::cache_key(&version, &cards, &gpu::driver_stamp());
+            Some(std::sync::Mutex::new(Bench {
+                cache: gpu::Cache::load(options.cache.as_deref(), key),
+                gave_up: false,
+                limit: SPEED_TIMEOUT,
+            }))
+        } else {
+            None
+        };
+        Chooser {
+            cards,
+            chosen,
+            bench,
         }
     }
-    let mut remembered = PASSED_NODES
+
+    async fn test(
+        &self,
+        sink: &dyn EventSink,
+        candidates: &[(&'static str, &'static str)],
+    ) -> Vec<EncoderInfo> {
+        test_hardware_encoders(sink, candidates, |name| test_encode(name, sink, self)).await
+    }
+
+    fn finish(&self, options: &DetectOptions) {
+        if let Some(bench) = &self.bench {
+            lock(bench).cache.save(options.cache.as_deref());
+        }
+    }
+}
+
+fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match passed.clone().flatten() {
-        Some(node) => remembered.insert(encoder.to_string(), node),
-        None => remembered.remove(encoder),
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Where to try `encoder`, preferred first. Empty when the chosen card cannot
+/// run it at all.
+fn slots_for(encoder: &str, chooser: &Chooser, os: TargetOs) -> Vec<gpu::Slot> {
+    if os != TargetOs::Linux {
+        return vec![gpu::Slot::default()];
+    }
+    if encoder.ends_with("_nvenc") {
+        return gpu::nvenc_slots(&chooser.cards, chooser.chosen.as_ref());
+    }
+    if !(is_vaapi_encoder(encoder) || is_qsv_encoder(encoder) || is_vulkan_encoder(encoder)) {
+        return vec![gpu::Slot::default()];
+    }
+    let mut cards: Vec<&gpu::Card> = match &chooser.chosen {
+        Some(card) => vec![card],
+        None => chooser.cards.iter().collect(),
+    };
+    if is_qsv_encoder(encoder) {
+        // Intel first, then by node number (renderD128 before renderD129).
+        cards.sort_by_key(|c| (c.vendor != 0x8086, c.node.clone()));
+    }
+    let slots: Vec<gpu::Slot> = cards
+        .into_iter()
+        .map(|c| gpu::Slot {
+            node: Some(c.node.clone()),
+            gpu: None,
+            id: c.id.clone(),
+            name: c.name.clone(),
+        })
+        .collect();
+    if slots.is_empty() {
+        vec![gpu::Slot::default()]
+    } else {
+        slots
+    }
+}
+
+/// Where each encoder passed detection. Every later step for that encoder
+/// uses it (`render_node_for`, `gpu_args`).
+static PASSED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, gpu::Slot>>> =
+    std::sync::LazyLock::new(std::sync::Mutex::default);
+
+/// The card the user picked, for an encoder detection did not test.
+static CHOSEN_CARD: std::sync::Mutex<Option<gpu::Card>> = std::sync::Mutex::new(None);
+
+/// NVENC's device option, where there is more than one card to pick from.
+pub(crate) fn gpu_args(encoder: &str) -> Vec<String> {
+    lock(&PASSED)
+        .get(encoder)
+        .and_then(|slot| slot.gpu)
+        .map(|n| vec!["-gpu".into(), n.to_string()])
+        .unwrap_or_default()
+}
+
+/// Test `encoder` on `slots`, and remember the one it is to use.
+async fn detect_on(
+    ffmpeg: impl Fn() -> tokio::process::Command,
+    sink: &dyn EventSink,
+    encoder: &str,
+    slots: &[gpu::Slot],
+    os: TargetOs,
+    bench: Option<&std::sync::Mutex<Bench>>,
+) -> bool {
+    let passed = choose_slot(&ffmpeg, sink, encoder, slots, os, bench).await;
+    let mut remembered = lock(&PASSED);
+    match &passed {
+        Some(slot) if slot.node.is_some() || slot.gpu.is_some() => {
+            if slots.len() > 1 {
+                sink.log(&format!("[detect] {encoder} uses {}", slot.name));
+            }
+            remembered.insert(encoder.to_string(), slot.clone())
+        }
+        _ => remembered.remove(encoder),
     };
     passed.is_some()
 }
 
-/// The file a one-frame test encode on `node` wrote.
+/// The first of `slots` that encodes a frame. With `bench`, and more than one
+/// that does, the fastest; a test that fails leaves the preference order.
+async fn choose_slot(
+    ffmpeg: &impl Fn() -> tokio::process::Command,
+    sink: &dyn EventSink,
+    encoder: &str,
+    slots: &[gpu::Slot],
+    os: TargetOs,
+    bench: Option<&std::sync::Mutex<Bench>>,
+) -> Option<gpu::Slot> {
+    let passes = |slot: &gpu::Slot| {
+        let cmd = ffmpeg();
+        let slot = slot.clone();
+        async move {
+            encoded_frame_on(cmd, encoder, &slot, os, DETECT_SIZE)
+                .await
+                .is_some()
+        }
+    };
+    let Some(bench) = bench.filter(|_| slots.len() > 1) else {
+        for slot in slots {
+            if passes(slot).await {
+                return Some(slot.clone());
+            }
+        }
+        return None;
+    };
+
+    let cached = lock(bench).cache.winner(encoder).map(str::to_string);
+    if let Some(slot) = slots.iter().find(|s| cached.as_deref() == Some(&s.id)) {
+        if passes(slot).await {
+            return Some(slot.clone());
+        }
+    }
+    let mut passing = Vec::new();
+    for slot in slots {
+        if passes(slot).await {
+            passing.push(slot);
+        }
+    }
+    let preferred = *passing.first()?;
+    if passing.len() == 1 {
+        // Kept only for the preferred card: a later start then tests it alone.
+        if preferred.id == slots[0].id {
+            lock(bench).cache.set(encoder, &preferred.id);
+        }
+        return Some(preferred.clone());
+    }
+    if lock(bench).gave_up {
+        return Some(preferred.clone());
+    }
+    let mut times = Vec::new();
+    for slot in &passing {
+        let limit = lock(bench).limit;
+        match time_encode(ffmpeg(), encoder, slot, os, limit).await {
+            Ok(time) => {
+                sink.log(&format!(
+                    "[detect] {encoder} on {}: {SPEED_FRAMES} frames in {:.2} s",
+                    slot.name,
+                    time.as_secs_f64()
+                ));
+                times.push(time);
+            }
+            Err(hung) => {
+                sink.log(&format!(
+                    "[detect] {encoder} speed test {} on {}; keeping the usual order",
+                    if hung { "timed out" } else { "failed" },
+                    slot.name
+                ));
+                lock(bench).gave_up |= hung;
+                return Some(preferred.clone());
+            }
+        }
+    }
+    let winner = passing[gpu::fastest(&times)];
+    lock(bench).cache.set(encoder, &winner.id);
+    Some(winner.clone())
+}
+
+/// Frames in the speed test: enough to outweigh ffmpeg's start-up.
+const SPEED_FRAMES: u32 = 120;
+/// A card that takes longer than this for them is treated as hung.
+const SPEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How long `slot` takes to encode 1080p frames. `Err(true)` on a timeout,
+/// `Err(false)` when the encode fails or writes nothing.
+async fn time_encode(
+    mut cmd: tokio::process::Command,
+    encoder: &str,
+    slot: &gpu::Slot,
+    os: TargetOs,
+    limit: std::time::Duration,
+) -> Result<std::time::Duration, bool> {
+    let file = tempfile::Builder::new()
+        .prefix("histv_speed_")
+        .suffix(".mp4")
+        .tempfile()
+        .map_err(|_| false)?;
+    let hw = hw_device_args(encoder, "nv12", false, slot.node.as_deref(), os);
+    // Eight frames repeated, so that drawing the picture costs little.
+    let mut filter = "format=nv12,loop=loop=-1:size=8".to_string();
+    if let Some(upload) = &hw.upload_filter {
+        filter.push(',');
+        filter.push_str(upload);
+    }
+    cmd.args(&hw.pre_input)
+        .args(["-y", "-f", "lavfi", "-i", "testsrc2=s=1920x1080:r=30:d=1"])
+        .args(["-vf", &filter])
+        .args(["-frames:v", &SPEED_FRAMES.to_string(), "-c:v", encoder])
+        .args(cqp_flags(encoder, "20", "22"));
+    if let Some(n) = slot.gpu {
+        cmd.args(["-gpu", &n.to_string()]);
+    }
+    cmd.arg(file.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let started = tokio::time::Instant::now();
+    let status = tokio::time::timeout(limit, cmd.status())
+        .await
+        .map_err(|_| true)?;
+    let time = started.elapsed();
+    let wrote = file.path().metadata().is_ok_and(|m| m.len() > 0);
+    match status {
+        Ok(status) if status.success() && wrote => Ok(time),
+        _ => Err(false),
+    }
+}
+
+/// The file a one-frame test encode in `slot` wrote.
 async fn encoded_frame_on(
     mut cmd: tokio::process::Command,
     encoder_name: &str,
-    node: Option<&str>,
+    slot: &gpu::Slot,
     os: TargetOs,
     size: (u32, u32),
 ) -> Option<tempfile::NamedTempFile> {
@@ -1778,7 +2096,10 @@ async fn encoded_frame_on(
         .tempfile()
         .ok()?;
     let tmp_str = tmp_file.path().to_string_lossy().to_string();
-    let args = sized_test_encode_args(encoder_name, node, os, &tmp_str, size)?;
+    let mut args = sized_test_encode_args(encoder_name, slot.node.as_deref(), os, &tmp_str, size)?;
+    if let Some(n) = slot.gpu {
+        insert_before_output(&mut args, &["-gpu".into(), n.to_string()]);
+    }
 
     cmd.args(&args)
         .stdout(std::process::Stdio::null())
@@ -1795,22 +2116,30 @@ async fn encoded_frame_on(
 /// still keeps the original of a padded output.
 pub async fn encoder_writes_size(encoder: &str, width: u32, height: u32) -> bool {
     use std::sync::{Mutex, PoisonError};
-    type Answers = std::collections::HashMap<(String, u32, u32), bool>;
+    type Answers = std::collections::HashMap<(String, u32, u32, Option<String>), bool>;
     static ANSWERS: std::sync::LazyLock<Mutex<Answers>> = std::sync::LazyLock::new(Mutex::default);
 
     if !encoder.starts_with("av1_") {
         return true;
     }
-    let key = (encoder.to_string(), width, height);
-    let lock = || ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(&exact) = lock().get(&key) {
+    let slot = lock(&PASSED)
+        .get(encoder)
+        .cloned()
+        .unwrap_or_else(|| gpu::Slot {
+            node: render_node_for(encoder),
+            ..Default::default()
+        });
+    // Cards differ in what they pad, so the card is part of the question.
+    let card = (!slot.id.is_empty()).then(|| slot.id.clone());
+    let key = (encoder.to_string(), width, height, card);
+    let answers = || ANSWERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(&exact) = answers().get(&key) {
         return exact;
     }
-    let node = render_node_for(encoder);
     let frame = encoded_frame_on(
         ffbin::ffmpeg_command(),
         encoder,
-        node.as_deref(),
+        &slot,
         TargetOs::current(),
         (width, height),
     );
@@ -1822,7 +2151,7 @@ pub async fn encoder_writes_size(encoder: &str, width: u32, height: u32) -> bool
         return true;
     };
     let exact = decoded == (width, height);
-    lock().insert(key, exact);
+    answers().insert(key, exact);
     exact
 }
 
@@ -1959,11 +2288,9 @@ pub fn hevc_vaapi_size_fix(
 pub(crate) fn render_node_for(encoder: &str) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        PASSED_NODES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(encoder)
-            .cloned()
+        let passed = lock(&PASSED).get(encoder).and_then(|s| s.node.clone());
+        passed
+            .or_else(|| lock(&CHOSEN_CARD).as_ref().map(|c| c.node.clone()))
             .or_else(|| find_dri_render_node_for(encoder))
     }
     #[cfg(not(target_os = "linux"))]
@@ -6869,8 +7196,11 @@ fn mkv_dovi_tag_args(output_path: &str, dovi_hevc_copy: bool) -> Vec<String> {
 /// Used by both the primary encode and the software-fallback path
 /// to avoid duplicating the invocation pattern.
 fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
-    let render_node = render_node_for(parts.video_args.get(1).copied().unwrap_or_default());
-    assemble_ffmpeg_args_for(parts, render_node.as_deref(), TargetOs::current())
+    let encoder = parts.video_args.get(1).copied().unwrap_or_default();
+    let render_node = render_node_for(encoder);
+    let mut args = assemble_ffmpeg_args_for(parts, render_node.as_deref(), TargetOs::current());
+    insert_before_output(&mut args, &gpu_args(encoder));
+    args
 }
 
 /// `assemble_ffmpeg_args` with the render node and OS passed in, so the
@@ -9538,6 +9868,197 @@ done
 case "$node" in *renderD129) : > "$out" ;; *) exit 1 ;; esac
 "#;
 
+    // ── choosing between two cards ────────────────────────────────
+
+    #[cfg(unix)]
+    fn card_slot(node: &str) -> gpu::Slot {
+        gpu::Slot {
+            node: Some(format!("/dev/dri/{node}")),
+            gpu: None,
+            id: node.to_string(),
+            name: node.to_string(),
+        }
+    }
+
+    /// Both cards encode. A file `<dir>/<node>` holds what that card does in
+    /// the speed test; `<dir>/<node>.dead` fails its one-frame test. Every
+    /// run is noted in `<dir>/calls`.
+    #[cfg(unix)]
+    const TWO_CARD_FFMPEG: &str = r#"
+dir=${0%/*}; kind=frame
+for a; do
+    case "$a" in
+        testsrc2=*) kind=speed ;;
+        /dev/dri/*) node=${a##*/} ;;
+        vaapi=va:*) node=${a##*/} ;;
+    esac
+    out=$a
+done
+echo "$kind $node" >> "$dir/calls"
+[ -e "$dir/$node.dead" ] && exit 1
+if [ $kind = speed ] && [ -e "$dir/$node" ]; then . "$dir/$node"; fi
+echo x > "$out"
+"#;
+
+    #[cfg(unix)]
+    struct TwoCards {
+        dir: tempfile::TempDir,
+        sink: RecordingSink,
+    }
+
+    #[cfg(unix)]
+    impl TwoCards {
+        fn new(cards: &[(&str, &str)]) -> Self {
+            let dir = tempfile::TempDir::new().unwrap();
+            std::fs::write(dir.path().join("ffmpeg.sh"), TWO_CARD_FFMPEG).unwrap();
+            for (file, what) in cards {
+                std::fs::write(dir.path().join(file), what).unwrap();
+            }
+            TwoCards {
+                dir,
+                sink: RecordingSink::new(),
+            }
+        }
+
+        /// One start-up: the card `encoder` uses, and the ffmpeg runs made.
+        async fn start(&self, key: &str) -> (Option<String>, Vec<String>) {
+            self.start_within(key, SPEED_TIMEOUT).await
+        }
+
+        async fn start_within(
+            &self,
+            key: &str,
+            limit: std::time::Duration,
+        ) -> (Option<String>, Vec<String>) {
+            let cache = self.dir.path().join("cache.json");
+            let calls = self.dir.path().join("calls");
+            let _ = std::fs::remove_file(&calls);
+            let bench = std::sync::Mutex::new(Bench {
+                cache: gpu::Cache::load(Some(&cache), key.into()),
+                gave_up: false,
+                limit,
+            });
+            let script = self.dir.path().join("ffmpeg.sh");
+            let stub = || {
+                let mut cmd = tokio::process::Command::new("sh");
+                cmd.arg(&script);
+                cmd
+            };
+            let slots = ["renderD128", "renderD129"].map(card_slot);
+            let chosen = choose_slot(
+                &stub,
+                &self.sink,
+                "hevc_vaapi",
+                &slots,
+                TargetOs::Linux,
+                Some(&bench),
+            )
+            .await;
+            lock(&bench).cache.save(Some(&cache));
+            let calls = std::fs::read_to_string(calls).unwrap_or_default();
+            (
+                chosen.map(|s| s.id),
+                calls.lines().map(str::to_string).collect(),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_faster_card_wins_and_is_not_timed_again() {
+        let cards = TwoCards::new(&[("renderD128", "sleep 0.6")]);
+        let (chosen, calls) = cards.start("a").await;
+        assert_eq!(chosen.as_deref(), Some("renderD129"));
+        assert_eq!(
+            calls,
+            [
+                "frame renderD128",
+                "frame renderD129",
+                "speed renderD128",
+                "speed renderD129"
+            ]
+        );
+        let (chosen, calls) = cards.start("a").await;
+        assert_eq!(chosen.as_deref(), Some("renderD129"));
+        assert_eq!(calls, ["frame renderD129"]);
+        // Another ffmpeg, driver or set of cards: timed again.
+        assert_eq!(cards.start("b").await.1.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_speed_test_keeps_the_usual_order_and_is_not_cached() {
+        let cards = TwoCards::new(&[("renderD128", "sleep 0.6"), ("renderD129", "exit 1")]);
+        for _ in 0..2 {
+            let (chosen, calls) = cards.start("a").await;
+            assert_eq!(chosen.as_deref(), Some("renderD128"));
+            assert_eq!(calls.len(), 4);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hung_speed_test_keeps_the_usual_order() {
+        let cards = TwoCards::new(&[("renderD129", "exec sleep 30")]);
+        let started = std::time::Instant::now();
+        let (chosen, _) = cards
+            .start_within("a", std::time::Duration::from_secs(1))
+            .await;
+        assert_eq!(chosen.as_deref(), Some("renderD128"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_working_card_is_not_timed() {
+        let cards = TwoCards::new(&[("renderD129.dead", "")]);
+        let (chosen, calls) = cards.start("a").await;
+        assert_eq!(chosen.as_deref(), Some("renderD128"));
+        assert!(!calls.iter().any(|c| c.starts_with("speed")), "{calls:?}");
+        assert_eq!(cards.start("a").await.1, ["frame renderD128"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_card_that_stops_working_is_replaced() {
+        let cards = TwoCards::new(&[("renderD128", "sleep 0.6")]);
+        cards.start("a").await;
+        std::fs::write(cards.dir.path().join("renderD129.dead"), "").unwrap();
+        assert_eq!(cards.start("a").await.0.as_deref(), Some("renderD128"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_card_is_the_only_one_tried() {
+        let card = |node: &str, vendor| gpu::Card {
+            id: node.into(),
+            name: node.into(),
+            node: format!("/dev/dri/{node}"),
+            vendor,
+            device: 0,
+        };
+        let cards = vec![card("renderD128", 0x1002), card("renderD129", 0x8086)];
+        let nodes = |encoder, chosen: Option<usize>| -> Vec<String> {
+            let chooser = Chooser {
+                chosen: chosen.map(|i| cards[i].clone()),
+                cards: cards.clone(),
+                bench: None,
+            };
+            slots_for(encoder, &chooser, TargetOs::Linux)
+                .into_iter()
+                .map(|s| s.id)
+                .collect()
+        };
+        assert_eq!(nodes("hevc_vaapi", None), ["renderD128", "renderD129"]);
+        assert_eq!(nodes("hevc_qsv", None), ["renderD129", "renderD128"]);
+        for encoder in ["hevc_vaapi", "hevc_qsv", "hevc_vulkan"] {
+            assert_eq!(nodes(encoder, Some(1)), ["renderD129"]);
+        }
+        // No NVIDIA card is chosen, so NVENC is out.
+        assert!(nodes("hevc_nvenc", Some(0)).is_empty());
+        assert_eq!(nodes("hevc_nvenc", None).len(), 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_node_that_passes_detection_is_the_one_encodes_use() {
@@ -9549,11 +10070,12 @@ case "$node" in *renderD129) : > "$out" ;; *) exit 1 ;; esac
             cmd.arg(&script);
             cmd
         };
-        let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(|n| Some(n.to_string()));
+        let slots = ["renderD128", "renderD129"].map(card_slot);
         // Its own name, so the remembered node reaches no other test.
         let encoder = "stubcard_vaapi";
+        let sink = RecordingSink::new();
 
-        assert!(detect_on_nodes(stub, encoder, &nodes, TargetOs::Linux).await);
+        assert!(detect_on(stub, &sink, encoder, &slots, TargetOs::Linux, None).await);
 
         assert_eq!(
             render_node_for(encoder).as_deref(),

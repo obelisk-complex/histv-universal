@@ -194,6 +194,9 @@ html, body {
 .section-header:first-child { margin-top: var(--s1); }
 
 .form-row { display: flex; align-items: center; gap: var(--s2); margin-bottom: var(--s2); min-height: var(--ctl-h); }
+#sel-gpu { flex: 1 1 0; min-width: 0; }
+.gpu-note { margin: 0 0 var(--s2); color: var(--text-muted); font-size: 12px; }
+.gpu-note:empty { margin: 0; }
 .form-row > label { font-size: 12px; color: var(--text); white-space: nowrap; flex-shrink: 0; }
 /* Five buttons do not fit beside their label in a narrow rail. */
 .form-row:has(> #peak-toggle) { flex-wrap: wrap; }

@@ -125,6 +125,27 @@ Use one ffmpeg encoder for every file, for example
 Default: the first working hardware encoder for the file's codec, or software
 if there is none.
 .TP
+.BI \-\-device " card"
+Encode on one graphics card, named by the id or device file that
+.B \-\-list\-devices
+shows, for example
+.B 0000:03:00.0
+or
+.BR /dev/dri/renderD128 .
+Linux only.
+The run stops before any file is touched if that card is absent or cannot
+encode, or if
+.B \-\-encoder
+names a hardware encoder that does not work on it.
+Without this option, when two or more cards can run an encoder, a short speed
+test picks the fastest.
+The result is kept in
+.I ~/.cache/histv/gpu\-choice.json
+and tested again when the cards, the drivers or ffmpeg change.
+.TP
+.B \-\-list\-devices
+List the graphics cards, one per line with id, device file and name, then exit.
+.TP
 .BR \-b ", " \-\-bitrate " \fImbps\fR"
 Target video bitrate in Mbps.
 Default: 4.

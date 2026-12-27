@@ -23,6 +23,7 @@ fn video(path: &Path) {
 fn cli(dir: &Path, args: &[&str]) -> (bool, String) {
     let home = tempfile::tempdir().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(["-e", "libx264", "--remote", "never"])
         .args(args)
         .env("HOME", home.path())
