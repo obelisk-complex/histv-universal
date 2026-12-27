@@ -562,7 +562,9 @@ jobs:
       - name: Install build tooling
         run: |
           set -euo pipefail
-          brew install nasm cmake ninja meson pkg-config autoconf automake libtool gettext
+          brew install nasm cmake ninja pkg-config autoconf automake libtool gettext
+          # Not from Homebrew: its meson pulls a Python that fails to link on Intel.
+          pipx install meson
           echo "PREFIX=$HOME/ffbuild/prefix" >> "$GITHUB_ENV"
           echo "SRC=$HOME/ffbuild/src" >> "$GITHUB_ENV"
           echo "TOOLS=$GITHUB_WORKSPACE/tools/ffmpeg" >> "$GITHUB_ENV"
