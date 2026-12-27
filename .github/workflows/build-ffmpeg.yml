@@ -479,13 +479,14 @@ jobs:
           path: histv-ffmpeg-linux-x64.tar.gz
           retention-days: 30
 
-      # Corresponding source for all four archives: every source the linux job
-      # fetched (a superset of the macOS and Windows sources), as fetched for
-      # tarballs and as a git archive at the pinned commit for git sources,
-      # plus this workflow and tools/ffmpeg.
+      # Corresponding source for all four archives: every pinned source, as
+      # fetched for tarballs and as a git archive at the pinned commit for git
+      # sources, plus this workflow and tools/ffmpeg.
       - name: Assemble corresponding source
         run: |
           set -euo pipefail
+          # Only the Windows job links libiconv; fetched here for its source.
+          (cd "$SRC" && bash "$TOOLS/fetch.sh" "$LIBICONV_URL" "$LIBICONV_SHA256" libiconv)
           root="$HOME/ffbuild/srcpack"
           out="$root/histv-ffmpeg-sources"
           rm -rf "$root"
@@ -508,6 +509,14 @@ jobs:
               *) echo "::error::unknown source kind: $kind"; exit 1 ;;
             esac
           done <"$HISTV_SOURCES"
+          # Every pin in the env block names a source some archive is built from.
+          missing=""
+          for pin in $(awk '/^env:/ { e = 1; next } e && /^[^ #]/ { exit }
+              e && /^  [A-Z0-9_]+_(SHA256|COMMIT): / { sub(/:$/, "", $1); print $1 }' \
+              .github/workflows/build-ffmpeg.yml); do
+            grep -qF -- "${!pin}" "$out/SOURCES.txt" || missing="$missing $pin"
+          done
+          [ -z "$missing" ] || { echo "::error::no source in the archive for:$missing"; exit 1; }
           cp .github/workflows/build-ffmpeg.yml "$out/recipe/.github/workflows/"
           mkdir -p "$out/recipe/tools"
           cp -R tools/ffmpeg "$out/recipe/tools/"
@@ -1051,8 +1060,9 @@ jobs:
 
   publish:
     needs: [linux, macos, windows]
-    # experimental: publish whatever built, so one platform still being ironed
-    # out does not block the others. release: all four archives or nothing.
+    # experimental: publish whatever built. macOS and Windows wait for Linux, so
+    # nothing is published without it; they do not block each other.
+    # release: all four archives or nothing.
     if: >-
       ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.publish && (
         (inputs.channel == 'release' && needs.linux.result == 'success' && needs.macos.result == 'success' && needs.windows.result == 'success') ||

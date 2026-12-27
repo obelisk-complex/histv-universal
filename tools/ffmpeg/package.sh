@@ -57,14 +57,64 @@ workflow_pins() {
     }' "$workflow"
 }
 
-# The GPL, then the notices of linked libraries whose licence asks for them to
-# travel with binaries. Those libraries are fetched beside the ffmpeg tree.
+# The GPL, then the notices of what is linked or compiled in whose licence asks
+# for them to travel with binaries. The libraries are fetched beside the ffmpeg
+# tree; a missing file fails the packaging. x264, x265 and LAME need nothing
+# beyond the GPL text.
+src="$ffsrc/.."
+
+notice() { # <title> <file>...
+  printf '\n\n---- %s ----\n\n' "$1"
+  shift
+  cat "$@"
+}
+
+# For a licence that is only in a source file's header comment.
+header_notice() { # <title> <file>
+  printf '\n\n---- %s ----\n\n' "$1"
+  awk '/\/\*/ { inc = 1; block = "" }
+    inc { block = block $0 "\n" }
+    inc && /\*\// {
+      inc = 0
+      if (block ~ /[Pp]ermission (is hereby granted|to use, copy)/) { printf "%s", block; found = 1; exit }
+    }
+    END { exit !found }' "$2"
+}
+
 {
   cat "$ffsrc/COPYING.GPLv3"
-  printf '\n\n---- libaribcaption (ARIB caption decoder), MIT licence ----\n\n'
-  cat "$ffsrc/../libaribcaption/LICENSE"
-  printf '\n\n---- libzvbi (teletext decoder), LGPL-2+, built without its GPL-2.0-only files; src/ure.c: ----\n\n'
-  sed -n '1,/\*\//p' "$ffsrc/../zvbi/src/ure.c"
+  printf '\n\n---- FFmpeg ----\n\n'
+  echo "This software is based in part on the work of the Independent JPEG Group."
+  notice "SVT-AV1" "$src/SVT-AV1/LICENSE.md" "$src/SVT-AV1/LICENSE-BSD2.md" "$src/SVT-AV1/PATENTS.md"
+  notice "fastfeat, in SVT-AV1" "$src/SVT-AV1/third_party/fastfeat/LICENSE"
+  notice "safestringlib, in SVT-AV1" "$src/SVT-AV1/third_party/safestringlib/LICENSE"
+  notice "dav1d" "$src/dav1d/COPYING"
+  notice "zimg" "$src/zimg/COPYING"
+  notice "Opus" "$src/opus/COPYING"
+  notice "libogg" "$src/ogg/COPYING"
+  notice "libvorbis" "$src/vorbis/COPYING"
+  notice "libaribcaption (ARIB caption decoder)" "$src/libaribcaption/LICENSE"
+  header_notice "libaribcaption, source file notice" "$src/libaribcaption/src/decoder/decoder.cpp"
+  header_notice "libzvbi (teletext decoder), LGPL-2+, built without its GPL-2.0-only files; src/ure.c" "$src/zvbi/src/ure.c"
+  if [ "$platform" != macos ]; then
+    notice "zlib" "$src/zlib/LICENSE"
+    notice "libvpl" "$src/libvpl/LICENSE"
+    notice "AMD AMF headers" "$src/AMF/LICENSE.txt"
+    header_notice "NVIDIA codec API headers" "$src/nv-codec-headers/include/ffnvcodec/nvEncodeAPI.h"
+    header_notice "nv-codec-headers loader" "$src/nv-codec-headers/include/ffnvcodec/dynlink_loader.h"
+    notice "Vulkan headers" "$src/Vulkan-Headers/LICENSE.md" \
+      "$src/Vulkan-Headers/LICENSES/Apache-2.0.txt" "$src/Vulkan-Headers/LICENSES/MIT.txt"
+  fi
+  if [ "$platform" = linux ]; then
+    notice "libva" "$src/libva/COPYING"
+    header_notice "libdrm, xf86drm.c" "$src/libdrm/xf86drm.c"
+    header_notice "libdrm, xf86drmMode.c" "$src/libdrm/xf86drmMode.c"
+  fi
+  if [ "$platform" = windows ]; then
+    mingw="${MINGW_PREFIX:-/mingw64}/share/licenses"
+    notice "MinGW-w64 runtime" "$mingw/crt/COPYING.MinGW-w64-runtime.txt"
+    notice "winpthreads" "$mingw/winpthreads/COPYING"
+  fi
 } >"$stage/LICENSE.txt"
 
 config=$("$stage/ffmpeg$exe" -hide_banner -version | tr -d '\r' | sed -n 's/^configuration: //p')
