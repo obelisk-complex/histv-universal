@@ -54,7 +54,7 @@ modules:
       # For local builds, use type: dir.  For Flathub, switch to:
       #   type: git
       #   url: https://github.com/obelisk-complex/histv-universal.git
-      #   tag: v2.6.1
+      #   tag: v2.6.2
       - type: dir
         path: .
       - cargo-sources.json
@@ -97,3 +97,12 @@ modules:
       # index.theme lives in the runtime at /usr/share/icons/hicolor,
       # not in /app/share/icons/hicolor where we install app icons.
       - gtk-update-icon-cache -f -t /app/share/icons/hicolor
+      # `flatpak info` reads the version from this. Written by hand:
+      # `appstreamcli compose` cannot load icons inside the build sandbox, and
+      # flatpak-builder's own step is off (appstream-compose: false above).
+      - install -d /app/share/app-info/xmls
+      - >-
+        { echo '<components version="0.8">';
+        sed '/^<?xml/d' com.histv.encoder.metainfo.xml;
+        echo '</components>'; }
+        | gzip -n > /app/share/app-info/xmls/com.histv.encoder.xml.gz

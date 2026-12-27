@@ -240,28 +240,17 @@ pub async fn inject_hdr10plus(
 
     // Step 3: Remux the injected bitstream with audio/subs from encoded output
     sink.log("  HDR10+: Remuxing with injected metadata...");
-    let remux_output = ffbin::ffmpeg_command()
-        .args([
-            "-y",
-            "-i",
-            &injected_hevc.to_string_lossy(),
-            "-i",
-            &encoded_path.to_string_lossy(),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a?",
-            "-map",
-            "1:s?",
-            "-c",
-            "copy",
-            &output_path.to_string_lossy(),
-        ])
+    let mut remux = ffbin::ffmpeg_command();
+    remux
+        .args(remux_args(
+            &injected_hevc,
+            encoded_path,
+            output_path,
+            &crate::tags::read(encoded_path).await?,
+        ))
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to launch ffmpeg for remux: {e}"))?
-        .wait_with_output()
+        .stderr(std::process::Stdio::piped());
+    let remux_output = crate::suspend::helper_output(&mut remux)
         .await
         .map_err(|e| format!("Failed to remux: {e}"))?;
 
@@ -290,6 +279,69 @@ pub async fn inject_hdr10plus(
 }
 
 // ── Helpers ───────────────────────────────────────────────────────
+
+/// ffmpeg arguments that remux the injected raw HEVC with the audio,
+/// subtitle and attachment tracks of the encoded file.
+#[cfg(feature = "dovi")]
+fn remux_args(
+    injected: &Path,
+    encoded: &Path,
+    output: &Path,
+    tags: &crate::tags::Tags,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = vec![
+        "-y".into(),
+        "-i".into(),
+        injected.into(),
+        "-i".into(),
+        encoded.into(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a?".into(),
+        "-map".into(),
+        "1:s?".into(),
+        // Attached files, such as the fonts subtitles use.
+        "-map".into(),
+        "1:t?".into(),
+        "-c".into(),
+        "copy".into(),
+        // The raw stream has no tags: take the file's from the encode.
+        "-map_metadata".into(),
+        "1".into(),
+    ];
+    if let Some(video) = tags.of('v').next() {
+        for (key, value) in [("title", &video.title), ("language", &video.language)] {
+            if !value.is_empty() {
+                args.push("-metadata:s:v:0".into());
+                args.push(format!("{key}={value}").into());
+            }
+        }
+    }
+    let is_mkv = output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        // Keep the flags of the encoded file; ffmpeg would mark the first
+        // subtitle track "default" when none is.
+        args.push("-disposition:s:0".into());
+        args.push("+0".into());
+        // The two inputs are read in parallel, and a sparse subtitle track
+        // leaves the muxer short of a packet for long stretches. After 10 s
+        // ffmpeg writes what it has, putting one input far ahead of the
+        // other; 0 means wait and interleave properly.
+        args.push("-max_interleave_delta".into());
+        args.push("0".into());
+    }
+    args.extend(
+        crate::tags::carry_args(tags, !is_mkv)
+            .into_iter()
+            .map(Into::into),
+    );
+    args.push(output.into());
+    args
+}
 
 /// Whether every picture is decoded in display order (no B-frame reordering).
 #[cfg(feature = "dovi")]
@@ -398,6 +450,27 @@ pub async fn inject_hdr10plus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ffmpeg would otherwise mark the first subtitle track default.
+    #[cfg(feature = "dovi")]
+    #[test]
+    fn mkv_remux_keeps_the_subtitle_flags() {
+        let args = remux_args(
+            Path::new("injected.h265"),
+            Path::new("encoded.mkv"),
+            Path::new("out.MKV"),
+            &Default::default(),
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-disposition:s:0", "+0"]),
+            "{args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["-max_interleave_delta", "0"]),
+            "{args:?}"
+        );
+        assert_eq!(args.last().unwrap(), "out.MKV", "output path comes last");
+    }
 
     /// Zero bytes in the metadata put emulation prevention into the NAL.
     #[cfg(feature = "dovi")]

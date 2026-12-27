@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Honey, I Shrunk The Vids v2.6.1</title>
+  <title>Honey, I Shrunk The Vids v2.6.2</title>
   <link rel="stylesheet" href="css/app.css" />
 </head>
 <body>
@@ -191,7 +191,7 @@
               <input type="checkbox" id="chk-compat" />
               <label for="chk-compat">Compatibility mode</label>
               <span class="tooltip-icon">?</span>
-              <span class="tooltip-text">Convert everything to H.264/MP4 for maximum device support back to ~2010.</span>
+              <span class="tooltip-text">Convert everything to 8-bit H.264/MP4 for maximum device support back to ~2010.</span>
             </div>
 
             <div class="checkbox-row has-tooltip">
@@ -377,6 +377,25 @@
         <div class="modal-buttons">
           <button class="btn btn-primary" id="fb-yes">Yes</button>
           <button class="btn" id="fb-no">No</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ Modal: Replace-source confirmation ═══ -->
+    <div class="modal-overlay" id="modal-replace-confirm" role="dialog" aria-modal="true" aria-labelledby="modal-replace-title" aria-describedby="replace-confirm-body">
+      <div class="modal-box">
+        <div class="modal-title" id="modal-replace-title">Replace source files?</div>
+        <div class="modal-body">
+          <p id="replace-confirm-body">Each original is permanently removed when its new file is in place. Files added to this batch are replaced too.</p>
+          <p id="replace-confirm-files" style="white-space: pre-line; margin: 0.75em 0"></p>
+          <div class="checkbox-row">
+            <input type="checkbox" id="rc-dont-ask" />
+            <label for="rc-dont-ask">Don't ask again</label>
+          </div>
+        </div>
+        <div class="modal-buttons">
+          <button class="btn btn-primary" id="rc-yes">Replace</button>
+          <button class="btn" id="rc-no">Cancel</button>
         </div>
       </div>
     </div>

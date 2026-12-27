@@ -49,6 +49,9 @@ for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
 [ "$last" = - ] && exit 0
 name=$(basename "$in"); name=${{name%%.*}}
 echo "$*" >> "{root}/$name.args"
+case "$name:$last" in
+  STUBSRC-hangdemux:*source.h265) echo $$ > "{root}/$name.pid"; exec sleep 30 ;;
+esac
 case "$last" in
   *source.h265|*encoded.h265)
     f="{root}/$name.$(basename "$last")"
@@ -59,9 +62,16 @@ printf 'ENCODED:%s' "$in" > "$last"
             real = real.display(),
             root = root.display()
         );
-        let mp4box = "#!/bin/sh\n[ \"$1\" = -version ] && { echo 'MP4Box - GPAC version 2.4' >&2; exit 0; }\nexit 1\n";
+        let mp4box = format!(
+            r#"#!/bin/sh
+[ "$1" = -version ] && {{ echo 'MP4Box - GPAC version 2.4' >&2; exit 0; }}
+case "$*" in *STUBSRC-hangbox*) echo $$ > "{root}/STUBSRC-hangbox.pid"; exec sleep 30 ;; esac
+exit 1
+"#,
+            root = root.display()
+        );
         use std::os::unix::fs::PermissionsExt;
-        for (name, body) in [("ffmpeg", ffmpeg.as_str()), ("MP4Box", mp4box)] {
+        for (name, body) in [("ffmpeg", ffmpeg.as_str()), ("MP4Box", mp4box.as_str())] {
             let path = bin.join(name);
             std::fs::write(&path, body).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -288,14 +298,6 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
 
 impl Job {
     fn run(&mut self, wave: bool) -> (u32, u32) {
-        let encoders: Vec<EncoderInfo> = [("libx264", "h264"), ("hevc_nvenc", "hevc")]
-            .iter()
-            .map(|&(name, family)| EncoderInfo {
-                name: name.into(),
-                codec_family: family.into(),
-                is_hardware: !name.starts_with("lib"),
-            })
-            .collect();
         let plan = if wave {
             WaveItem::Wave {
                 indices: vec![0],
@@ -304,11 +306,24 @@ impl Job {
         } else {
             WaveItem::Local { queue_index: 0 }
         };
+        self.run_under(&Yes, plan)
+    }
+
+    fn run_under(&mut self, control: &dyn BatchControl, plan: WaveItem) -> (u32, u32) {
+        let encoders: Vec<EncoderInfo> = [("libx264", "h264"), ("hevc_nvenc", "hevc")]
+            .iter()
+            .map(|&(name, family)| EncoderInfo {
+                name: name.into(),
+                codec_family: family.into(),
+                is_hardware: !name.starts_with("lib"),
+                pads_sizes: false,
+            })
+            .collect();
         let mut queue = vec![self.item.clone()];
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (done, failed, _, _) = rt.block_on(run_encode_loop(
             &self.sink,
-            &Yes,
+            control,
             &mut queue,
             &self.settings,
             &encoders,
@@ -575,4 +590,68 @@ fn hdr10plus_is_encoded_without_b_frames() {
     j.run(false);
     let args = std::fs::read_to_string(root().join("STUBSRC-nobf.args")).unwrap();
     assert!(args.contains("-bf 0"), "{args}");
+}
+
+/// Cancels once the named stub tool has started and written its process number.
+struct CancelWhenRunning(PathBuf);
+
+impl BatchControl for CancelWhenRunning {
+    fn should_cancel_current(&self) -> bool {
+        std::fs::read_to_string(&self.0).is_ok_and(|pid| pid.ends_with('\n'))
+    }
+    fn should_cancel_all(&self) -> bool {
+        false
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn clear_cancel_current(&self) {}
+    fn overwrite_always(&self) -> bool {
+        false
+    }
+    fn set_overwrite_always(&self) {}
+    fn overwrite_prompt(&self, _: &str) -> String {
+        "yes".into()
+    }
+    fn hw_fallback_offered(&self) -> bool {
+        false
+    }
+    fn set_hw_fallback_offered(&self) {}
+    fn fallback_prompt(&self, _: &str) -> String {
+        "no".into()
+    }
+}
+
+/// The helper tools read the whole file: Cancel stops them where they are.
+#[cfg(target_os = "linux")]
+#[test]
+fn cancel_stops_a_running_dynamic_metadata_tool() {
+    for (name, meta) in [
+        // While the metadata is being read from the source.
+        ("STUBSRC-hangdemux", Meta::Dovi),
+        ("STUBSRC-hangdemux", Meta::Hdr10Plus),
+        // While MP4Box packages the output.
+        ("STUBSRC-hangbox", Meta::Dovi),
+    ] {
+        fixture("STUBSRC-hangbox", "source", &rpu_stream());
+        fixture("STUBSRC-hangbox", "encoded", INTRA);
+        let pid_file = root().join(format!("{name}.pid"));
+        let _ = std::fs::remove_file(&pid_file);
+        let mut j = job(name, meta, "replace", "hevc_nvenc");
+        let started = std::time::Instant::now();
+        let control = CancelWhenRunning(pid_file.clone());
+        j.run_under(&control, WaveItem::Local { queue_index: 0 });
+        let log = j.sink.logs.lock().unwrap().join("\n");
+        assert!(started.elapsed().as_secs() < 20, "{name}: {log}");
+        assert_eq!(j.item.status, QueueItemStatus::Cancelled, "{name}: {log}");
+        j.assert_source_intact();
+        let files = std::fs::read_dir(j.dir.path())
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_file())
+            .count();
+        assert_eq!(files, 1, "{name}: {log}");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let running = std::path::Path::new("/proc").join(pid.trim()).exists();
+        assert!(!running, "{name}: the tool outlived the cancel");
+    }
 }

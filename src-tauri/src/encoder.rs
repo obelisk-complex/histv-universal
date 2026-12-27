@@ -30,6 +30,9 @@ pub struct EncoderInfo {
     pub name: String,
     pub codec_family: String, // "hevc", "h264", or "av1"
     pub is_hardware: bool,
+    /// Writes a padded picture unless its sides are multiples of 64 and 16.
+    #[serde(default)]
+    pub pads_sizes: bool,
 }
 
 /// Encoder priority tables per platform (§8.2).
@@ -68,6 +71,9 @@ const AUDIO_ENCODERS: &[&str] = &["ac3", "eac3", "aac"];
 /// Defined as a static str to avoid per-file heap allocation.
 const TONEMAP_HABLE: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p";
+/// The same conversion for a source whose output stays above 8 bits.
+const TONEMAP_HABLE_10BIT: &str =
+    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
 
 /// Files within this fraction above the threshold that are already in the
 /// target codec are stream-copied rather than re-encoded. Avoids wasting
@@ -347,6 +353,19 @@ pub fn software_fallback(codec_family: &str) -> &'static str {
     }
 }
 
+/// The codec family `encoder` writes, from its ffmpeg name.
+fn encoder_family(encoder: &str) -> Option<&'static str> {
+    match encoder {
+        "libx265" => Some("hevc"),
+        "libx264" | "libx264rgb" | "libopenh264" => Some("h264"),
+        "libsvtav1" | "libaom-av1" | "librav1e" => Some("av1"),
+        e if e.starts_with("hevc_") => Some("hevc"),
+        e if e.starts_with("h264_") => Some("h264"),
+        e if e.starts_with("av1_") => Some("av1"),
+        _ => None,
+    }
+}
+
 /// Human-readable codec family name for log messages.
 pub fn display_codec_family(family: &str) -> &'static str {
     match family {
@@ -533,6 +552,7 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
                 name: enc_name.to_string(),
                 codec_family: family.to_string(),
                 is_hardware: false,
+                pads_sizes: false,
             });
             continue;
         }
@@ -549,13 +569,15 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
     // encoding sessions (e.g. AMD AMF), causing all candidates to be
     // rejected even though they work individually.
     for candidate in &hw_candidates {
-        let ok = test_encode(candidate.name).await;
+        let ok = test_encode(candidate.name, "256x256").await.is_some();
         if ok {
+            let pads_sizes = candidate.name == "av1_vaapi" && pads_sizes(candidate.name).await;
             sink.log(&format!("[detect] {} (HW) - works", candidate.name));
             video_encoders.push(EncoderInfo {
                 name: candidate.name.to_string(),
                 codec_family: candidate.family.to_string(),
                 is_hardware: true,
+                pads_sizes,
             });
         } else {
             sink.log(&format!(
@@ -608,9 +630,18 @@ pub(crate) async fn output_with_timeout(
         .ok()
 }
 
-/// Test a hardware encoder by encoding a single black frame to a temp file.
-/// Returns true if the encoder produced output successfully.
-async fn test_encode(encoder_name: &str) -> bool {
+/// Whether `encoder_name` pads a picture whose sides are not multiples of 64
+/// and 16. A test that cannot be read counts as padding.
+async fn pads_sizes(encoder_name: &str) -> bool {
+    let Some(file) = test_encode(encoder_name, "1366x766").await else {
+        return true;
+    };
+    crate::completeness::decoded_size(file.path()).await != Some((1366, 766))
+}
+
+/// Test a hardware encoder by encoding a single black frame of `size` to a
+/// temp file. `None` if the encoder did not produce it.
+async fn test_encode(encoder_name: &str, size: &str) -> Option<tempfile::NamedTempFile> {
     // Use a temp file - some hardware encoders fail with -f null.
     // NamedTempFile auto-deletes on drop.
     let tmp_file = match tempfile::Builder::new()
@@ -619,7 +650,7 @@ async fn test_encode(encoder_name: &str) -> bool {
         .tempfile()
     {
         Ok(f) => f,
-        Err(_) => return false,
+        Err(_) => return None,
     };
     let tmp_str = tmp_file.path().to_string_lossy().to_string();
 
@@ -633,7 +664,7 @@ async fn test_encode(encoder_name: &str) -> bool {
         if let Some(render_node) = find_dri_render_node() {
             args.extend(["-vaapi_device".into(), render_node]);
         } else {
-            return false;
+            return None;
         }
     }
     #[cfg(target_os = "linux")]
@@ -648,7 +679,7 @@ async fn test_encode(encoder_name: &str) -> bool {
                 render_node,
             ]);
         } else {
-            return false;
+            return None;
         }
     }
 
@@ -659,7 +690,7 @@ async fn test_encode(encoder_name: &str) -> bool {
         "-f".into(),
         "lavfi".into(),
         "-i".into(),
-        "color=black:s=256x256:d=0.04:r=25".into(),
+        format!("color=black:s={size}:d=0.04:r=25"),
         "-frames:v".into(),
         "1".into(),
     ]);
@@ -688,14 +719,14 @@ async fn test_encode(encoder_name: &str) -> bool {
         .stderr(std::process::Stdio::piped())
         .spawn();
 
-    match result {
+    let done = match result {
         Ok(child) => child
             .wait_with_output()
             .await
-            .map(|o| o.status.success())
-            .unwrap_or(false),
+            .is_ok_and(|o| o.status.success()),
         Err(_) => false,
-    }
+    };
+    done.then_some(tmp_file)
 }
 
 #[cfg(target_os = "linux")]
@@ -731,6 +762,7 @@ fn ensure_fallback(encoders: &mut Vec<EncoderInfo>, name: &str, family: &str) {
             name: name.to_string(),
             codec_family: family.to_string(),
             is_hardware: false,
+            pads_sizes: false,
         });
     }
 }
@@ -742,16 +774,19 @@ fn fallback_encoders() -> (Vec<EncoderInfo>, Vec<String>) {
                 name: "libx265".into(),
                 codec_family: "hevc".into(),
                 is_hardware: false,
+                pads_sizes: false,
             },
             EncoderInfo {
                 name: "libx264".into(),
                 codec_family: "h264".into(),
                 is_hardware: false,
+                pads_sizes: false,
             },
             EncoderInfo {
                 name: "libsvtav1".into(),
                 codec_family: "av1".into(),
                 is_hardware: false,
+                pads_sizes: false,
             },
         ],
         vec!["ac3".into()],
@@ -774,7 +809,11 @@ pub enum AudioStrategy {
 /// Resolved per-file encoding settings.
 #[derive(Debug, Clone)]
 pub struct ResolvedFileSettings {
+    /// The family the output's video is written in.
     pub codec_family: String,
+    /// The family the copy decision compares the source with. A forced encoder
+    /// does not change it: the CLI always forces one.
+    pub source_family: String,
     pub encoder_name: String,
     pub container_ext: String,
     pub audio_strategy: AudioStrategy,
@@ -817,26 +856,47 @@ pub fn resolve_container(
 }
 
 /// Resolve the final output container extension for a file, applying the exact
-/// rules `encode_single_file` uses: Dolby Vision Tier 1 and compatibility mode
-/// both force MP4, otherwise the container is derived from the configured
-/// setting / source extension. Centralised so the encode path and every
+/// rules `encode_single_file` uses: a Dolby Vision Tier 1 re-encode and
+/// compatibility mode both force MP4, otherwise the container is derived from
+/// the configured setting / source extension. A stream copy keeps the
+/// configured container. Centralised so the encode path and every
 /// remote-staging back-copy path resolve the extension identically and cannot
 /// drift apart (the back-copy must look for the file the encode actually wrote).
 pub fn resolve_output_ext(
     source_path: &str,
-    dovi_profile: Option<u8>,
+    probe: &crate::probe::ProbeResult,
     settings: &BatchSettings,
     preserve_hdr: bool,
 ) -> &'static str {
     let caps = crate::dovi_tools::capabilities();
-    let is_dovi_tier1 = dovi_profile.is_some()
+    let is_dovi_tier1 = probe.dovi_profile.is_some()
         && caps.can_process_dovi
         && caps.can_package_dovi_mp4
         && preserve_hdr;
-    if is_dovi_tier1 || settings.compatibility_mode {
+    let encodes_dovi = is_dovi_tier1 && !copies_video(probe, settings);
+    if encodes_dovi || settings.compatibility_mode {
         return "mp4";
     }
     resolve_container(source_path, &settings.output_container, false)
+}
+
+/// Whether the video of a Dolby Vision file is stream-copied when its HDR is
+/// kept. The RPU pipeline writes HEVC, so that is what it is judged as.
+fn copies_video(probe: &crate::probe::ProbeResult, settings: &BatchSettings) -> bool {
+    let decision = decide_encode_strategy(
+        probe.video_bitrate_mbps,
+        settings.threshold,
+        &probe.video_codec,
+        "hevc",
+        &RateControlParams {
+            mode: &settings.rate_control_mode,
+            qp_i: settings.qp_i,
+            qp_p: settings.qp_p,
+            crf_val: settings.crf_val,
+        },
+        settings.peak_multiplier,
+    );
+    matches!(decision, EncodeDecision::Copy)
 }
 
 /// Determine codec, encoder, container, and audio strategy for a single file
@@ -883,6 +943,11 @@ pub fn resolve_file_settings(
         forced => forced.to_string(),
     };
 
+    // A forced encoder decides the codec, and so the MP4 tag: ffmpeg 6.1
+    // never exits when `hvc1` is asked of AV1, and fails when asked of H.264.
+    let source_family = codec_family;
+    let codec_family = encoder_family(&encoder_name).unwrap_or(codec_family);
+
     // 3. Container - use the shared resolver
     let container_ext = if settings.compatibility_mode {
         "mp4".to_string()
@@ -910,6 +975,7 @@ pub fn resolve_file_settings(
 
     ResolvedFileSettings {
         codec_family: codec_family.to_string(),
+        source_family: source_family.to_string(),
         encoder_name,
         container_ext,
         audio_strategy,
@@ -1061,8 +1127,8 @@ impl OutputRange {
 }
 
 /// In replace mode, and with delete source, a re-encode that loses Dolby
-/// Vision or HDR10+ keeps the original. Say so on the pre-flight rows, and add
-/// the rows SDR output would otherwise not get.
+/// Vision or HDR10+, or depth beyond 10 bits, keeps the original. Say so on
+/// the pre-flight rows, and add the rows that would otherwise be missing.
 pub fn mark_kept_originals(
     warnings: &mut Vec<PreflightWarning>,
     queue: &[QueueItem],
@@ -1098,6 +1164,29 @@ pub fn mark_kept_originals(
                     });
                 }
             }
+        }
+    }
+    // Outputs hold at most 10 bits, and pictures 8. Compatibility mode writes
+    // 8 by choice and replaces.
+    for item in queue {
+        if out.compat || item.status != QueueItemStatus::Pending {
+            continue;
+        }
+        let depth = crate::probe::bit_depth(&item.probe.pix_fmt);
+        let codec = item.probe.video_codec.as_str();
+        let written = if matches!(codec, "gif" | "apng" | "mjpeg" | "webp") {
+            8
+        } else {
+            10
+        };
+        if depth > written {
+            warnings.push(PreflightWarning {
+                file_name: item.file_name.clone(),
+                source_type: format!("{depth}-bit video"),
+                best_possible: format!("{depth}-bit output"),
+                actual_outcome: format!("{written}-bit output"),
+                missing_tool: None,
+            });
         }
     }
     for w in warnings {
@@ -1360,6 +1449,35 @@ fn refuse_replace(
     sink.queue_item_updated(idx, "NotConverted");
 }
 
+/// Leave a Dolby Vision file as it is because a copy of it would not do.
+fn refuse_copy(
+    idx: usize,
+    queue: &mut [QueueItem],
+    why: &str,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) {
+    let msg = format!(
+        "  WARNING: {}: Not converted, original kept: {why}",
+        queue[idx].file_name
+    );
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::NotConverted;
+    sink.queue_item_updated(idx, "NotConverted");
+}
+
+/// Matroska refuses the `dvh1` and `dvhe` tags a Dolby Vision stream copied
+/// from MP4 brings with it, and stores no tag itself.
+fn mkv_dovi_tag_args(ext: &str, dovi_hevc_copy: bool) -> Vec<String> {
+    if dovi_hevc_copy && ext == "mkv" {
+        vec!["-tag:v".into(), "hvc1".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Result of encoding a single file, returned by `encode_single_file`.
 /// The caller accumulates counters and decides whether to break the outer loop.
 enum EncodeFileResult {
@@ -1466,15 +1584,14 @@ async fn handle_post_encode(
             // logic (size check, replace rename) works unchanged.
             let dv_staging = temp_output_file.with_extension("histv-dv.mp4");
 
-            match dovi_pipeline::inject_and_package(
+            let step = dovi_pipeline::inject_and_package(
                 temp_output_file,
                 temp_output_file, // audio source: use encoded audio, not original
                 &dv_staging,
                 rpus,
                 sink,
-            )
-            .await
-            {
+            );
+            match crate::suspend::scope(batch_control, step).await {
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
@@ -1508,14 +1625,13 @@ async fn handle_post_encode(
         if temp_output_file.exists() {
             let injected_output = temp_output_file.with_extension(format!("hdr10p.{}", ext));
 
-            match hdr10plus_pipeline::inject_hdr10plus(
+            let step = hdr10plus_pipeline::inject_hdr10plus(
                 temp_output_file,
                 &injected_output,
                 meta,
                 sink,
-            )
-            .await
-            {
+            );
+            match crate::suspend::scope(batch_control, step).await {
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
@@ -1552,6 +1668,14 @@ async fn handle_post_encode(
                 }
             }
         }
+    }
+
+    // A cancel during either step leaves no output, and is not a lost feature.
+    if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
+        let _ = std::fs::remove_file(temp_output_file);
+        queue[idx].status = QueueItemStatus::Cancelled;
+        sink.queue_item_updated(idx, "Cancelled");
+        return false;
     }
 
     // Replace mode never swaps a source for an output that lacks its
@@ -1597,6 +1721,22 @@ async fn handle_post_encode(
             && !is_copy
             && keeps_source_video
         {
+            // The MP4 was for the encode. A copy of a Dolby Vision file goes
+            // in the container asked for, or the file is left as it is.
+            if queue[idx].probe.dovi_profile.is_some()
+                && ext != resolve_container(item_full_path, &settings.output_container, false)
+            {
+                let _ = std::fs::remove_file(temp_output_file);
+                refuse_copy(
+                    idx,
+                    queue,
+                    "the encode was larger than the source, and only an encode needs MP4 for Dolby Vision",
+                    log_writer,
+                    write_log,
+                    sink,
+                );
+                return false;
+            }
             sink.log(&format!(
                 "  WARNING: Output ({:.1}MB) larger than source ({:.1}MB) - remuxing source instead",
                 dst_size as f64 / 1_000_000.0, src_size as f64 / 1_000_000.0,
@@ -1626,8 +1766,8 @@ async fn handle_post_encode(
             remux_args.extend(audio_map);
 
             if ext == "mp4" {
-                // MP4: convert text subs to mov_text; ffmpeg silently
-                // skips bitmap subs (PGS, DVB) that can't be converted.
+                // MP4: convert text subs to mov_text. Picture subtitles are
+                // left out below.
                 remux_args.extend([
                     "-map".into(),
                     "0:s?".into(),
@@ -1644,6 +1784,10 @@ async fn handle_post_encode(
                     "copy".into(),
                     "-c:s".into(),
                     "copy".into(),
+                    // Keep the flags as in the source; ffmpeg would mark the
+                    // first subtitle track "default" when none is.
+                    "-disposition:s:0".into(),
+                    "+0".into(),
                     // Attached files, such as the fonts subtitles use.
                     "-map".into(),
                     "0:t?".into(),
@@ -1656,7 +1800,22 @@ async fn handle_post_encode(
                 // Keep the source's DV configuration record (movenc drops it otherwise).
                 remux_args.extend(["-strict".into(), "unofficial".into()]);
             }
+            remux_args.extend(mkv_dovi_tag_args(
+                ext,
+                queue[idx].probe.dovi_profile.is_some() && queue[idx].probe.video_codec == "hevc",
+            ));
+            remux_args.extend(tag_args(item_full_path, ext).await);
             remux_args.push(output_str.into());
+            if ext == "mp4" {
+                if let Ok(pictures) = crate::subtitles::picture_tracks(
+                    std::path::Path::new(item_full_path),
+                    batch_control,
+                )
+                .await
+                {
+                    crate::subtitles::leave_out(&mut remux_args, &pictures);
+                }
+            }
 
             let remux_refs: Vec<&str> = remux_args.iter().map(|s| s.as_str()).collect();
             let remux_output = ffbin::ffmpeg_command()
@@ -1665,9 +1824,17 @@ async fn handle_post_encode(
                 .stderr(std::process::Stdio::piped())
                 .spawn();
             let remux_status = match remux_output {
-                Ok(child) => crate::suspend::wait_with_output(child, batch_control)
-                    .await
-                    .ok(),
+                Ok(child) => {
+                    match crate::suspend::output_unless_cancelled(child, batch_control).await {
+                        Some(output) => output.ok(),
+                        None => {
+                            let _ = std::fs::remove_file(temp_output_file);
+                            queue[idx].status = QueueItemStatus::Cancelled;
+                            sink.queue_item_updated(idx, "Cancelled");
+                            return false;
+                        }
+                    }
+                }
                 Err(_) => None,
             };
 
@@ -1738,6 +1905,38 @@ async fn handle_post_encode(
                 write_log(log_writer, &msg);
             }
         }
+        // Before the default flags, which an MP4Box pass would set again.
+        let forced_lost = if is_image_source || queue[idx].probe.subtitle_stream_count == 0 {
+            None
+        } else {
+            crate::subtitles::keep_forced(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            .err()
+        };
+        if let Some(why) = &forced_lost {
+            let msg = format!("  WARNING: {why}");
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+        }
+        // ffmpeg marks the first subtitle track of an MP4 as default when
+        // none is. Undone last, as any later pass would set it again.
+        if ext == "mp4" && !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+            if let Err(e) = crate::subtitles::keep_defaults(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not clear the default subtitle flag: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
         let dst_size = std::fs::metadata(temp_output_file)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -1755,6 +1954,19 @@ async fn handle_post_encode(
                 let _ = std::fs::remove_file(temp_output_file);
                 queue[idx].status = QueueItemStatus::Failed;
                 sink.queue_item_updated(idx, "Failed");
+                return false;
+            }
+        }
+
+        if let Some(profile) = queue[idx].probe.dovi_profile.filter(|_| copied) {
+            let record = (Some(profile), queue[idx].probe.dovi_bl_compat_id);
+            if crate::probe::dovi_record_of(temp_output_file).await != record {
+                let _ = std::fs::remove_file(temp_output_file);
+                let why = format!(
+                    "the copy would lose its Dolby Vision record, which this ffmpeg did not write into {}",
+                    ext.to_uppercase()
+                );
+                refuse_copy(idx, queue, &why, log_writer, write_log, sink);
                 return false;
             }
         }
@@ -1801,15 +2013,16 @@ async fn handle_post_encode(
         }
 
         // The last step before the source can be removed or written over.
-        let removes_source =
-            is_replace_mode || (settings.delete_source && loss.is_empty() && !input_staged);
+        let delete_source = settings.delete_source && batch_control.delete_source_allowed();
+        let removes_source = is_replace_mode || (delete_source && loss.is_empty() && !input_staged);
         let incomplete = if removes_source {
             let msg = format!("  Checking the output against {}", queue[idx].file_name);
-            sink.batch_status(msg.trim_start());
             sink.log(&msg);
             let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
             if input_staged && size(source_path) != size(item_full_path) {
                 Some("the staged copy and the original differ in size".to_string())
+            } else if let Some(why) = forced_lost {
+                Some(why)
             } else {
                 crate::completeness::verify(
                     &crate::completeness::Check {
@@ -1818,6 +2031,7 @@ async fn handle_post_encode(
                         threads: settings.threads,
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
+                        duration_secs: item_duration_secs,
                         webp: webp
                             .as_ref()
                             .map(|damaged| crate::completeness::WebpDecode {
@@ -1959,16 +2173,23 @@ async fn handle_post_encode(
             write_log(log_writer, &msg);
         } else if settings.delete_source && loss.is_empty() && !input_staged && output_file.exists()
         {
-            // Normal delete-source mode
-            match std::fs::remove_file(item_full_path) {
-                Ok(_) => {
-                    sink.log("  Source file deleted");
-                    write_log(log_writer, "  Source deleted");
-                }
-                Err(e) => {
-                    let warn = format!("  WARNING: Could not delete source: {e}");
-                    sink.log(&warn);
-                    write_log(log_writer, &warn);
+            // Normal delete-source mode. The box is read again: the check
+            // above takes a while. Without the check, nothing is deleted.
+            if !(delete_source && batch_control.delete_source_allowed()) {
+                let msg = "  Source kept: Delete source was unticked";
+                sink.log(msg);
+                write_log(log_writer, msg);
+            } else {
+                match std::fs::remove_file(item_full_path) {
+                    Ok(_) => {
+                        sink.log("  Source file deleted");
+                        write_log(log_writer, "  Source deleted");
+                    }
+                    Err(e) => {
+                        let warn = format!("  WARNING: Could not delete source: {e}");
+                        sink.log(&warn);
+                        write_log(log_writer, &warn);
+                    }
                 }
             }
         }
@@ -2010,7 +2231,7 @@ fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::Pa
         .unwrap_or_else(|| std::path::Path::new("."));
     let ext = resolve_output_ext(
         &item.full_path,
-        item.probe.dovi_profile,
+        &item.probe,
         settings,
         settings.pix_fmt == "p010le",
     );
@@ -2151,6 +2372,9 @@ async fn encode_single_file(
     // HEVC bitstreams. If the source has an H.264 base layer (DV Profile 8
     // with HDR10 compat), force the codec family to HEVC and re-resolve the
     // encoder name.
+    if is_dovi_tier1 {
+        resolved.source_family = "hevc".to_string();
+    }
     if is_dovi_tier1 && resolved.codec_family != "hevc" {
         resolved.codec_family = "hevc".to_string();
         resolved.encoder_name = detected_encoders
@@ -2184,6 +2408,30 @@ async fn encode_single_file(
             resolved.encoder_name = sw;
         }
     }
+    let item_pix_fmt = queue[idx].probe.pix_fmt.clone();
+    // More than 8 bits per sample is kept, except in compatibility mode.
+    let keeps_depth = !settings.compatibility_mode
+        && !is_image_source
+        && crate::probe::is_high_bit_depth(&item_pix_fmt);
+    if keeps_depth && resolved.encoder_name.starts_with("h264_") {
+        sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
+        resolved.encoder_name = software_fallback("h264").to_string();
+    }
+    // AMD's AV1 encoder codes only some sizes exactly. One that was forced
+    // without passing detection is assumed to be such a one.
+    if resolved.encoder_name == "av1_vaapi" {
+        let pads = detected_encoders
+            .iter()
+            .find(|e| e.name == "av1_vaapi")
+            .is_none_or(|e| e.pads_sizes);
+        let (w, h) = shown_size(&queue[idx].probe);
+        if pads && !(w.is_multiple_of(64) && h.is_multiple_of(16)) {
+            sink.log(&format!(
+                "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
+            ));
+            resolved.encoder_name = software_fallback("av1").to_string();
+        }
+    }
     // Per-file pixel format and optional tonemap filter (#1, #2).
     // Compatibility mode forces SDR output — H.264 "compat" targets devices
     // that don't support 10-bit/HDR, so tonemap regardless of preserve_hdr.
@@ -2198,9 +2446,15 @@ async fn encode_single_file(
         ("p010le", None)
     } else if item_is_hdr && (!preserve_hdr || force_sdr) {
         // HDR source → SDR: tonemap via zscale + Hable curve
-        ("yuv420p", Some(TONEMAP_HABLE))
+        if keeps_depth {
+            ("p010le", Some(TONEMAP_HABLE_10BIT))
+        } else {
+            ("yuv420p", Some(TONEMAP_HABLE))
+        }
     } else if item_is_hdr {
         // HDR source, preserve HDR
+        ("p010le", None)
+    } else if keeps_depth {
         ("p010le", None)
     } else {
         // SDR source
@@ -2216,11 +2470,9 @@ async fn encode_single_file(
     let is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
     #[cfg(not(feature = "dovi"))]
     let vaapi_refused = false;
-    // Override container for DV Tier 1. DV requires MP4 container for
-    // proper signaling. For copies this is typically a no-op (DV sources
-    // are already MP4). For re-encodes, MP4Box will set the DV flags.
+    // A DV Tier 1 re-encode goes in MP4, where MP4Box sets the DV flags.
     let file_ext =
-        resolve_output_ext(&item_full_path, item_dovi_profile, settings, preserve_hdr).to_string();
+        resolve_output_ext(&item_full_path, &queue[idx].probe, settings, preserve_hdr).to_string();
     if is_dovi_tier1 && file_ext != resolved.container_ext {
         sink.log("  Dolby Vision requires MP4 container - output set to MP4 for this file");
     }
@@ -2398,7 +2650,7 @@ async fn encode_single_file(
         item_video_bitrate_mbps,
         settings.threshold,
         &item_video_codec,
-        target_codec,
+        &resolved.source_family,
         &RateControlParams {
             mode: &settings.rate_control_mode,
             qp_i: settings.qp_i,
@@ -2486,14 +2738,13 @@ async fn encode_single_file(
             "  Dolby Vision Profile {} detected - extracting RPU data for preservation",
             profile,
         ));
-        match dovi_pipeline::extract_rpus(
+        let step = dovi_pipeline::extract_rpus(
             std::path::Path::new(&item_full_path),
             profile,
             item_dovi_bl_compat_id,
             sink,
-        )
-        .await
-        {
+        );
+        match crate::suspend::scope(batch_control, step).await {
             Ok(rpus) => {
                 if rpus.incomplete {
                     loss.dovi("Dolby Vision RPU extraction incomplete (DV lines in the log)");
@@ -2518,9 +2769,9 @@ async fn encode_single_file(
     #[cfg(feature = "dovi")]
     let extracted_hdr10plus = if is_hdr10plus_tier2 && !is_copy {
         sink.log("  HDR10+ detected - extracting dynamic metadata for preservation");
-        match hdr10plus_pipeline::extract_hdr10plus(std::path::Path::new(&item_full_path), sink)
-            .await
-        {
+        let step =
+            hdr10plus_pipeline::extract_hdr10plus(std::path::Path::new(&item_full_path), sink);
+        match crate::suspend::scope(batch_control, step).await {
             Ok(meta) => {
                 if meta.encode_failures > 0 || meta.order_unverified {
                     loss.hdr10plus("HDR10+ extraction incomplete (HDR10+ lines in the log)");
@@ -2541,6 +2792,16 @@ async fn encode_single_file(
     };
     #[cfg(not(feature = "dovi"))]
     let extracted_hdr10plus: Option<()> = None;
+
+    if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
+        queue[idx].status = QueueItemStatus::Cancelled;
+        sink.queue_item_updated(idx, "Cancelled");
+        return if batch_control.should_cancel_all() {
+            EncodeFileResult::CancelledAll
+        } else {
+            EncodeFileResult::CancelledCurrent
+        };
+    }
 
     // Nothing would be replaced, so do not spend the encode.
     if is_replace_mode && !loss.is_empty() {
@@ -2566,6 +2827,10 @@ async fn encode_single_file(
             // Keep the source's DV configuration record (movenc drops it otherwise).
             copy_args.extend(["-strict".into(), "unofficial".into()]);
         }
+        copy_args.extend(mkv_dovi_tag_args(
+            ext,
+            item_dovi_profile.is_some() && item_video_codec == "hevc",
+        ));
         copy_args
     } else {
         vec!["-c:v".into(), file_encoder.to_string()]
@@ -2841,7 +3106,10 @@ async fn encode_single_file(
         let bsf_has_size = vaapi_hevc && hevc_metadata_has_size().await;
         // Frames decoded on the device cannot be padded, and ffmpeg neither
         // turns them nor keeps the display matrix for them.
-        let software_decode = (vaapi_hevc && !bsf_has_size) || !orientation.is_upright();
+        // A source VAAPI cannot decode is decoded in software and uploaded.
+        let software_decode = (vaapi_hevc && !bsf_has_size)
+            || !orientation.is_upright()
+            || !vaapi_decodes(&item_video_codec, &item_pix_fmt);
         let uses_vaapi_hwaccel_decode = is_vaapi_encoder(file_encoder)
             && file_pix_fmt == "p010le"
             && tonemap_filter.is_none()
@@ -2886,6 +3154,30 @@ async fn encode_single_file(
             None
         };
 
+        // MP4 holds no picture subtitles, and ffmpeg fails on them. The
+        // completeness check keeps an original whose output lacks them.
+        let picture_subtitles = if ext == "mp4" && !is_image_source {
+            crate::subtitles::picture_tracks(std::path::Path::new(&item_full_path), batch_control)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if !picture_subtitles.is_empty() {
+            let msg = format!(
+                "  WARNING: MP4 cannot hold picture subtitles: {} left out of the output",
+                picture_subtitles.len()
+            );
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+        }
+
+        let tag_args = if is_image_source {
+            Vec::new()
+        } else {
+            tag_args(&item_full_path, ext).await
+        };
+
         let mut ffmpeg_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
             input_path: &item_full_path,
             output_path: &output_str,
@@ -2912,6 +3204,8 @@ async fn encode_single_file(
                 *hvc1 = tag.to_string();
             }
         }
+        crate::subtitles::leave_out(&mut ffmpeg_args, &picture_subtitles);
+        insert_before_output(&mut ffmpeg_args, &tag_args);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
         sink.batch_command(&cmd_line);
@@ -2936,8 +3230,6 @@ async fn encode_single_file(
             && is_crf_decision
             && precision_needs_two_pass_with_ram(cached_ram_gb);
         let use_two_pass = precision_two_pass;
-
-        let proc_start = std::time::Instant::now();
 
         if use_two_pass {
             // ── Two-pass VBR (software encoders only) (#5) ──
@@ -3096,10 +3388,9 @@ async fn encode_single_file(
             }
         }
 
-        let proc_duration = proc_start.elapsed();
-        // Encoder failure fallback (#6 - use run_ffmpeg_with_progress)
+        // Encoder failure fallback (#6 - use run_ffmpeg_with_progress),
+        // however far into the file the failure comes.
         if exit_code != 0
-            && proc_duration.as_secs() < 30
             && !matches!(decision, EncodeDecision::Copy)
             && *file_encoder != sw_fallback
             && (!batch_control.hw_fallback_offered() || *fallback_accepted)
@@ -3157,7 +3448,7 @@ async fn encode_single_file(
 
                 // Reuse audio args from the primary encode - inputs haven't changed
                 let sw_ref: Vec<&str> = sw_video_args.iter().map(|s| s.as_str()).collect();
-                let sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                let mut sw_args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
                     input_path: &item_full_path,
                     output_path: &output_str,
                     video_args: &sw_ref,
@@ -3172,6 +3463,8 @@ async fn encode_single_file(
                     vaapi_size_fix: None,
                     software_decode: false,
                 });
+                crate::subtitles::leave_out(&mut sw_args, &picture_subtitles);
+                insert_before_output(&mut sw_args, &tag_args);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
                 sink.batch_command(&sw_cmd);
@@ -3937,7 +4230,9 @@ async fn run_encode_loop_impl(
 
     // Post-command
     if let Some(ref cmd) = settings.post_command {
-        if !cmd.is_empty() {
+        if was_cancelled || batch_control.should_cancel_all() {
+            sink.log("Post-command not run: the batch was cancelled");
+        } else if !cmd.is_empty() {
             sink.log(&format!("Running post-command: {}", cmd));
             #[cfg(unix)]
             {
@@ -4038,6 +4333,15 @@ struct FfmpegRunContext<'a> {
     batch_control: &'a dyn BatchControl,
 }
 
+/// How long an encode may show no progress before it is taken to be stuck.
+/// `HISTV_STALL_SECS` shortens it for tests.
+fn stall_limit() -> std::time::Duration {
+    let secs = std::env::var("HISTV_STALL_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok());
+    std::time::Duration::from_secs(secs.unwrap_or(600))
+}
+
 /// Spawn ffmpeg with the given args, stream stderr for progress, handle
 /// pause/cancel, and return the result. Extracted to avoid duplicating the
 /// poll loop for two-pass encoding and software fallback.
@@ -4095,11 +4399,35 @@ async fn run_ffmpeg_with_progress(
 
     // Poll for cancellation/pause while waiting for ffmpeg, and emit progress
     let mut last_progress_emit = std::time::Instant::now() - std::time::Duration::from_millis(500);
+    // A deadlocked ffmpeg can go on reporting the same position, so progress
+    // is the position, the frame count or the output file changing.
+    let stall = stall_limit();
+    let output = args.last().map(std::path::Path::new);
+    let written = || {
+        output
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let mut mark = (0.0, 0, written());
+    let mut idle = crate::stall::Stall::new(stall, std::time::Instant::now());
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {}
             Err(_) => break,
+        }
+        let now_mark = (progress.secs(), progress.frames(), written());
+        if now_mark != mark {
+            mark = now_mark;
+            idle.reset(std::time::Instant::now());
+        } else if idle.is_stuck(std::time::Instant::now(), || crate::stall::work(&child)) {
+            // SIGKILL: a stuck ffmpeg ignores "q" and SIGTERM.
+            let _ = child.kill().await;
+            ctx.sink.log(&format!(
+                "  ERROR: ffmpeg made no progress for {} seconds and was stopped",
+                stall.as_secs()
+            ));
+            break;
         }
         if ctx.batch_control.should_cancel_current() || ctx.batch_control.should_cancel_all() {
             if let Some(mut stdin) = child.stdin.take() {
@@ -4115,7 +4443,10 @@ async fn run_ffmpeg_with_progress(
             break;
         }
 
-        crate::suspend::while_paused(child.id(), ctx.batch_control).await;
+        // Time spent paused is not a stall.
+        if crate::suspend::while_paused(child.id(), ctx.batch_control).await {
+            idle.reset(std::time::Instant::now());
+        }
 
         if file_duration > 0.0 {
             let now = std::time::Instant::now();
@@ -4404,6 +4735,21 @@ pub async fn probe_crf_viability(
     }
 }
 
+/// The arguments that carry the tags of `source` into an output of `ext`. A
+/// source whose tags cannot be read gets none, and the completeness check
+/// reads it again.
+async fn tag_args(source: &str, ext: &str) -> Vec<String> {
+    crate::tags::read(std::path::Path::new(source))
+        .await
+        .map(|tags| crate::tags::carry_args(&tags, ext == "mp4"))
+        .unwrap_or_default()
+}
+
+fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
+    let at = args.len().saturating_sub(1);
+    args.splice(at..at, more.iter().cloned());
+}
+
 /// Component parts for assembling an ffmpeg command line.
 struct FfmpegAssemblyParts<'a> {
     input_path: &'a str,
@@ -4438,6 +4784,13 @@ struct ColourMetadata {
     trc: &'static str,
     matrix: &'static str,
     range: &'static str,
+}
+
+/// Whether VAAPI can be trusted to decode a source on the device, for a 10-bit
+/// encode. An unknown format is left to the device.
+fn vaapi_decodes(codec: &str, pix_fmt: &str) -> bool {
+    !crate::probe::is_high_bit_depth(pix_fmt)
+        || (matches!(codec, "hevc" | "vp9" | "av1") && pix_fmt == "yuv420p10le")
 }
 
 /// Assemble the full ffmpeg argument list from its component parts.
@@ -4492,8 +4845,7 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                 // When a tonemap filter is present, frames must come back
                 // to CPU for the tonemap. In that case hwaccel decode
                 // can't keep frames on GPU, so use hwupload after the
-                // tonemap filter (but only for 8-bit; 10-bit VAAPI encode
-                // with a tonemap is unreliable - fall back to software).
+                // tonemap filter, in the output's bit depth.
                 if parts.pix_fmt == "p010le"
                     && parts.tonemap_filter.is_none()
                     && !parts.software_decode
@@ -4515,13 +4867,11 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                     hw_upload_filter = Some("scale_vaapi=format=p010".into());
                 } else {
                     hw_device_init = vec!["-vaapi_device".into(), render_node];
-                    hw_upload_filter = Some(
-                        if parts.pix_fmt == "p010le" && parts.tonemap_filter.is_none() {
-                            "format=p010,hwupload".into()
-                        } else {
-                            "format=nv12,hwupload".into()
-                        },
-                    );
+                    hw_upload_filter = Some(if parts.pix_fmt == "p010le" {
+                        "format=p010,hwupload".into()
+                    } else {
+                        "format=nv12,hwupload".into()
+                    });
                     // The size-fix pad runs on software frames, before the upload.
                     if let Some(pad) = parts.vaapi_size_fix.and_then(|f| f.pad.as_deref()) {
                         hw_upload_filter = hw_upload_filter.map(|upload| format!("{pad},{upload}"));
@@ -4639,8 +4989,8 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
         args.extend_from_slice(parts.audio_codec_args);
         // Subtitle handling: MP4 only supports mov_text (timed text).
         // Using `-c:s mov_text` converts text-based subs (SRT, ASS) and
-        // causes ffmpeg to silently skip bitmap subs (PGS, DVB) that
-        // cannot be converted. MKV supports all subtitle codecs as-is.
+        // fails on picture subs (PGS, DVB), which the encode loop leaves
+        // out. MKV supports all subtitle codecs as-is.
         if parts.output_path.ends_with(".mp4") {
             args.extend(vec![
                 "-map".into(),
@@ -4654,8 +5004,11 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
                 "0:s?".into(),
                 "-c:s".into(),
                 "copy".into(),
+                // Keep every subtitle track's flags as in the source. Any
+                // -disposition option stops ffmpeg marking the first track
+                // "default" when none is, and "+0" changes no flag.
                 "-disposition:s:0".into(),
-                "default".into(),
+                "+0".into(),
                 // Attached files, such as the fonts subtitles use.
                 "-map".into(),
                 "0:t?".into(),
@@ -4673,8 +5026,12 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
         // hardware decoders refuse or fallback from: Apple (macOS/iOS/Safari),
         // Android/MediaCodec, NVIDIA Shield, and Chrome on Windows via DXVA.
         // hvc1 is de facto standard for universal hardware compatibility.
-        // Only apply when the codec is actually HEVC to avoid tag mismatches.
-        if parts.codec_family == "hevc" {
+        // Only for HEVC: ffmpeg 6.1 never exits when AV1 is given this tag, so
+        // the encoder that runs decides too, whatever family was asked for.
+        let writes_hevc = parts.video_args.windows(2).any(|a| {
+            a[0] == "-c:v" && (matches!(a[1], "copy" | "libx265") || a[1].starts_with("hevc_"))
+        });
+        if parts.codec_family == "hevc" && writes_hevc {
             args.extend(vec!["-tag:v".into(), "hvc1".into()]);
         }
     }
@@ -4950,6 +5307,31 @@ pub async fn run_custom_command(command: &str, sink: &dyn EventSink, cancel: &to
     }
 }
 
+/// The app's post-batch commands, so that they can be cancelled or stopped.
+#[derive(Default)]
+pub struct PostCommand {
+    cancel: tokio::sync::Notify,
+    /// Read-held by each running command.
+    running: tokio::sync::RwLock<()>,
+}
+
+impl PostCommand {
+    pub async fn run(&self, command: &str, sink: &dyn EventSink) {
+        let _running = self.running.read().await;
+        run_custom_command(command, sink, &self.cancel).await;
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.notify_waiters();
+    }
+
+    /// Cancel, and return once the commands are dead, as when the app closes.
+    pub async fn stop(&self) {
+        self.cancel();
+        drop(self.running.write().await);
+    }
+}
+
 /// Kill the process `pid` and everything it started.
 async fn kill_tree(pid: Option<u32>) {
     let Some(pid) = pid else { return };
@@ -5145,6 +5527,13 @@ pub fn cleanup_stderr_logs(
     }
 }
 
+/// The count on an ffmpeg progress line, which pads it: `frame=  150 fps=`.
+fn frame_count(line: &[u8]) -> Option<u64> {
+    let at = line.windows(6).position(|w| w == b"frame=")?;
+    let value = std::str::from_utf8(&line[at + 6..]).ok()?;
+    value.split_whitespace().next()?.parse().ok()
+}
+
 /// Spawn a blocking thread that reads ffmpeg stderr, updates the
 /// progress counters, and appends all output to the shared batch log
 /// file. A separator header is written before the first byte so that
@@ -5216,19 +5605,8 @@ pub fn spawn_stderr_reader(
                                         }
                                     }
                                 }
-                                if let Some(pos) = line_buf.windows(6).position(|w| w == b"frame=")
-                                {
-                                    let start = pos + 6;
-                                    let end = line_buf[start..]
-                                        .iter()
-                                        .position(|&b| b == b' ' || b == b'\t')
-                                        .map(|p| start + p)
-                                        .unwrap_or(line_buf.len());
-                                    if let Ok(s) = std::str::from_utf8(&line_buf[start..end]) {
-                                        if let Ok(fc) = s.trim().parse::<u64>() {
-                                            frames.store(fc, std::sync::atomic::Ordering::Relaxed);
-                                        }
-                                    }
+                                if let Some(fc) = frame_count(&line_buf) {
+                                    frames.store(fc, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 line_buf.clear();
                             }
@@ -5405,6 +5783,50 @@ mod tests {
             warnings[0].actual_outcome,
             "SDR conversion, not replaced if re-encoded"
         );
+    }
+
+    #[test]
+    fn preflight_warns_of_originals_deeper_than_any_output() {
+        let item = |name: &str, codec: &str, pix_fmt: &str| {
+            let mut item = crate::test_helpers::make_queue_item(
+                name,
+                QueueItemStatus::Pending,
+                crate::test_helpers::synthetic_probe(codec, 10.0, 60.0, false),
+            );
+            item.probe.pix_fmt = pix_fmt.into();
+            item
+        };
+        let queue = vec![
+            item("a.mkv", "hevc", "yuv420p12le"),
+            item("b.mkv", "hevc", "yuv420p10le"),
+            item("c.png", "apng", "rgb48be"),
+        ];
+        let rows = |mode: &str, compat: bool| {
+            let mut settings = BatchRequest::deserialize(serde_json::json!({}))
+                .unwrap()
+                .into_batch_settings();
+            settings.output_mode = mode.into();
+            settings.delete_source = false;
+            let out = OutputRange {
+                compat,
+                preserve_hdr: true,
+            };
+            let mut warnings = Vec::new();
+            mark_kept_originals(&mut warnings, &queue, out, &settings);
+            warnings
+                .into_iter()
+                .map(|w| format!("{}: {} - {}", w.file_name, w.source_type, w.actual_outcome))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows("replace", false),
+            [
+                "a.mkv: 12-bit video - 10-bit output, not replaced if re-encoded",
+                "c.png: 16-bit video - 8-bit output, not replaced if re-encoded",
+            ]
+        );
+        assert!(rows("replace", true).is_empty());
+        assert!(rows("folder", false).is_empty());
     }
 
     #[cfg(feature = "dovi")]
@@ -6402,6 +6824,36 @@ mod tests {
         assert!(!args.contains(&"hvc1".to_string()));
         assert!(!args.contains(&"-movflags".to_string()));
         assert!(!args.contains(&"+faststart".to_string()));
+    }
+
+    #[test]
+    fn test_only_hevc_is_tagged_hvc1() {
+        for (encoder, tagged) in [
+            ("copy", true),
+            ("libx265", true),
+            ("hevc_nvenc", true),
+            ("libsvtav1", false),
+            ("libx264", false),
+            ("av1_vaapi", false),
+        ] {
+            let video = ["-c:v", encoder];
+            let args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+                input_path: "input.mkv",
+                output_path: "output.mp4",
+                video_args: &video,
+                pix_fmt: "yuv420p",
+                audio_map_args: &[],
+                audio_codec_args: &[],
+                is_image_source: false,
+                threads: 0,
+                tonemap_filter: None,
+                codec_family: "hevc",
+                colour_metadata: None,
+                vaapi_size_fix: None,
+                software_decode: true,
+            });
+            assert_eq!(args.contains(&"hvc1".to_string()), tagged, "{encoder}");
+        }
     }
 
     #[test]
@@ -7632,5 +8084,12 @@ mod tests {
             !args.iter().any(|a| a == "-bsf:v"),
             "software encode must not include VAAPI crop BSF"
         );
+    }
+
+    #[test]
+    fn a_padded_frame_count_is_read() {
+        assert_eq!(frame_count(b"frame=  150 fps= 25 q=28.0"), Some(150));
+        assert_eq!(frame_count(b"frame=123456 fps=25"), Some(123456));
+        assert_eq!(frame_count(b"size=  0KiB time=00:00:01.00"), None);
     }
 }

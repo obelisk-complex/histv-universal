@@ -7,6 +7,8 @@
 
 #![cfg(all(unix, feature = "dovi"))]
 
+mod common;
+
 use histv_lib::encoder::{run_encode_loop, BatchSettings};
 use histv_lib::events::{BatchControl, EventSink};
 use histv_lib::probe::ProbeResult;
@@ -233,6 +235,8 @@ fn codecs(video: &Path) -> Vec<String> {
     let mut codecs: Vec<String> = String::from_utf8_lossy(&out)
         .lines()
         .map(|l| l.trim_end_matches(',').to_string())
+        // 4.4 writes a blank line per side data section.
+        .filter(|l| !l.is_empty())
         .collect();
     codecs.sort();
     codecs
@@ -624,7 +628,7 @@ fn has_mp4box() -> bool {
     setup();
     let found = histv_lib::dovi_tools::capabilities().can_package_dovi_mp4;
     if !found {
-        eprintln!("skipped: MP4Box with Dolby Vision support not found");
+        common::skipped("MP4Box with Dolby Vision support not found");
     }
     found
 }

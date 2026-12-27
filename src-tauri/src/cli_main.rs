@@ -432,7 +432,7 @@ fn compute_decisions(
                 item.probe.video_bitrate_mbps,
                 args.bitrate,
                 &item.probe.video_codec,
-                &resolved.codec_family,
+                &resolved.source_family,
                 &rc,
                 args.peak_multiplier,
             );
@@ -890,10 +890,10 @@ fn run_batch(
 ) -> i32 {
     // ── Pre-batch setup ───────────────────────────────────────
 
-    // Create + probe output folder (only in "folder" mode). Shared helper (#4c)
-    // covers both create-if-missing and writable-probe; CLI translates the
-    // helper's human-readable error to an eprintln + exit(4).
-    if matches!(args.output_mode, cli::OutputMode::Folder) {
+    // Create the output folder (only in "folder" mode). One that exists is not
+    // probed here: a run whose outputs are all there only skips, and the
+    // encode loop reports any file it cannot write.
+    if matches!(args.output_mode, cli::OutputMode::Folder) && !args.output.is_dir() {
         if let Err(e) = histv_lib::encoder::validate_output_folder(&args.output) {
             eprintln!("ERROR: {e}");
             std::process::exit(4);
@@ -1115,9 +1115,20 @@ fn resolve_encoder(args: &cli::CliArgs, video_encoders: &[EncoderInfo]) -> Strin
         }
     };
 
-    video_encoders
-        .iter()
-        .find(|e| e.codec_family == target_family)
+    // Precision mode is software only.
+    if args.precision_mode {
+        return encoder::software_fallback(target_family).to_string();
+    }
+
+    // Hardware first: the list has the software encoders ahead of it.
+    let in_family = || {
+        video_encoders
+            .iter()
+            .filter(|e| e.codec_family == target_family)
+    };
+    in_family()
+        .find(|e| e.is_hardware)
+        .or_else(|| in_family().next())
         .map(|e| e.name.clone())
         .unwrap_or_else(|| encoder::software_fallback(target_family).to_string())
 }
@@ -1263,13 +1274,8 @@ fn hdr_type_label(item: &QueueItem) -> &'static str {
 
 /// Truncate a filename to fit a given width, adding "..." if needed.
 pub(crate) fn truncate_filename(name: &str, max_width: usize) -> String {
-    if name.len() <= max_width {
-        name.to_string()
-    } else if max_width > 3 {
-        format!("{}...", &name[..max_width - 3])
-    } else {
-        name[..max_width].to_string()
-    }
+    let tail = if max_width > 3 { "..." } else { "" };
+    console::truncate_str(name, max_width, tail).into_owned()
 }
 
 /// Source bitrate label for display columns.
@@ -1412,16 +1418,30 @@ mod tests {
                 name: "libx265".to_string(),
                 codec_family: "hevc".to_string(),
                 is_hardware: false,
+                pads_sizes: false,
             },
             EncoderInfo {
                 name: "libx264".to_string(),
                 codec_family: "h264".to_string(),
                 is_hardware: false,
+                pads_sizes: false,
             },
         ]
     }
 
     // ── truncate_filename ──────────────────────────────────────
+
+    #[test]
+    fn a_long_non_ascii_name_is_cut_between_characters() {
+        // One ASCII byte first, so that every later cut lands inside an "é".
+        let name = format!("a{}.mkv", "é".repeat(40));
+        assert_eq!(
+            truncate_filename(&name, 11),
+            format!("a{}...", "é".repeat(7))
+        );
+        assert_eq!(truncate_filename(&name, 3), "aéé");
+        assert_eq!(truncate_filename(&"é".repeat(8), 10), "é".repeat(8));
+    }
 
     #[test]
     fn test_truncate_short_name() {
@@ -1688,6 +1708,21 @@ mod tests {
             result.contains("hevc") || result.contains("x265") || result.contains("265"),
             "Expected HEVC encoder, got: {result}"
         );
+    }
+
+    #[test]
+    fn test_resolve_encoder_auto_prefers_hardware() {
+        let mut encoders = default_encoders();
+        encoders.push(EncoderInfo {
+            name: "hevc_nvenc".to_string(),
+            codec_family: "hevc".to_string(),
+            is_hardware: true,
+            pads_sizes: false,
+        });
+        let args = cli::CliArgs::parse_from(["histv-cli", "a.mkv"]);
+        assert_eq!(resolve_encoder(&args, &encoders), "hevc_nvenc");
+        let args = cli::CliArgs::parse_from(["histv-cli", "--precision", "a.mkv"]);
+        assert_eq!(resolve_encoder(&args, &encoders), "libx265");
     }
 
     #[test]

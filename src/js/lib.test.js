@@ -373,6 +373,43 @@ describe('encoderSummaryText', () => {
     assert.equal(encoderSummaryText(files('h264'), { precision: true }, encoders),
       'Encoder: libx264 (SW) - H.264');
   });
+
+  it('names libsvtav1 for a size the hardware would pad', () => {
+    const list = padsSizes => [
+      { name: 'av1_vaapi', codecFamily: 'av1', isHardware: true, padsSizes },
+      { name: 'libsvtav1', codecFamily: 'av1', isHardware: false },
+    ];
+    const av1 = (videoWidth, videoHeight, orientation) =>
+      [{ videoCodec: 'av1', videoWidth, videoHeight, orientation }];
+    const soft = 'Encoder: libsvtav1 (SW) - AV1';
+    const hard = 'Encoder: av1_vaapi (HW) - AV1';
+    assert.equal(encoderSummaryText(av1(1920, 1080), preserve, list(true)), soft);
+    assert.equal(encoderSummaryText(av1(854, 480), preserve, list(true)), soft);
+    assert.equal(encoderSummaryText(av1(3840, 2160), preserve, list(true)), hard);
+    assert.equal(encoderSummaryText(av1(1080, 1920, [0, 1, -1, 0]), preserve, list(true)), soft);
+    assert.equal(encoderSummaryText(av1(720, 1280, [0, 1, -1, 0]), preserve, list(true)), hard);
+    assert.equal(encoderSummaryText(av1(1920, 1080), preserve, list(false)), hard);
+  });
+
+  it('counts semi-planar and grey sources as deep', () => {
+    for (const pixFmt of ['p010le', 'p016le', 'p210le', 'gray10le', 'gray12be']) {
+      assert.equal(encoderSummaryText([{ videoCodec: 'h264', pixFmt }], preserve, encoders),
+        'Encoder: libx264 (SW) - H.264', pixFmt);
+    }
+    for (const pixFmt of ['nv12', 'gray', 'yuv420p', 'yuv410p']) {
+      assert.equal(encoderSummaryText([{ videoCodec: 'h264', pixFmt }], preserve, encoders),
+        'Encoder: h264_vaapi (HW) - H.264', pixFmt);
+    }
+  });
+
+  it('names software H.264 for a 10-bit H.264 file, which hardware would cut to 8-bit', () => {
+    const deep = [{ videoCodec: 'h264', pixFmt: 'yuv420p10le' }];
+    assert.equal(encoderSummaryText(deep, preserve, encoders), 'Encoder: libx264 (SW) - H.264');
+    assert.equal(encoderSummaryText([...deep, ...files('h264')], preserve, encoders),
+      'Encoder: libx264 (SW) - H.264, h264_vaapi (HW) - H.264');
+    assert.equal(encoderSummaryText(deep, { compat: true }, encoders),
+      'Encoder: h264_vaapi (HW) - H.264');
+  });
 });
 
 // ── Post-batch custom command ──────────────────────────────────

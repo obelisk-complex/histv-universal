@@ -103,6 +103,55 @@ pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     })
 }
 
+/// The `key=value` fields of a line of ffprobe's `-of compact`. ffprobe 4.4
+/// runs a side data section into the line with no separator
+/// (`channels=6side_data|`), so that word is cut from the end of a value.
+pub(crate) fn compact_fields(line: &str) -> impl Iterator<Item = (&str, &str)> {
+    line.split('|')
+        .filter_map(|f| f.split_once('='))
+        .map(|(key, value)| (key, value.strip_suffix("side_data").unwrap_or(value)))
+}
+
+/// Bits per sample of ffmpeg's pixel format `pix_fmt`, counting 8 for
+/// anything shallower or unknown.
+pub fn bit_depth(pix_fmt: &str) -> u32 {
+    let name = pix_fmt.trim_end_matches("le").trim_end_matches("be");
+    let name = name.trim_end_matches("msb");
+    // Names that do not end in their depth.
+    match name {
+        "nv20" | "x2rgb10" | "x2bgr10" | "xv30" | "v30x" => return 10,
+        "xyz12" | "xv36" => return 12,
+        "xv48" | "ya16" | "ayuv64" | "rgb48" | "bgr48" | "rgba64" | "bgra64" => return 16,
+        "rgb96" | "rgba128" => return 32,
+        _ => {}
+    }
+    // Semi-planar p010, p216 and packed y210: the last two digits.
+    let packed = ["p0", "p2", "p4", "y2"]
+        .iter()
+        .any(|start| name.len() == 4 && name.starts_with(start));
+    if packed {
+        return name[2..].parse().unwrap_or(8);
+    }
+    // Planar, grey and float formats: yuv420p10, gray12, gbrpf32, rgbaf16.
+    let planar = ["p9", "p10", "p12", "p14", "p16", "p32"];
+    let other = [
+        "gray", "ya", "grayf", "yaf", "rgbf", "rgbaf", "gbrpf", "gbrapf",
+    ];
+    let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (stem, depth) = name.split_at(name.len() - digits);
+    let depth = depth.parse().unwrap_or(8);
+    if planar.iter().any(|end| name.ends_with(end)) || other.contains(&stem) {
+        depth.max(8)
+    } else {
+        8
+    }
+}
+
+/// Whether ffmpeg's pixel format `pix_fmt` holds more than 8 bits per sample.
+pub fn is_high_bit_depth(pix_fmt: &str) -> bool {
+    bit_depth(pix_fmt) > 8
+}
+
 /// Whether `path`'s video is what Compatibility mode puts out: H.264 in 8-bit
 /// 4:2:0. `false` when that cannot be read.
 pub fn is_compat_video(path: &std::path::Path) -> bool {
@@ -208,6 +257,45 @@ fn has_hdr10plus_bytes(data: &[u8]) -> bool {
     data.iter()
         .enumerate()
         .any(|(i, &b)| b == HDR10PLUS_T35[0] && data[i..].starts_with(&HDR10PLUS_T35))
+}
+
+/// Profile and base-layer compatibility id of an ffprobe stream object's
+/// Dolby Vision configuration record.
+fn dovi_record(stream: &serde_json::Value) -> (Option<u8>, Option<u8>) {
+    let record = stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|sd| sd["side_data_type"] == "DOVI configuration record");
+    let field = |name: &str| {
+        record
+            .and_then(|r| r[name].as_u64())
+            .and_then(|v| u8::try_from(v).ok())
+    };
+    (field("dv_profile"), field("dv_bl_signal_compatibility_id"))
+}
+
+/// `dovi_record` of the file's first video stream. `(None, None)` when
+/// ffprobe cannot read one.
+pub async fn dovi_record_of(path: &std::path::Path) -> (Option<u8>, Option<u8>) {
+    let output = crate::ffmpeg::ffprobe_command()
+        .args(["-v", "error", "-select_streams", "v:0", "-show_streams"])
+        .args(["-of", "json"])
+        .arg(path)
+        .output()
+        .await;
+    let json: serde_json::Value = output
+        .ok()
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default();
+    match dovi_record(&json["streams"][0]) {
+        (None, _) => matroska_dovi_record(path),
+        record => record,
+    }
+}
+
+fn matroska_dovi_record(path: &std::path::Path) -> (Option<u8>, Option<u8>) {
+    crate::mkv_tags::dovi_record(path).map_or((None, None), |(p, c)| (Some(p), Some(c)))
 }
 
 /// Run ffprobe with the given arguments and return trimmed stdout.
@@ -352,15 +440,9 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 
                 // ── Dolby Vision / HDR10+ side data detection ──
                 if let Some(side_data_list) = s["side_data_list"].as_array() {
+                    (dovi_profile, dovi_bl_compat_id) = dovi_record(s);
                     for sd in side_data_list {
                         let sd_type = sd["side_data_type"].as_str().unwrap_or("");
-                        if sd_type == "DOVI configuration record" {
-                            dovi_profile =
-                                sd["dv_profile"].as_u64().and_then(|v| u8::try_from(v).ok());
-                            dovi_bl_compat_id = sd["dv_bl_signal_compatibility_id"]
-                                .as_u64()
-                                .and_then(|v| u8::try_from(v).ok());
-                        }
                         if sd_type.contains("HDR10+")
                             || sd_type.contains("SMPTE2094-40")
                             || sd_type.contains("HDR Dynamic Metadata")
@@ -601,6 +683,12 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         has_hdr10plus = matches!(found, Ok(Some(true)));
     }
 
+    // ffprobe 4.4 sees no Dolby Vision record in Matroska, and a file taken
+    // for plain HDR would be copied or encoded without it.
+    if dovi_profile.is_none() && matches!(video_codec.as_str(), "hevc" | "av1") {
+        (dovi_profile, dovi_bl_compat_id) = matroska_dovi_record(std::path::Path::new(file_path));
+    }
+
     let video_bitrate_mbps = video_bitrate_bps / 1_000_000.0;
 
     Ok(ProbeResult {
@@ -773,6 +861,16 @@ async fn packet_count_bitrate(file_path: &str, sink: &dyn EventSink) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_fields_read_the_value_before_a_glued_side_data_section() {
+        // ffprobe 4.4.2 on a transport stream.
+        let line = "frame|stream_index=1|channels=6side_data|";
+        assert_eq!(
+            compact_fields(line).collect::<Vec<_>>(),
+            [("stream_index", "1"), ("channels", "6")]
+        );
+    }
 
     // ── parse_duration_tag ────────────────────────────────────────
 
@@ -990,5 +1088,63 @@ mod compat_tests {
         for shown in ["", "hevc,yuv420p\n", "h264,yuv420p10le,\n"] {
             assert!(!shows_compat_video(shown), "{shown:?}");
         }
+    }
+
+    #[test]
+    fn bit_depth_is_read_from_the_pixel_format() {
+        use super::bit_depth;
+        for (name, depth) in [
+            ("yuv420p", 8),
+            ("yuvj420p", 8),
+            ("yuv410p", 8),
+            ("nv12", 8),
+            ("rgb565le", 8),
+            ("pal8", 8),
+            ("", 8),
+            ("yuv420p9le", 9),
+            ("yuv422p10le", 10),
+            ("p010le", 10),
+            ("nv20le", 10),
+            ("y210le", 10),
+            ("x2rgb10le", 10),
+            ("yuv444p12le", 12),
+            ("p012le", 12),
+            ("xyz12le", 12),
+            ("gray14le", 14),
+            ("ya16be", 16),
+            ("ayuv64le", 16),
+            ("p416le", 16),
+            ("rgbaf16le", 16),
+            ("grayf32le", 32),
+            ("rgbf32be", 32),
+        ] {
+            assert_eq!(bit_depth(name), depth, "{name}");
+        }
+    }
+
+    /// Every format the installed ffprobe knows, against its own description.
+    #[test]
+    fn bit_depth_agrees_with_ffprobe() {
+        let Ok(out) = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-show_pixel_formats", "-of", "json"])
+            .output()
+        else {
+            return eprintln!("skipped: no ffprobe");
+        };
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        let formats = json["pixel_formats"].as_array().expect("pixel_formats");
+        let wrong: Vec<String> = formats
+            .iter()
+            .filter(|f| f["flags"]["hwaccel"] != 1)
+            .filter_map(|f| {
+                let name = f["name"].as_str()?;
+                let parts = f["components"].as_array()?;
+                let real = parts.iter().filter_map(|c| c["bit_depth"].as_u64()).max()?;
+                let real = real.max(8) as u32;
+                let ours = super::bit_depth(name);
+                (ours != real).then(|| format!("{name}: {ours}, not {real}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

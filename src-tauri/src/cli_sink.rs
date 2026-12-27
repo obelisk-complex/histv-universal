@@ -118,6 +118,9 @@ struct LiveDisplay {
     progress_time: f64,
     progress_total: f64,
     progress_pass: Option<(u8, u8)>,
+    /// The step of the output check that `progress_percent` is of, in place of
+    /// the encode's.
+    check_step: Option<String>,
     batch_elapsed: f64,
     batch_remaining: f64,
     last_warning: Option<String>,
@@ -137,6 +140,7 @@ impl LiveDisplay {
             progress_time: 0.0,
             progress_total: 0.0,
             progress_pass: None,
+            check_step: None,
             batch_elapsed: 0.0,
             batch_remaining: 0.0,
             last_warning: None,
@@ -261,24 +265,22 @@ impl LiveDisplay {
             None => String::new(),
         };
 
+        let detail = match self.check_step {
+            Some(ref step) => step.clone(),
+            None => format!("{elapsed_str} / {total_str}{pass_label}"),
+        };
         buf.push_str(&format!(
-            "  \x1b[36m{}\x1b[2m{}\x1b[0m {:>3.0}%  {} / {}{}\x1b[K\n",
+            "  \x1b[36m{}\x1b[2m{}\x1b[0m {:>3.0}%  {}\x1b[K\n",
             "━".repeat(filled),
             "░".repeat(empty),
             self.progress_percent,
-            elapsed_str,
-            total_str,
-            pass_label,
+            detail,
         ));
         lines += 1;
 
         // ── Warning line (if present) ────────────────────────
         if let Some(ref warning) = self.last_warning {
-            let truncated = if warning.len() > term_width - 2 {
-                format!("{}...", &warning[..term_width.saturating_sub(5)])
-            } else {
-                warning.clone()
-            };
+            let truncated = console::truncate_str(warning, term_width - 2, "...");
             buf.push_str(&format!("  \x1b[33m{}\x1b[0m\x1b[K\n", truncated));
             lines += 1;
         }
@@ -373,6 +375,8 @@ pub struct CliSink {
     cached_pass_label: Mutex<(Option<(u8, u8)>, String)>,
     /// Last percentage printed in non-TTY simple mode, to avoid duplicates.
     last_simple_pct: Mutex<u32>,
+    /// The last check line printed in non-TTY simple mode.
+    last_check: Mutex<String>,
     /// Fast flag for checking whether the live display is active without
     /// locking the mutex. Set in `init_live_display`, cleared in `batch_finished`.
     live_active: AtomicBool,
@@ -389,6 +393,7 @@ impl CliSink {
             progress_bar: Mutex::new(None),
             cached_pass_label: Mutex::new((None, String::new())),
             last_simple_pct: Mutex::new(u32::MAX),
+            last_check: Mutex::new(String::new()),
             live_active: AtomicBool::new(false),
             live_display: Mutex::new(None),
         }
@@ -441,6 +446,22 @@ impl CliSink {
         } else {
             eprintln!("{}", msg);
         }
+    }
+
+    /// Move the per-file progress bar, making one if there is none.
+    fn set_bar(&self, percent: f64, message: String) {
+        let mut pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
+        let bar = pb.get_or_insert_with(|| {
+            let bar = ProgressBar::new(1000);
+            bar.set_style(
+                ProgressStyle::with_template("  {bar:40.cyan/dim} {percent:>3}%  {msg}")
+                    .unwrap()
+                    .progress_chars("━░"),
+            );
+            bar
+        });
+        bar.set_position((percent * 10.0).round() as u64); // 0-1000 for smooth movement
+        bar.set_message(message);
     }
 
     /// Clear and drop the current progress bar, if any.
@@ -520,6 +541,7 @@ impl EventSink for CliSink {
                 display.progress_time = time_secs;
                 display.progress_total = total_secs;
                 display.progress_pass = pass;
+                display.check_step = None;
                 if display.should_redraw() {
                     let buf = display.draw(self.is_tty);
                     drop(ld);
@@ -534,24 +556,9 @@ impl EventSink for CliSink {
 
         if self.is_tty {
             // Rich mode: update indicatif progress bar
-            let mut pb = self.progress_bar.lock().unwrap_or_else(|e| e.into_inner());
-            if pb.is_none() {
-                let bar = ProgressBar::new(1000);
-                bar.set_style(
-                    ProgressStyle::with_template("  {bar:40.cyan/dim} {percent:>3}%  {msg}")
-                        .unwrap()
-                        .progress_chars("━░"),
-                );
-                *pb = Some(bar);
-            }
-            if let Some(ref bar) = *pb {
-                let pos = (percent * 10.0).round() as u64; // 0-1000 for smooth movement
-                bar.set_position(pos);
-
-                let elapsed = format_duration(time_secs);
-                let total = format_duration(total_secs);
-                bar.set_message(format!("{} / {}{}", elapsed, total, pass_label));
-            }
+            let elapsed = format_duration(time_secs);
+            let total = format_duration(total_secs);
+            self.set_bar(percent, format!("{} / {}{}", elapsed, total, pass_label));
         } else {
             // Simple mode: print at 10% increments, skip duplicates
             let pct = percent.round() as u32;
@@ -626,6 +633,7 @@ impl EventSink for CliSink {
                         display.progress_time = 0.0;
                         display.progress_total = 0.0;
                         display.progress_pass = None;
+                        display.check_step = None;
                     }
                 }
                 let buf = display.draw(self.is_tty);
@@ -724,6 +732,36 @@ impl EventSink for CliSink {
 
     // ── Wave-based staging events (Phase 3) ───────────────────
 
+    fn check_progress(&self, step: &str, percent: f64) {
+        if self.is_quiet() {
+            return;
+        }
+        if self.live_active() {
+            let mut ld = self.live_display.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut display) = *ld {
+                let new_step = display.check_step.as_deref() != Some(step);
+                display.check_step = Some(step.to_string());
+                display.progress_percent = percent;
+                if new_step || display.should_redraw() {
+                    let buf = display.draw(self.is_tty);
+                    drop(ld);
+                    let _ = std::io::stderr().write_all(buf.as_bytes());
+                    let _ = std::io::stderr().flush();
+                }
+            }
+        } else if self.is_tty {
+            self.set_bar(percent, step.to_string());
+        } else {
+            // A line when a step starts and at each further 25%.
+            let line = format!("  {step}: {}%", (percent as u32 / 25) * 25);
+            let mut last = self.last_check.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != line {
+                let _ = writeln!(std::io::stderr(), "{line}");
+                *last = line;
+            }
+        }
+    }
+
     fn wave_progress(&self, wave: u32, total_waves: u32, file_in_wave: u32, wave_size: u32) {
         if self.is_quiet() {
             return;
@@ -820,5 +858,31 @@ fn format_duration(secs: f64) -> String {
         format!("{:02}:{:02}:{:02}", h, m, s)
     } else {
         format!("{:02}:{:02}", m, s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_non_ascii_warning_is_cut_between_characters() {
+        let mut display = LiveDisplay::new(vec![DisplayItem {
+            file_name: "holiday.mkv".into(),
+            source_size: String::new(),
+            estimated_size: String::new(),
+            resolution: String::new(),
+            hdr_label: "SDR",
+            source_br: String::new(),
+            target_br: String::new(),
+            status: DisplayStatus::Pending,
+        }]);
+        display.last_warning = Some("é".repeat(200));
+        let drawn = display.draw(false);
+        // 120 columns, less the two-space indent.
+        assert!(
+            drawn.contains(&format!("{}...\x1b", "é".repeat(115))),
+            "{drawn}"
+        );
     }
 }

@@ -24,6 +24,7 @@
     let selectedRows = new Set();      // indices of selected rows
     let customCommandRunning = false;
     let batchRunning = false;
+    let startPending = false;          // from a start attempt until it ends or the batch starts
     let encoderDetectionDone = false;
     let saveDebounce = null;
     let queueRefreshDebounce = null;   // coalesces rapid queue fetch+render cycles
@@ -211,6 +212,7 @@
         setOutputMode(cfg.outputMode || 'folder');
         chkOverwrite.checked = cfg.overwrite || false;
         chkDeleteSource.checked = cfg.deleteSource || false;
+        skipReplaceConfirm = cfg.skipReplaceConfirm === true;
         chkSaveLog.checked = cfg.saveLog || false;
         chkToast.checked = cfg.showToast || false;
         chkAutoClear.checked = cfg.autoClearCompleted || false;
@@ -246,6 +248,7 @@
               outputContainer: 'auto',
               overwrite: chkOverwrite.checked,
               deleteSource: chkDeleteSource.checked,
+              skipReplaceConfirm,
               saveLog: chkSaveLog.checked,
               showToast: chkToast.checked,
               autoClearCompleted: chkAutoClear.checked,
@@ -1250,17 +1253,37 @@
     }
 
     // ── Clipboard paste (§5.1 / §15.4) ──
+    // A file manager may put files on the clipboard as file:// URIs, and some
+    // head the list with two lines of their own.
+    function clipboardPaths(text) {
+      let lines = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+      if (lines[0] === 'x-special/nautilus-clipboard') lines = lines.slice(2);
+      return lines.map(line => {
+        const uri = /^file:\/\/(localhost)?(\/.*)$/.exec(line);
+        if (!uri) return line;
+        try {
+          return decodeURIComponent(uri[2]);
+        } catch {
+          return uri[2];
+        }
+      });
+    }
+
     function setupClipboardPaste() {
       document.addEventListener('keydown', async (e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
           // Only paste into the queue area
           const active = document.activeElement;
-          if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
+          // A checkbox or radio button is an input with nothing to paste into.
+          const typing = active && (active.tagName === 'TEXTAREA'
+            || (active.tagName === 'INPUT' && active.type !== 'checkbox' && active.type !== 'radio'));
+          if (typing) return;
           e.preventDefault();
           try {
-            const text = await navigator.clipboard.readText();
+            // WebKitGTK refuses navigator.clipboard here.
+            const text = await invoke('plugin:clipboard-manager|read_text');
             if (text) {
-              const paths = text.split(/[\r\n]+/).map(s => s.trim()).filter(Boolean);
+              const paths = clipboardPaths(text);
               if (paths.length > 0) await addFilesToQueue(paths);
             }
           } catch (err) {
@@ -1816,21 +1839,43 @@
     // The encoder line: what each queued file will be encoded with. Mirrors the
     // per-file codec choice in resolve_file_settings (encoder.rs).
     function encoderSummaryText(items, options, encoders) {
-      const families = new Set(items.map(item => {
-        const source = (item.videoCodec || '').toLowerCase();
-        if (options.compat || source === 'h264') return 'h264';
-        if (source === 'av1' && options.preserveAv1) return 'av1';
-        return 'hevc';
-      }));
-      if (families.size === 0) families.add(options.compat ? 'h264' : 'hevc');
       const software = { h264: 'libx264', hevc: 'libx265', av1: 'libsvtav1' };
       const labels = { h264: 'H.264', hevc: 'HEVC', av1: 'AV1' };
-      const parts = Object.keys(labels).filter(f => families.has(f)).map(family => {
+      const hardware = family => {
         const found = encoders.filter(e => e.codecFamily === family);
         const match = found.find(e => e.isHardware) || found[0];
-        const name = options.precision || !match ? software[family] : match.name;
-        return `${name} (${name.startsWith('lib') ? 'SW' : 'HW'}) - ${labels[family]}`;
+        return options.precision || !match ? software[family] : match.name;
+      };
+      // More than 8 bits is kept outside compatibility mode, and no hardware H.264
+      // encoder writes it.
+      const uses = items.map(item => {
+        const source = (item.videoCodec || '').toLowerCase();
+        let family = 'hevc';
+        if (options.compat || source === 'h264') family = 'h264';
+        else if (source === 'av1' && options.preserveAv1) family = 'av1';
+        const deep = !options.compat && /(p(9|10|12|14|16)|p[024](10|12|16)|y2(10|12|16)|gray(9|10|12|14|16))(le|be)$/.test(item.pixFmt || '');
+        let name = family === 'h264' && deep ? software.h264 : hardware(family);
+        // av1_vaapi on AMD pads a picture whose sides are not multiples of 64 and 16.
+        if (family === 'av1' && encoders.some(e => e.name === name && e.padsSizes)) {
+          const turned = item.orientation?.[0] === 0 && item.orientation?.[3] === 0;
+          const sides = [item.videoWidth, item.videoHeight];
+          const [w, h] = turned ? sides.reverse() : sides;
+          if (w % 64 || h % 16) name = software.av1;
+        }
+        return { family, name };
       });
+      if (uses.length === 0) {
+        const family = options.compat ? 'h264' : 'hevc';
+        uses.push({ family, name: hardware(family) });
+      }
+      const parts = [];
+      for (const family of Object.keys(labels)) {
+        const names = new Set(uses.filter(u => u.family === family).map(u => u.name));
+        // Software first, so the order does not depend on the queue's.
+        for (const name of [...names].sort((a, b) => b.startsWith('lib') - a.startsWith('lib'))) {
+          parts.push(`${name} (${name.startsWith('lib') ? 'SW' : 'HW'}) - ${labels[family]}`);
+        }
+      }
       return `Encoder: ${parts.join(', ')}`;
     }
 
@@ -2258,13 +2303,20 @@
     //  BOTTOM BAR BUTTONS (§12)
     // ═══════════════════════════════════════════════════════════════
     function setupBottomButtons() {
-      btnStart.addEventListener('click', startBatch);
+      // Not `startBatch` itself: the click event would arrive as `skipDeleteConfirm`.
+      btnStart.addEventListener('click', () => startBatch());
       btnCancelCur.addEventListener('click', () => invoke('cancel_current'));
       btnCancelAll.addEventListener('click', () => {
         if (customCommandRunning) invoke('cancel_custom_command');
         if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
       });
       btnPause.addEventListener('click', togglePause);
+
+      // Unticking must also reach a batch that is already running.
+      chkDeleteSource.addEventListener('change', () => {
+        invoke('set_delete_source', { enabled: chkDeleteSource.checked })
+          .catch(e => console.error('Delete source update error:', e));
+      });
 
       // Browse output folder
       $('#btn-browse-output').addEventListener('click', async () => {
@@ -2290,7 +2342,7 @@
         if (counts.hasOwnProperty(s)) counts[s]++;
       }
 
-      btnStart.disabled = !encoderDetectionDone || batchRunning || !hasPending;
+      btnStart.disabled = !encoderDetectionDone || batchRunning || startPending || !hasPending;
       btnCancelCur.disabled = !batchRunning;
       btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
@@ -2301,6 +2353,8 @@
           startTooltip.textContent = 'Waiting for encoder detection…';
         } else if (batchRunning) {
           startTooltip.textContent = 'Batch already running';
+        } else if (startPending) {
+          startTooltip.textContent = 'Batch is starting';
         } else if (!hasPending) {
           startTooltip.textContent = 'No pending items in the queue';
         } else {
@@ -2357,20 +2411,84 @@
       };
     }
 
+    // Whether the user has agreed to delete sources for the batch being started.
+    let deleteSourceConfirmed = false;
+
+    // The same for replacing sources, and the saved "Don't ask again".
+    let replaceConfirmed = false;
+    let skipReplaceConfirm = false;
+
+    // Replace mode never starts without one of the two.
+    function replaceRefused() {
+      if (getOutputMode() !== 'replace' || replaceConfirmed || skipReplaceConfirm) return false;
+      const message = 'Not started: Replace source needs confirming (press Start)';
+      appendLog(message);
+      jobStatus.textContent = message;
+      return true;
+    }
+
+    // Whether Start had focus when the attempt began, so it can be given back.
+    let startHadFocus = false;
+
+    function setStartPending(pending) {
+      if (pending) startHadFocus = document.activeElement === btnStart;
+      startPending = pending;
+      updateBatchButtons();
+      if (!pending) returnFocus(btnStart);
+    }
+
+    // Disabling Start and closing a dialog both strand keyboard focus. Focus
+    // that the user has since moved elsewhere is left alone.
+    function returnFocus(button) {
+      if (!startHadFocus) return;
+      startHadFocus = false;
+      const active = document.activeElement;
+      const stranded = !active || active === document.body || active === btnStart
+        || active.closest('.modal-overlay:not(.visible)');
+      if (stranded) button.focus();
+    }
+
     // ── Start batch (§10.1) ──
-    async function startBatch(skipDeleteConfirm = false, skipPreflight = false) {
+    // Only one start attempt runs at a time.
+    // `continuing` carries on a batch with files added while it ran: no
+    // pre-flight, and Replace mode relies on what was agreed, as nobody may be
+    // at the screen to ask.
+    async function startBatch(skipDeleteConfirm = false, continuing = false) {
+      if (startPending || batchRunning) return;
+      setStartPending(true);
+      let handedOn = false;
+      try {
+        handedOn = await prepareBatch(skipDeleteConfirm, continuing);
+      } finally {
+        if (!handedOn) setStartPending(false);
+      }
+    }
+
+    // True once the start belongs to `doStartBatch` or the unknown-codec dialog,
+    // which then has to end it.
+    async function prepareBatch(skipDeleteConfirm, continuing) {
+      if (!continuing) {
+        replaceConfirmed = false;
+        if (getOutputMode() === 'replace' && !skipReplaceConfirm) {
+          if (!await showReplaceConfirm()) return false;
+          replaceConfirmed = true;
+        }
+      } else if (replaceRefused()) {
+        return false;
+      }
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
         const confirmed = await showDeleteConfirm();
-        if (!confirmed) return;
+        if (!confirmed) return false;
       }
+      deleteSourceConfirmed = chkDeleteSource.checked;
 
       // Pre-flight DV/HDR10+ check
-      if (!skipPreflight) {
+      if (!continuing) {
         try {
           const warnings = await invoke('preflight_check', { settings: batchSettings() });
           if (warnings && warnings.length > 0) {
             const action = await showPreflightModal(warnings);
-            if (action === 'cancel') return;
+            if (action === 'cancel') return false;
             if (action === 'download') {
               try {
                 appendLog('[preflight] Downloading MP4Box...');
@@ -2383,7 +2501,7 @@
                 }
               } catch (e) {
                 appendLog('[preflight] MP4Box download failed: ' + e);
-                return;
+                return false;
               }
             }
             // action === 'continue': fall through
@@ -2414,19 +2532,29 @@
         const ucModal = $('#modal-unknown-codec');
         ucModal.classList.add('visible');
         trapFocusInModal(ucModal);
-        return;
+        return true;
       }
 
       doStartBatch();
+      return true;
     }
 
     async function doStartBatch() {
       try {
-        await invoke('start_batch', { settings: batchSettings() });
+        const settings = batchSettings();
+        // The box can be ticked while the pre-flight check is still running.
+        settings.deleteSource = settings.deleteSource && deleteSourceConfirmed;
+        // Replace source can be picked while the pre-flight check is running.
+        if (replaceRefused()) {
+          setStartPending(false);
+          return;
+        }
+        await invoke('start_batch', { settings });
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
         jobStatus.textContent = 'Error: ' + errMsg;
+        setStartPending(false);
       }
     }
 
@@ -2514,6 +2642,7 @@
       $('#uc-cancel').addEventListener('click', () => {
         releaseFocusTrap($('#modal-unknown-codec'));
         $('#modal-unknown-codec').classList.remove('visible');
+        setStartPending(false);
       });
 
       // Fallback prompt (§10.6)
@@ -2566,6 +2695,9 @@
             releaseFocusTrap(modal);
             modal.classList.remove('visible');
             break;
+          case 'modal-replace-confirm':
+            $('#rc-no').click();
+            break;
           case 'modal-delete-confirm':
             $('#dc-no').click();
             break;
@@ -2588,6 +2720,46 @@
       });
     }
 
+    // ── Replace-source confirmation (returns promise) ──
+    function showReplaceConfirm() {
+      return new Promise((resolve) => {
+        const modal = $('#modal-replace-confirm');
+        const names = queueData
+          .filter(item => ['pending', 'probing'].includes((item.status || '').toLowerCase()))
+          .map(item => item.fileName);
+        const shown = names.slice(0, 10);
+        if (names.length > shown.length) shown.push(`+${names.length - shown.length} more`);
+        $('#modal-replace-title').textContent =
+          `Replace ${names.length} source ${names.length === 1 ? 'file' : 'files'}?`;
+        $('#replace-confirm-files').textContent = shown.join('\n');
+        const dontAsk = $('#rc-dont-ask');
+        dontAsk.checked = false;
+        modal.classList.add('visible');
+        trapFocusInModal(modal);
+        const yesBtn = $('#rc-yes');
+        const noBtn = $('#rc-no');
+        // A repeated Enter from the Start button must not confirm a removal.
+        noBtn.focus();
+        function cleanup() {
+          releaseFocusTrap(modal);
+          modal.classList.remove('visible');
+          yesBtn.removeEventListener('click', onYes);
+          noBtn.removeEventListener('click', onNo);
+        }
+        function onYes() {
+          if (dontAsk.checked) {
+            skipReplaceConfirm = true;
+            scheduleConfigSave();
+          }
+          cleanup();
+          resolve(true);
+        }
+        function onNo() { cleanup(); resolve(false); }
+        yesBtn.addEventListener('click', onYes);
+        noBtn.addEventListener('click', onNo);
+      });
+    }
+
     // ── Delete-source confirmation (returns promise) ──
     function showDeleteConfirm() {
       return new Promise((resolve) => {
@@ -2596,6 +2768,8 @@
         trapFocusInModal(modal);
         const yesBtn = $('#dc-yes');
         const noBtn = $('#dc-no');
+        // A repeated Enter from the Start button must not confirm a deletion.
+        noBtn.focus();
         function cleanup() {
           releaseFocusTrap(modal);
           modal.classList.remove('visible');
@@ -2615,6 +2789,9 @@
         const tbody = $('#preflight-table-body');
         tbody.innerHTML = '';
         const hasMissing = warnings.some(w => w.missingTool);
+        $('#modal-preflight-title').textContent = hasMissing
+          ? 'Some files need additional tools for best results'
+          : 'Some files will not be converted in full';
 
         for (const w of warnings) {
           const tr = document.createElement('tr');
@@ -2846,6 +3023,20 @@
         }
       });
 
+      // The check of an output against its original, one step at a time. It
+      // reads the whole file, so it takes minutes on a long film.
+      listen('check-progress', (event) => {
+        const [step, percent] = event.payload;
+        if (jobStatus.textContent !== step) {
+          jobStatus.textContent = step;
+          announceStatus(step);
+        }
+        progressBar.style.width = percent + '%';
+        if (progressBarContainer) progressBarContainer.setAttribute('aria-valuenow', Math.round(percent));
+        jobProgressText.textContent = `${Math.round(percent)}%`;
+        document.title = `[${step} ${Math.round(percent)}%] - ${defaultTitle}`;
+      });
+
       // Queue item updated (status change) - patch only the affected row
       // instead of walking the entire queue table. Also tracks the currently-
       // encoding row index so the file-progress listener can skip querySelector.
@@ -2911,11 +3102,13 @@
       // Batch started
       listen('batch-started', () => {
         batchRunning = true;
+        startPending = false;
         btnPause.textContent = 'Pause';
         jobStatus.textContent = 'Encoding...';
         announceStatus('Encoding started');
         document.querySelector('#bottom-panel')?.classList.add('is-encoding');
         updateBatchButtons();
+        returnFocus(btnPause);
       });
 
       // Batch progress (file count)
@@ -3012,7 +3205,7 @@
         if (!batchRunning && !batchWasCancelled) {
           const hasPending = queueData.some(i => (i.status || '').toLowerCase() === 'pending');
           if (hasPending) {
-            startBatch(true, true);
+            startBatch(deleteSourceConfirmed, true);
           }
         }
         batchWasCancelled = false;
