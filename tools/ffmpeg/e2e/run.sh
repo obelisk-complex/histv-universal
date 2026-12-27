@@ -102,7 +102,7 @@ detect_encoders
 echo "app detection: $(echo $ENC_WORKS)"
 echo "capabilities:  ${CAPS_LINE#\[detect\] }"
 GPU=$(gpu_vendor)
-echo "gpu (lowest render node): ${GPU:-none}"
+echo "gpu: ${GPU:-none}"
 
 for s in $WANT; do
   SUITE=$s

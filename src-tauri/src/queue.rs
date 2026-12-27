@@ -313,6 +313,9 @@ pub fn add_paths_to_queue_excluding(
     let start_index = queue.len();
 
     for file_path in files {
+        let file_path = crate::ffmpeg::file_arg(Path::new(&file_path))
+            .to_string_lossy()
+            .into_owned();
         if existing.contains(&file_path) {
             continue;
         }
