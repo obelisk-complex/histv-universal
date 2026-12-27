@@ -569,8 +569,9 @@ pub async fn transcode_animated_webp(
         padded_h,
         crate::encoder::ffmpeg_caps().hevc_metadata_size,
     );
+    let video_args = [video_args, &crate::encoder::gpu_args(encoder)].concat();
     let enc_args = webp_encoder_args(&WebpEncodeArgs {
-        video_args,
+        video_args: &video_args,
         threads,
         width: padded_w,
         height: padded_h,

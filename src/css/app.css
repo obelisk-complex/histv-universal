@@ -149,6 +149,9 @@ body {
   transition: border-color var(--ease);
 }
 .form-row input[type="text"] { flex: 1 1 0; }
+#sel-gpu { flex: 1 1 0; min-width: 0; }
+.gpu-note { margin: 0 0 var(--dx-space-2); color: var(--dx-text-muted); font-size: 12px; }
+.gpu-note:empty { margin: 0; }
 .form-row input[type="number"] { width: 66px; text-align: right; flex: 0 0 auto; }
 #num-qp-i, #num-qp-p, #num-crf, #num-threads { width: 58px; }
 /* The arrow is two hard-edged token-coloured triangles, so it follows the theme. */

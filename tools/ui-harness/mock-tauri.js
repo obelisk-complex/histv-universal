@@ -50,6 +50,8 @@
     get_detected_encoders: () => [clone(F.encoders), clone(F.audioEncoders)],
     get_ffmpeg_missing_status: () => false,
     get_queue: () => clone(M.queue),
+    get_gpu_devices: () => ({ devices: clone(F.gpuDevices || []), note: null }),
+    set_gpu_device: () => false,
     // The dialog fixture stands in for the files the user picks; the rows they
     // become are the whole fixture queue, so every status is on screen.
     'plugin:dialog|open': (opts) => (opts && opts.directory ? '/home/user/Videos/output' : clone(F.dialogPaths)),

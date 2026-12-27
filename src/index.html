@@ -235,6 +235,15 @@
 
             <div class="section-header dx-label dx-section-label"><span class="doublet-only">Advanced / </span>Performance</div>
 
+            <div class="form-row hidden" id="row-gpu">
+              <label for="sel-gpu" class="has-tooltip">Graphics card
+                <span class="tooltip-icon">?</span>
+                <span class="tooltip-text">Automatic uses the fastest card that can encode. Choose a card to use only that one.</span>
+              </label>
+              <select id="sel-gpu" aria-describedby="gpu-note"></select>
+            </div>
+            <p id="gpu-note" class="gpu-note" role="status"></p>
+
             <div class="form-row">
               <label for="num-threads" class="has-tooltip">Threads
                 <span class="tooltip-icon">?</span>

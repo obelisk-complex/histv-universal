@@ -54,6 +54,11 @@
     const chkPrecision    = $('#chk-precision');
     const numThreads      = $('#num-threads');
     const chkLowPriority  = $('#chk-low-priority');
+    const rowGpu          = $('#row-gpu');
+    const selGpu          = $('#sel-gpu');
+    const gpuNote         = $('#gpu-note');
+    let gpuDevice = '';                // chosen card's id; '' is automatic
+    let gpuListShown = '';             // the options now in selGpu
     const selTheme        = $('#sel-theme');
     const selUiStyle      = $('#sel-ui-style');
     const txtOutputFolder = $('#txt-output-folder');
@@ -128,6 +133,7 @@
     document.addEventListener('DOMContentLoaded', async () => {
       const savedConfig = await loadConfig();
       await loadThemes(savedConfig);
+      await loadGpuDevices();
       setupSplitter();
       setupQueueButtons();
       setupSettingsListeners();
@@ -220,6 +226,7 @@
         }
         numThreads.value = cfg.threads ?? 0;
         chkLowPriority.checked = cfg.lowPriority || false;
+        gpuDevice = cfg.gpuDevice || '';
         txtOutputFolder.value = cfg.outputFolder || 'output';
         setOutputMode(cfg.outputMode || 'folder');
         chkOverwrite.checked = cfg.overwrite || false;
@@ -282,6 +289,7 @@
               preserveAv1: chkPreserveAv1.checked,
               threads: parseInt(numThreads.value, 10) || 0,
               lowPriority: chkLowPriority.checked,
+              gpuDevice,
               logDrawerOpen: bottomPanelBody.classList.contains('open'),
             }
           });
@@ -290,6 +298,57 @@
         }
       }, 600);
     }
+
+    // ── Graphics card ──────────────────────────────────────────────
+    async function loadGpuDevices() {
+      let found = null;
+      try {
+        found = await invoke('get_gpu_devices');
+      } catch (e) {
+        console.warn('Could not list graphics cards:', e);
+      }
+      if (!found) return;
+      const options = [['', 'Automatic'], ...found.devices.map(d => [d.id, d.name])];
+      // A card that is not there stays chosen until the user changes it.
+      if (gpuDevice && !options.some(([id]) => id === gpuDevice)) {
+        options.push([gpuDevice, 'Chosen card (not found)']);
+      }
+      // Rebuilt only on a change, so a screen reader is not interrupted.
+      const list = JSON.stringify(options);
+      if (list !== gpuListShown) {
+        gpuListShown = list;
+        selGpu.innerHTML = '';
+        for (const [id, name] of options) {
+          const opt = document.createElement('option');
+          opt.value = id;
+          opt.textContent = name;
+          selGpu.appendChild(opt);
+        }
+      }
+      selGpu.value = gpuDevice;
+      rowGpu.classList.toggle('hidden', found.devices.length < 2 && !gpuDevice);
+      gpuNote.textContent = found.note || '';
+    }
+
+    selGpu.addEventListener('change', async () => {
+      const previous = gpuDevice;
+      gpuDevice = selGpu.value;
+      gpuNote.textContent = '';
+      // Start waits for the encoders of the new card.
+      encoderDetectionDone = false;
+      updateBatchButtons();
+      try {
+        const detecting = await invoke('set_gpu_device', { device: gpuDevice });
+        scheduleConfigSave();
+        if (detecting && !encoderDetectionDone) encoderSummary.textContent = 'Checking the graphics card';
+      } catch (e) {
+        gpuDevice = previous;
+        selGpu.value = previous;
+        gpuNote.textContent = String(e);
+        encoderDetectionDone = true;
+        updateBatchButtons();
+      }
+    });
 
     // ═══════════════════════════════════════════════════════════════
     //  THEMING (§3)
@@ -2613,6 +2672,7 @@
       btnCancelCur.disabled = !batchRunning;
       btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
+      selGpu.disabled = batchRunning;
 
       // Start button tooltip - explain why it's disabled
       if (btnStart.disabled) {
@@ -3187,6 +3247,8 @@
       // Encoder detection complete
       on('encoder-detection-done', async () => {
         encoderDetectionDone = true;
+        writtenSizes.clear();
+        await loadGpuDevices();
         try {
           const [ve] = await invoke('get_detected_encoders');
           videoEncoders = ve;

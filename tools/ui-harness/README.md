@@ -49,6 +49,7 @@ Taken from `src/js/app.js` at the harness base (5e73dad) and `e4d0ee2`. `e4d0ee2
 | `plugin:dialog\|open` | 16, 1235, 2355 | selected path(s) or `null` |
 | `add_files_to_queue` | 1181 | `{startIndex, count}`; the front end then calls `get_queue` |
 | `get_queue` | 1166 | `[QueueItem]` |
+| `get_gpu_devices`, `set_gpu_device` | | `{devices:[{id,name}], note}` from `fixtures.gpuDevices` (none by default); `false` |
 | `probe_file` | 1205 | nothing; the backend answers with a `queue-item-probed` event |
 | `remove_queue_items`, `requeue_items` | 1352, 1379, 2226, 2250 | nothing (`{indices}`) |
 | `requeue_all`, `clear_completed`, `clear_all_queue` | 2238, 2263, 2276 | nothing |

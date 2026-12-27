@@ -137,6 +137,8 @@ The plan table shows each file's source size, estimated output size, resolution,
 |------|---------|-------------|
 | `-c, --codec <CODEC>` | `auto` | `auto` (follow the source), `hevc` or `h264` |
 | `-e, --encoder <NAME>` | auto | Use one encoder for every file (e.g. `hevc_nvenc`, `hevc_vulkan`, `hevc_d3d12va`, `libx265`) |
+| `--device <CARD>` | auto | Encode on one graphics card (Linux). The run stops if it is absent or cannot encode. Without it, a short speed test picks the fastest card and the result is kept. |
+| `--list-devices` | | List the graphics cards and exit |
 | `-b, --bitrate <MBPS>` | `4` | Target video bitrate in Mbps |
 | `--peak-multiplier <MULT>` | `1.5` | VBR peak as a multiple of the target (1 or less means 1.5) |
 | `--rc <MODE>` | `qp` | Constant-quality mode: `qp` or `crf` |

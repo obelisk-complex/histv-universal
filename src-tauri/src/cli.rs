@@ -42,6 +42,16 @@ pub struct CliArgs {
     #[arg(short = 'e', long = "encoder", value_name = "NAME")]
     pub encoder: Option<String>,
 
+    /// Graphics card to encode on, by the id or device file that
+    /// --list-devices shows (Linux). Omit to choose automatically. Stops
+    /// with an error if that card is absent or cannot encode.
+    #[arg(long = "device", value_name = "CARD")]
+    pub device: Option<String>,
+
+    /// List the graphics cards, then exit
+    #[arg(long = "list-devices")]
+    pub list_devices: bool,
+
     /// Target bitrate in Mbps
     #[arg(
         short = 'b',
@@ -375,6 +385,7 @@ pub struct JobFile {
     #[serde(default)]
     pub files: Vec<String>,
     pub codec: Option<String>,
+    pub device: Option<String>,
     pub bitrate: Option<f64>,
     pub peak_multiplier: Option<f64>,
     pub rate_control: Option<String>,
@@ -422,6 +433,7 @@ pub fn export_job_file(args: &CliArgs, path: &std::path::Path) -> Result<(), Str
             .map(|p| p.to_string_lossy().to_string())
             .collect(),
         codec: Some(args.codec.to_string()),
+        device: args.device.clone(),
         bitrate: Some(args.bitrate),
         peak_multiplier: Some(args.peak_multiplier),
         rate_control: Some(args.rc.to_string()),

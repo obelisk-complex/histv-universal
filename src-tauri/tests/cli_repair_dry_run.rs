@@ -36,6 +36,7 @@ fn names(dir: &Path) -> Vec<String> {
 /// Run histv-cli on `src` with a private HOME; returns stderr.
 fn cli(home: &Path, flags: &[&str], src: &Path) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .env("XDG_CACHE_HOME", env!("CARGO_TARGET_TMPDIR"))
         .args(flags)
         .arg(src)
         .env("HOME", home)

@@ -7,6 +7,7 @@ pub mod dovi_tools;
 pub mod encoder;
 pub mod events;
 pub mod ffmpeg;
+pub mod gpu;
 #[cfg(feature = "dovi")]
 pub mod hdr10plus_pipeline;
 pub mod hevc_utils;
@@ -577,7 +578,13 @@ mod gui_commands {
         }
 
         // Reset batch state and set running
-        state_arc.batch.lock().await.start(overwrite)?;
+        {
+            let mut batch = state_arc.batch.lock().await;
+            if !state_arc.encoder_detection_done.load(Ordering::Acquire) {
+                return Err("Still checking the graphics card. Try again in a moment.".into());
+            }
+            batch.start(overwrite)?;
+        }
 
         // Clone only the pending items for the encoding loop.
         // Previously the entire queue was cloned; now we build a compact
@@ -794,6 +801,82 @@ mod gui_commands {
         Ok(ffmpeg::is_available().await)
     }
 
+    /// Why the chosen card was not used by the last detection.
+    static DEVICE_NOTE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+    /// Counts changes of card, so that of several queued only the last runs.
+    static DETECTIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static DETECTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Detect the encoders for the configured card, then tell the window.
+    pub async fn run_detection(app: tauri::AppHandle, state: Arc<AppState>) {
+        let sink = tauri_sink::TauriSink::new(app.clone());
+        let ticket = DETECTIONS.fetch_add(1, Ordering::SeqCst) + 1;
+        let _one_at_a_time = DETECTING.lock().await;
+        if DETECTIONS.load(Ordering::SeqCst) != ticket {
+            return;
+        }
+        let options = encoder::DetectOptions {
+            device: Some(state.config.read().await.gpu_device.clone()),
+            speed_test: true,
+            cache: gpu::default_cache_path(),
+        };
+        let found = encoder::detect_encoders_with(&sink, &options).await;
+        let note = found.device_problem.map(|p| p.message());
+        if let Some(note) = note {
+            sink.log(&format!("[detect] {note}"));
+        }
+        *DEVICE_NOTE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = note;
+        *state.detected_video_encoders.write().await = found.video;
+        *state.detected_audio_encoders.write().await = found.audio;
+        // A newer choice of card is waiting: it reports instead.
+        if DETECTIONS.load(Ordering::SeqCst) != ticket {
+            return;
+        }
+        state.encoder_detection_done.store(true, Ordering::Release);
+        let _ = app.emit("encoder-detection-done", ());
+    }
+
+    #[derive(serde::Serialize)]
+    pub struct GpuDevices {
+        devices: Vec<gpu::Card>,
+        note: Option<&'static str>,
+    }
+
+    #[tauri::command]
+    pub fn get_gpu_devices() -> GpuDevices {
+        GpuDevices {
+            devices: encoder::graphics_cards(),
+            note: *DEVICE_NOTE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        }
+    }
+
+    /// Encode on `device` (empty: automatic) and detect the encoders again.
+    #[tauri::command]
+    pub async fn set_gpu_device(
+        app: tauri::AppHandle,
+        state: tauri::State<'_, Arc<AppState>>,
+        device: String,
+    ) -> Result<bool, String> {
+        {
+            // Held so that no batch starts between the two.
+            let batch = state.batch.lock().await;
+            if batch.running {
+                return Err("The graphics card cannot change while files are encoding.".into());
+            }
+            state.encoder_detection_done.store(false, Ordering::Release);
+        }
+        state.config.write().await.gpu_device = device;
+        let detect = !state.ffmpeg_missing.load(Ordering::Acquire);
+        if detect {
+            tauri::async_runtime::spawn(run_detection(app, state.inner().clone()));
+        }
+        Ok(detect)
+    }
+
     #[tauri::command]
     pub fn get_ffmpeg_dir() -> Result<String, String> {
         ffmpeg::exe_dir()
@@ -826,18 +909,8 @@ mod gui_commands {
 
         // Re-run encoder detection now that ffmpeg is available
         sink.log("[detect] ffmpeg downloaded, re-running encoder detection...");
-        let (video, audio) = encoder::detect_encoders(&sink).await;
-        {
-            let mut ve = state.detected_video_encoders.write().await;
-            *ve = video;
-        }
-        {
-            let mut ae = state.detected_audio_encoders.write().await;
-            *ae = audio;
-        }
-        state.encoder_detection_done.store(true, Ordering::Release);
         state.ffmpeg_missing.store(false, Ordering::Release);
-        let _ = app.emit("encoder-detection-done", ());
+        run_detection(app, state.inner().clone()).await;
         Ok(())
     }
 
@@ -934,6 +1007,8 @@ pub fn run() {
             get_encoder_detection_status,
             get_ffmpeg_missing_status,
             get_detected_encoders,
+            get_gpu_devices,
+            set_gpu_device,
             add_files_to_queue,
             remove_queue_items,
             clear_completed,
@@ -1012,19 +1087,7 @@ pub fn run() {
                     return;
                 }
 
-                let (video, audio) = encoder::detect_encoders(&detect_sink).await;
-                {
-                    let mut ve = state_for_detect.detected_video_encoders.write().await;
-                    *ve = video;
-                }
-                {
-                    let mut ae = state_for_detect.detected_audio_encoders.write().await;
-                    *ae = audio;
-                }
-                state_for_detect
-                    .encoder_detection_done
-                    .store(true, Ordering::Release);
-                let _ = handle_for_detect.emit("encoder-detection-done", ());
+                run_detection(handle_for_detect, state_for_detect).await;
             });
 
             Ok(())
