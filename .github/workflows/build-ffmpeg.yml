@@ -709,6 +709,7 @@ jobs:
           bash "$TOOLS/fetch.sh" --git https://github.com/FFmpeg/FFmpeg.git "$FFMPEG_TAG" "$FFMPEG_COMMIT" ffmpeg
           bash "$TOOLS/patch.sh" ffmpeg
           cd ffmpeg
+          # -liconv: zvbi needs the system's, which zvbi's .pc does not name.
           # --disable-autodetect: Homebrew lives in the default search path on
           # Intel runners (/usr/local), so autodetected xz/iconv/etc. would link
           # as Homebrew dylibs that users do not have.
@@ -717,7 +718,7 @@ jobs:
             --pkg-config-flags=--static \
             --extra-cflags="-I$PREFIX/include" \
             --extra-ldflags="-L$PREFIX/lib" \
-            --extra-libs="-lc++" \
+            --extra-libs="-lc++ -liconv" \
             --enable-gpl --enable-version3 \
             --enable-static --disable-shared \
             --disable-autodetect --disable-iconv \
