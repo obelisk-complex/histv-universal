@@ -8,6 +8,22 @@ Available as a desktop app and a headless CLI for servers (see [CLI-README.md](C
 
 ---
 
+## Get the app
+
+Each file is the desktop app with ffmpeg included, so there is nothing else to install.
+
+| Platform | File |
+|---|---|
+| Windows | [`histv-windows-full.zip`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-windows-full.zip) |
+| Linux | [`histv-linux-full.AppImage`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-linux-full.AppImage) |
+| Linux, sandboxed | [`histv-linux.flatpak`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-linux.flatpak) |
+| macOS, Apple Silicon | [`histv-macos-arm64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-arm64-full.dmg) |
+| macOS, Intel | [`histv-macos-x64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-x64-full.dmg) |
+
+Unzip on Windows, `chmod +x` the AppImage, or open the DMG and drag the app to Applications. The ffmpeg builds need macOS 11 or later, or Linux with glibc 2.35 or later. Command line builds and builds without ffmpeg are listed under [Download](#download).
+
+---
+
 ### Screenshots
 <details>
 
