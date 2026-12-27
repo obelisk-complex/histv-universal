@@ -1,9 +1,8 @@
-# CI. Pull requests run only what cannot be reproduced on a Linux dev machine
-# (the macOS and Windows compile checks and tests) plus two cheap guards (ffmpeg pins,
-# dependency audit). The full Linux test job runs on push to main and on
-# demand; the audit also runs weekly, because advisories are published
-# without any code change. Run the Linux steps locally before pushing: see
-# the steps of the `test` job below.
+# CI. Pushes to main, pull requests and manual runs do the full Linux test job
+# first; the macOS and Windows jobs start only once it is green. Two cheap
+# guards (ffmpeg pins, dependency audit) run beside it. The audit also runs
+# weekly, because advisories are published without any code change. Run the
+# Linux steps locally before pushing: see the steps of the `test` job below.
 name: CI
 
 on:
@@ -62,8 +61,7 @@ jobs:
           diff -q cargo-sources.json "$RUNNER_TEMP/regen.json"
 
   test:
-    # Not on pull requests: it needs nothing a Linux dev machine lacks.
-    if: github.event_name != 'pull_request' && github.event_name != 'schedule'
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
 
@@ -125,9 +123,10 @@ jobs:
       - name: Frontend JS tests
         run: node --test src/js/lib.test.js src/js/app.test.js
 
-  # Cross-platform compile check and tests
+  # Cross-platform compile check and tests. Starts only once Linux is green; a
+  # failed or skipped `test` skips this job.
   check-platforms:
-    if: github.event_name != 'schedule'
+    needs: test
     strategy:
       fail-fast: false
       matrix:
