@@ -1,0 +1,31 @@
+# cargo-audit configuration, read from ./.cargo/audit.toml relative to the
+# directory `cargo audit` runs in (CI: working-directory src-tauri).
+#
+# Warnings left on the 2.6 line, none with a patched release this line can take.
+# An advisory that is not listed here still fails or warns as usual.
+
+[advisories]
+ignore = [
+  # chrono is unmaintained (informational, no known flaw). HISTV 2.6 uses it for
+  # local timestamps in log and output names; 3.0 replaces it.
+  "RUSTSEC-2026-0543",
+
+  # number_prefix is unmaintained. Held by indicatif 0.17 (CLI progress bars);
+  # indicatif 0.18 is a breaking release, not taken on a maintenance line.
+  "RUSTSEC-2025-0119",
+
+  # proc-macro-error is unmaintained. Compile-time only, under glib-macros and
+  # gtk3-macros (GTK 3, Linux). 3.0 carries forks of both.
+  "RUSTSEC-2024-0370",
+
+  # fxhash is unmaintained, and rand 0.7.3 is unsound with a custom logger.
+  # Both run on the build host only (selectors, under tauri-utils).
+  # Guard: ci.yml "fxhash and rand 0.7 are linked into no binary".
+  "RUSTSEC-2025-0057",
+  "RUSTSEC-2026-0097",
+
+  # glib 0.18.5: unsound `VariantStrIter` impls (fixed in glib >= 0.20). The
+  # GTK 3 stack (Tauri 2 on Linux) holds glib 0.18; HISTV never iterates a
+  # string-array variant. Guard: ci.yml "No glib VariantStrIter use".
+  "RUSTSEC-2024-0429",
+]
