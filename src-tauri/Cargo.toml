@@ -71,9 +71,7 @@ glib = { version = "0.18", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# Forks kept in vendor/ (register: vendor/REGISTER.md). urlpattern 0.3.0 is held
-# by tauri-utils; the fork swaps the five unmaintained unic-* crates for
-# unicode-ident. Delete the patch when nothing resolves urlpattern 0.3.0.
+# Forks kept in vendor/ (register: vendor/REGISTER.md).
 # glib-macros 0.18.5 and gtk3-macros 0.18.2 are held by gtk 0.18 / glib 0.18 (Linux);
 # the forks report macro errors without the unmaintained proc-macro-error. Delete
 # both patches when Tauri moves to gtk 0.19.
@@ -81,7 +79,6 @@ libc = "0.2"
 # host only); the fork drops fxhash and the phf build script (and with it
 # rand 0.7.3). Delete the patch when nothing enables tauri-utils/build.
 [patch.crates-io]
-urlpattern = { path = "vendor/urlpattern" }
 glib-macros = { path = "vendor/glib-macros" }
 gtk3-macros = { path = "vendor/gtk3-macros" }
 selectors = { path = "vendor/selectors" }
