@@ -135,8 +135,17 @@ detect_encoders() {
 
 enc_works() { case "$ENC_WORKS" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
-# render_node: the node the app uses (the lowest-numbered one).
-render_node() { ls /dev/dri/renderD* 2>/dev/null | sort | head -n 1; }
+# render_node [encoder]: the node the app uses for it: the card detection
+# logged, else the first in the app's order of preference.
+render_node() {
+  local list name node
+  list=$("$CLI" --list-devices </dev/null 2>/dev/null)
+  name=$(sed -n "s/^\[detect\] ${1:-hevc_vaapi} uses //p" "$WORK/detect.log" 2>/dev/null | head -n 1)
+  node=$(printf '%s\n' "$list" | awk -v name="$name" \
+    '{ node = $2; $1 = $2 = ""; sub(/^ +/, "") } $0 == name { print node; exit }')
+  [ -n "$node" ] || node=$(printf '%s\n' "$list" | awk 'NR == 1 { print $2 }')
+  echo "$node"
+}
 
 # enc_usable <encoder>: the app's detection accepted it. av1_vulkan is not in
 # the app's priority tables (it is never chosen automatically), so detection
@@ -186,7 +195,7 @@ av1_writes_size() {
   local enc=$1 w=$2 h=$3 node out
   out="$WORK/av1-size-$enc-${w}x$h.mkv"
   if [ ! -f "$out" ]; then
-    node=$(render_node)
+    node=$(render_node "$enc")
     set --
     case "$enc" in
       av1_vaapi) set -- -vaapi_device "$node" ;;
@@ -235,10 +244,10 @@ expect_log() {
   verdict "$1" $? "log: $2"
 }
 
-# gpu_vendor: PCI vendor of the lowest render node (the one the app uses).
+# gpu_vendor: PCI vendor of the render node the app uses.
 gpu_vendor() {
   local node v
-  node=$(ls /dev/dri/renderD* 2>/dev/null | sort | head -n 1)
+  node=$(render_node)
   [ -n "$node" ] || return 0
   v=$(cat "/sys/class/drm/$(basename "$node")/device/vendor" 2>/dev/null)
   case "$v" in
