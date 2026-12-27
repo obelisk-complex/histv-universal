@@ -1003,6 +1003,8 @@ mod tests {
     fn paths_ffmpeg_would_misread_get_a_leading_dot() {
         use std::path::Path;
         let arg = |p| super::file_arg(Path::new(p));
+        // On Windows `a:` is a drive, which must stay as it is.
+        #[cfg(not(windows))]
         assert_eq!(arg("a:b.mkv"), Path::new("./a:b.mkv"));
         assert_eq!(arg("12:00/out"), Path::new("./12:00/out"));
         assert_eq!(arg("-new"), Path::new("./-new"));
