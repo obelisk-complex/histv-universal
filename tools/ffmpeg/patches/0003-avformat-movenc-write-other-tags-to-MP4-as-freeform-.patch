@@ -11,10 +11,14 @@ already reads back under the same name.
 The demuxer names an atom that is not one UTF-8 text value under that mean
 "----:mean:name" (written back as it was) or "----binary:mean:name" (not
 written), so that neither is rewritten as something else.
+
+A key that mov.c reads from a named atom the muxer does not write (sort_name,
+rating, podcast and the rest), or a reverse-DNS "mdta" key, is not written as
+a freeform atom: players would not find it there.
 ---
- libavformat/mov.c    | 22 +++++++++++++--
- libavformat/movenc.c | 78 ++++++++++++++++++++++++++++++++++++++++++++++++++++
- 2 files changed, 98 insertions(+), 2 deletions(-)
+ libavformat/mov.c    |  22 ++++++++++-
+ libavformat/movenc.c | 103 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 123 insertions(+), 2 deletions(-)
 
 diff --git a/libavformat/mov.c b/libavformat/mov.c
 index bea1290..fe91b7f 100644
@@ -84,32 +88,23 @@ index bea1290..fe91b7f 100644
      av_freep(&key);
      av_freep(&val);
 diff --git a/libavformat/movenc.c b/libavformat/movenc.c
-index 9128aa6..44f38c7 100644
+index 9128aa6..d15e1d3 100644
 --- a/libavformat/movenc.c
 +++ b/libavformat/movenc.c
-@@ -4774,6 +4774,82 @@ static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
+@@ -4774,6 +4774,107 @@ static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
      return pos ? update_size(pb, pos) : 0;
  }
  
-+/* Whether a file tag has an atom of its own, or is one the muxer makes. */
-+static int mov_tag_has_atom(AVFormatContext *s, const AVDictionaryEntry *t)
++/* Whether t is one of keys, or the form of one that names its language. */
++static int mov_tag_in(AVFormatContext *s, const AVDictionaryEntry *t,
++                      const char *const *keys, int nb_keys,
++                      int (*cmp)(const char *, const char *, size_t))
 +{
-+    static const char *const keys[] = {
-+        "title", "artist", "album_artist", "composer", "album", "date",
-+        "encoding_tool", "comment", "genre", "copyright", "grouping", "lyrics",
-+        "description", "synopsis", "show", "episode_id", "network", "keywords",
-+        "episode_sort", "season_number", "media_type", "hd_video",
-+        "gapless_playback", "compilation", "track", "disc", "tmpo", "location",
-+        /* written elsewhere, or true only of the input */
-+        "major_brand", "minor_version", "compatible_brands", "encoder",
-+        "creation_time", "timecode", "duration", "iTunSMPB", "cdec",
-+    };
-+
-+    for (int i = 0; i < FF_ARRAY_ELEMS(keys); i++) {
++    for (int i = 0; i < nb_keys; i++) {
 +        size_t len = strlen(keys[i]);
 +        const AVDictionaryEntry *base;
 +
-+        if (av_strncasecmp(t->key, keys[i], len))
++        if (cmp(t->key, keys[i], len))
 +            continue;
 +        if (!t->key[len])
 +            return 1;
@@ -120,6 +115,40 @@ index 9128aa6..44f38c7 100644
 +            return 1;
 +    }
 +    return 0;
++}
++
++/* Whether a file tag is to be kept out of the freeform atoms. */
++static int mov_tag_not_freeform(AVFormatContext *s, const AVDictionaryEntry *t)
++{
++    static const char *const written[] = {
++        "title", "artist", "album_artist", "composer", "album", "date",
++        "encoding_tool", "comment", "genre", "copyright", "grouping", "lyrics",
++        "description", "synopsis", "show", "episode_id", "network", "keywords",
++        "episode_sort", "season_number", "media_type", "hd_video",
++        "gapless_playback", "compilation", "track", "disc", "tmpo", "location",
++        /* written elsewhere, or true only of the input */
++        "major_brand", "minor_version", "compatible_brands", "encoder",
++        "creation_time", "timecode", "duration", "iTunSMPB", "cdec",
++    };
++    /* What mov.c reads from an atom of its own that is not written here. As a
++     * freeform atom, players would not find it: leave it out, for the caller
++     * to see that it is missing. */
++    static const char *const unwritten[] = {
++        "account_id", "account_type", "category", "chapter", "director",
++        "disclaimer", "edit_date", "episode_uid", "firmware", "host_computer",
++        "make", "model", "name", "original_artist", "original_format",
++        "original_source", "performers", "playback_requirements", "podcast",
++        "premiere_version", "producer", "purchase_date", "quicktime_version",
++        "rating", "sort_album", "sort_album_artist", "sort_artist",
++        "sort_composer", "sort_name", "sort_show", "subtitle", "URL",
++        "warning", "xmp",
++    };
++
++    /* A reverse-DNS name is a QuickTime "mdta" key, such as
++     * com.apple.quicktime.location.ISO6709: the same applies. */
++    return av_strstart(t->key, "com.", NULL) ||
++           mov_tag_in(s, t, written, FF_ARRAY_ELEMS(written), av_strncasecmp) ||
++           mov_tag_in(s, t, unwritten, FF_ARRAY_ELEMS(unwritten), strncmp);
 +}
 +
 +static void mov_write_freeform_string(AVIOContext *pb, const char *box,
@@ -143,7 +172,7 @@ index 9128aa6..44f38c7 100644
 +        char *own_mean = NULL;
 +        int64_t pos;
 +
-+        if (!t->key[0] || !t->value[0] || mov_tag_has_atom(s, t))
++        if (!t->key[0] || !t->value[0] || mov_tag_not_freeform(s, t))
 +            continue;
 +        /* "----:mean:name" is text under another mean, as mov.c names it;
 +         * any other "----" key it makes cannot be written back. */
@@ -170,7 +199,7 @@ index 9128aa6..44f38c7 100644
  /* iTunes meta data list */
  static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
                                AVFormatContext *s)
-@@ -4812,6 +4888,8 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
+@@ -4812,6 +4913,8 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
      mov_write_trkn_tag(pb, mov, s, 0); // track number
      mov_write_trkn_tag(pb, mov, s, 1); // disc number
      mov_write_tmpo_tag(pb, s);
