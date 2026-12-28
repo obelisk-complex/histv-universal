@@ -540,9 +540,10 @@ mod gui_commands {
         settings: encoder::BatchRequest,
     ) -> Result<fidelity::Questions, String> {
         let settings = settings.into_batch_settings();
-        let q = state.queue.read().await;
-        let detected = state.detected_video_encoders.read().await;
-        Ok(fidelity::questions(&q, &settings, &detected).await)
+        // Copies: probing a slow share must not hold up the queue.
+        let queue = state.queue.read().await.clone();
+        let detected = state.detected_video_encoders.read().await.clone();
+        Ok(fidelity::questions(&queue, &settings, &detected).await)
     }
 
     #[tauri::command]

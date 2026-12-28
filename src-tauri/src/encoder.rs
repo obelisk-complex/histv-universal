@@ -2578,7 +2578,8 @@ async fn encode_single_file(
     let item_video_bitrate_mbps = queue[idx].probe.video_bitrate_mbps;
     let item_duration_secs = queue[idx].probe.duration_secs;
     let item_is_hdr = queue[idx].probe.is_hdr;
-    let is_image_source = matches!(item_video_codec.as_str(), "gif" | "apng" | "mjpeg" | "webp");
+    // Motion JPEG is video: no still picture is queued.
+    let is_image_source = matches!(item_video_codec.as_str(), "gif" | "apng" | "webp");
     let is_animated_webp =
         item_video_codec == "webp" && item_full_path.to_lowercase().ends_with(".webp");
 
@@ -2734,9 +2735,12 @@ async fn encode_single_file(
     }
     let copied = copies_video(&queue[idx].probe, settings);
     let encodes = !copied && !is_image_source && !settings.compatibility_mode && !is_dovi_tier1;
-    let interlaced = !copied
-        && !is_image_source
-        && crate::fidelity::interlaced(std::path::Path::new(&item_full_path)).await;
+    let fields = if copied || is_image_source {
+        None
+    } else {
+        crate::fidelity::fields(std::path::Path::new(&item_full_path)).await
+    };
+    let interlaced = fields.is_some();
     // Only libx264 is known to keep interlacing.
     let codec = crate::fidelity::codec_of(&resolved);
     if encodes && interlaced && codec != "H.264" {
@@ -3626,7 +3630,10 @@ async fn encode_single_file(
             }
         }
         crate::subtitles::leave_out(&mut ffmpeg_args, &picture_subtitles);
-        crate::fidelity::keep_args(&mut ffmpeg_args, interlaced);
+        if item_video_codec == "mjpeg" {
+            crate::fidelity::pad_even(&mut ffmpeg_args);
+        }
+        crate::fidelity::keep_args(&mut ffmpeg_args, fields);
         insert_before_output(&mut ffmpeg_args, &tag_args);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
@@ -3887,7 +3894,10 @@ async fn encode_single_file(
                     render_node: None,
                 });
                 crate::subtitles::leave_out(&mut sw_args, &picture_subtitles);
-                crate::fidelity::keep_args(&mut sw_args, interlaced);
+                if item_video_codec == "mjpeg" {
+                    crate::fidelity::pad_even(&mut sw_args);
+                }
+                crate::fidelity::keep_args(&mut sw_args, fields);
                 insert_before_output(&mut sw_args, &tag_args);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));

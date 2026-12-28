@@ -53,7 +53,11 @@ impl Case {
     fn replace(&self, src: &Path, flags: &[&str]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
             .args(["--output-mode", "replace", "--overwrite", "yes"])
-            .args(["-b", "0.001"])
+            .args(if flags.contains(&"-b") {
+                &[][..]
+            } else {
+                &["-b", "0.001"][..]
+            })
             .args(flags)
             .arg(src)
             .env("HOME", self.home.path())
@@ -375,4 +379,140 @@ fn interlaced_video_can_keep_its_codec_or_be_skipped() {
     let skipped = [&flags[..], &["--interlaced", "skip"]].concat();
     c.keeps(&src, &skipped, "Skipped (interlaced)");
     assert!(!c.path("film.mkv").exists());
+}
+
+/// RGB has a colour sample for every pixel, as 4:4:4 does.
+#[test]
+fn rgb_sources_keep_full_colour() {
+    for (name, codec, pix_fmt) in [
+        ("film.mkv", "ffv1", "bgr0"),
+        ("film.mov", "qtrle", "rgb24"),
+        ("film.avi", "rawvideo", "pal8"),
+    ] {
+        let Some(c) = case() else { return };
+        let src = c.path(name);
+        #[rustfmt::skip]
+        ffmpeg(&[
+            "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1", "-pix_fmt", pix_fmt, "-c:v", codec,
+        ], &src);
+        assert_eq!(probed(&src, "pix_fmt"), pix_fmt);
+        let (out, log) = c.converts(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
+        assert_eq!(probed(&out, "pix_fmt"), "yuv444p", "{log}");
+    }
+}
+
+/// Motion JPEG in a video container is video, not a still picture.
+#[test]
+fn full_colour_motion_jpeg_converts() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.avi");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1", "-f", "lavfi", "-i", "sine=d=1",
+        "-pix_fmt", "yuvj444p", "-c:v", "mjpeg", "-c:a", "aac",
+    ], &src);
+    let (out, log) = c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
+    assert_eq!(probed(&out, "pix_fmt"), "yuv444p", "{log}");
+}
+
+#[test]
+fn interlaced_motion_jpeg_stays_interlaced() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.mov");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=2", "-vf", "setfield=tff",
+        "-pix_fmt", "yuvj422p", "-c:v", "mjpeg", "-field_order", "tt",
+    ], &src);
+    assert_eq!(probed(&src, "field_order"), "tt");
+    let flags = ["-e", "libx265", "-c", "hevc", "--container", "mkv"];
+    let (out, log) = c.converts(&src, &flags, "mkv");
+    assert_eq!(probed(&out, "codec_name"), "h264", "{log}");
+    assert_eq!(
+        frames_with(&out, "interlaced_frame=1|top_field_first=1"),
+        50,
+        "{log}"
+    );
+}
+
+/// The mean blue-difference of each field of the first frame.
+fn field_colour(video: &Path) -> Vec<f64> {
+    #[rustfmt::skip]
+    let out = run("ffmpeg", &[
+        "-nostdin", "-v", "error", "-i", text(video), "-vf",
+        "setfield=tff,separatefields,signalstats,metadata=mode=print:key=lavfi.signalstats.UAVG:file=-",
+        "-frames:v", "2", "-f", "null", "-",
+    ]);
+    out.lines()
+        .filter_map(|l| l.strip_prefix("lavfi.signalstats.UAVG="))
+        .map(|v| v.parse().unwrap())
+        .collect()
+}
+
+/// Red in one field and blue in the other must not run into each other when
+/// the colour is subsampled.
+#[test]
+fn interlaced_colour_stays_in_its_field() {
+    for (pix_fmt, flags) in [
+        ("yuv422p", &["-e", "libx264", "-c", "h264"][..]),
+        (
+            "yuv422p",
+            &["-e", "libx265", "--interlaced", "keep-codec"][..],
+        ),
+    ] {
+        let Some(c) = case() else { return };
+        let src = c.path("film.mkv");
+        let filter = format!(
+            "format={pix_fmt},geq=lum='random(1)*255':cb='if(mod(Y,2),240,90)':cr='if(mod(Y,2),110,240)',\
+             setfield=tff"
+        );
+        #[rustfmt::skip]
+        ffmpeg(&[
+            "-f", "lavfi", "-i", "nullsrc=s=320x240:r=25:d=1", "-vf", &filter,
+            "-c:v", "ffv1",
+        ], &src);
+        let had = field_colour(&src);
+        assert!((had[0] - had[1]).abs() > 100.0, "{had:?}");
+        // Enough bitrate that only the scaling can change the colour.
+        let flags = [flags, &["--container", "mkv", "-b", "4"]].concat();
+        let (out, log) = c.converts(&src, &flags, "mkv");
+        assert_eq!(probed(&out, "pix_fmt"), "yuv420p", "{log}");
+        let has = field_colour(&out);
+        for (had, has) in had.iter().zip(&has) {
+            assert!((had - has).abs() < 8.0, "{had} became {has}: {log}");
+        }
+    }
+}
+
+#[test]
+fn an_unknown_choice_in_a_job_file_is_refused() {
+    for job in [r#""interlaced":"keepcodec""#, r#""fullColour":"Fast""#] {
+        let Some(c) = case() else { return };
+        let path = c.path("job.json");
+        std::fs::write(&path, format!(r#"{{"files":[],{job}}}"#)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+            .arg("--job")
+            .arg(&path)
+            .env("HOME", c.home.path())
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "{log}");
+        assert!(log.contains("expected one of"), "{log}");
+    }
+}
+
+/// 4:2:0 needs even sides, and Motion JPEG can have odd ones.
+#[test]
+fn odd_sized_motion_jpeg_converts() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.avi");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "color=s=322x242:d=1,format=yuvj420p",
+        "-vf", "crop=321:241:0:0:exact=1", "-c:v", "mjpeg",
+    ], &src);
+    assert_eq!(probed(&src, "width"), "321");
+    let (out, log) = c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
+    assert_eq!(probed(&out, "width"), "322", "{log}");
 }
