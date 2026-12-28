@@ -17,6 +17,18 @@ const GENERATED: [&str; 9] = [
     "com.android.version",
 ];
 
+/// How far a chapter may start from where it did. Sound that begins a few
+/// milliseconds ahead of the picture shifts every time by as much.
+pub const CHAPTER_TOLERANCE_SECS: f64 = 0.1;
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Chapter {
+    /// Seconds from where the file starts, as ffmpeg carries it over.
+    pub start: f64,
+    pub end: f64,
+    pub title: String,
+}
+
 /// A camera's MP4 holds the time of recording here; elsewhere it is mostly the
 /// time the file was muxed. ffmpeg drops it unless told otherwise.
 const RECORDED: &str = "creation_time";
@@ -151,7 +163,7 @@ pub struct Tags {
     pub tracks: Vec<Track>,
     /// Whether a cover picture comes with it.
     pub cover: bool,
-    pub chapters: Vec<String>,
+    pub chapters: Vec<Chapter>,
 }
 
 impl Tags {
@@ -228,11 +240,21 @@ fn parse(json: &[u8]) -> Tags {
             })
         })
         .collect();
+    let seconds = |v: &serde_json::Value| {
+        v.as_str()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let origin = seconds(&found["format"]["start_time"]);
     let chapters = found["chapters"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|c| tag(c, "title"))
+        .map(|c| Chapter {
+            start: (seconds(&c["start_time"]) - origin).max(0.0),
+            end: (seconds(&c["end_time"]) - origin).max(0.0),
+            title: tag(c, "title"),
+        })
         .collect();
     Tags {
         mp4,
@@ -249,8 +271,8 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
     probe
         .args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
-            "format=format_name:format_tags:stream=codec_type,codec_name:stream_tags\
-             :stream_disposition=attached_pic:chapter=id:chapter_tags",
+            "format=format_name,start_time:format_tags:stream=codec_type,codec_name:stream_tags\
+             :stream_disposition=attached_pic:chapter=start_time,end_time:chapter_tags",
         )
         .arg(path)
         .stdout(std::process::Stdio::piped())
@@ -378,12 +400,33 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
             }
         }
     }
-    let (had, has) = (source.chapters.len(), output.chapters.len());
+    let mut shown = output.chapters.as_slice();
+    // The blank chapter `chapters::fill_start` puts ahead of a late first one.
+    let late = source
+        .chapters
+        .first()
+        .is_some_and(|c| c.start > CHAPTER_TOLERANCE_SECS);
+    if output.mp4 && late && shown.len() == source.chapters.len() + 1 {
+        if let Some((blank, rest)) = shown.split_first() {
+            if blank.title.is_empty() && blank.start <= CHAPTER_TOLERANCE_SECS {
+                shown = rest;
+            }
+        }
+    }
+    let (had, has) = (source.chapters.len(), shown.len());
     if has < had {
         return Err(format!("the output has {has} of {had} chapters"));
     }
-    for (n, (had, has)) in source.chapters.iter().zip(&output.chapters).enumerate() {
-        if !had.trim().is_empty() && had.trim() != has.trim() {
+    for (n, (had, has)) in source.chapters.iter().zip(shown).enumerate() {
+        if (had.start - has.start).abs() > CHAPTER_TOLERANCE_SECS {
+            return Err(format!(
+                "the output moves the start of chapter {} from {:.1}s to {:.1}s",
+                n + 1,
+                had.start,
+                has.start
+            ));
+        }
+        if !had.title.trim().is_empty() && had.title.trim() != has.title.trim() {
             return Err(format!("the output loses the title of chapter {}", n + 1));
         }
     }
@@ -598,6 +641,37 @@ mod tests {
             Err("the output has 1 of 2 chapters".to_string())
         );
         assert_eq!(survive(&one, &two), Ok(()));
+    }
+
+    #[test]
+    fn a_moved_chapter_start_is_refused_and_a_blank_one_ahead_allowed() {
+        let of = |mp4: bool, chapters: &[(f64, &str)]| Tags {
+            mp4,
+            chapters: chapters
+                .iter()
+                .map(|&(start, title)| Chapter {
+                    start,
+                    end: start + 1.0,
+                    title: title.into(),
+                })
+                .collect(),
+            ..Tags::default()
+        };
+        let source = of(false, &[(2.0, "One"), (4.0, "Two")]);
+        let moved = of(true, &[(0.0, "One"), (4.0, "Two")]);
+        assert_eq!(
+            survive(&source, &moved),
+            Err("the output moves the start of chapter 1 from 2.0s to 0.0s".to_string())
+        );
+        let filled = of(true, &[(0.0, ""), (2.0, "One"), (4.0, "Two")]);
+        assert_eq!(survive(&source, &filled), Ok(()));
+        let interior = of(true, &[(0.0, ""), (2.0, "One"), (5.0, "Two")]);
+        assert!(survive(&source, &interior).is_err());
+        // Sound that starts just ahead of the picture shifts every time.
+        assert_eq!(
+            survive(&source, &of(false, &[(2.023, "One"), (4.023, "Two")])),
+            Ok(())
+        );
     }
 
     /// MP4Box writes 0 for a number it cannot read.
