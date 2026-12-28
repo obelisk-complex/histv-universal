@@ -184,7 +184,7 @@ async fn picture_kept(check: &Check<'_>, source: &Scan, output: &Scan) -> Result
     let (had, has) = (pix_fmt(source), pix_fmt(output));
     let full = crate::fidelity::full_colour;
     if full(&had) && !full(&has) && !check.may_lose_colour && !check.compat {
-        return Err("the output loses three quarters of the colour detail".into());
+        return Err("the output loses 75% of the colour data".into());
     }
     crate::fidelity::transparency_lost(check.source, &had, check.output, &has).await?;
     crate::fidelity::layout_lost(check.source, check.output).await

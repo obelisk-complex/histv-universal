@@ -2738,7 +2738,7 @@ async fn encode_single_file(
     if encodes && interlaced && codec != "H.264" {
         match settings.interlaced.as_str() {
             "keep-codec" => sink.log(&format!(
-                "  WARNING: Interlaced: {codec} drops the label that tells players to separate the two pictures, so moving edges can show comb-shaped lines"
+                "  WARNING: Interlaced: {codec} drops the label that tells players to separate the two pictures in each frame, so moving edges can show comb-shaped lines"
             )),
             "skip" => {
                 let msg = "  Skipped (interlaced): left unconverted and unchanged";
@@ -2756,7 +2756,7 @@ async fn encode_single_file(
                     ));
                 } else {
                     sink.log(&format!(
-                        "  Interlaced: using H.264 so it stays labelled as interlaced, which {codec} would drop. H.264 needs more space for the same quality"
+                        "  Interlaced: using H.264, which stays interlaced; the file is larger. {codec} here drops the label that tells players to separate the two pictures in each frame. --interlaced changes this"
                     ));
                     resolved.codec_family = "h264".to_string();
                     resolved.encoder_name = software_fallback("h264").to_string();
@@ -2774,18 +2774,20 @@ async fn encode_single_file(
         let card = !resolved.encoder_name.starts_with("lib");
         if card && settings.full_colour == "fast" {
             may_lose_colour = true;
-            sink.log("  Full colour: encoding on the graphics card for speed, which discards three quarters of the colour detail");
+            sink.log(
+                "  Full colour: encoding on the GPU for speed, which loses 75% of the colour data",
+            );
         } else if crate::fidelity::codec_of(&resolved) == "AV1" {
-            sink.log("  WARNING: Full colour: AV1 encoding here discards three quarters of the colour detail");
+            sink.log("  WARNING: Full colour: AV1 encoding here loses 75% of the colour data");
         } else if card && stays(&resolved.encoder_name) {
             unable = Some(format!(
-                "{} would discard three quarters of the colour detail",
+                "{} would lose 75% of the colour data",
                 resolved.encoder_name
             ));
         } else {
             keeps_colour = true;
             if card {
-                sink.log("  Full colour: encoding on the processor, which is slower, to keep all colour detail. The graphics card would discard three quarters of it");
+                sink.log("  Full colour: encoding on the CPU to preserve all colour data, which takes longer than the GPU. --full-colour fast changes this");
                 resolved.encoder_name = software_fallback(&resolved.codec_family).to_string();
             }
         }
