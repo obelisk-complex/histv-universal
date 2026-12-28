@@ -129,6 +129,8 @@ printf encoded > "$last"
             threads: 0,
             low_priority: false,
             force_local: false,
+            full_colour: String::new(),
+            interlaced: String::new(),
             local_tmp: None,
             video_encoder: "h264_nvenc".into(),
             codec_family: "h264".into(),

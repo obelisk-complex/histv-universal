@@ -130,6 +130,7 @@ async fn checked(source: &Path, output: &Path) -> Result<(), String> {
         low_priority: false,
         webp: None,
         compat: false,
+        may_lose_colour: false,
         duration_secs: 0.0,
     };
     verify(&check, &Control, &Sink::default()).await
@@ -299,6 +300,8 @@ async fn replace_file(
         compatibility_mode: false,
         preserve_av1: true,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         local_tmp: None,
         video_encoder: encoder.into(),
         codec_family: "auto".into(),

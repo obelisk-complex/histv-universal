@@ -307,6 +307,8 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
         threads: 0,
         low_priority: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         local_tmp: None,
         video_encoder: encoder.to_string(),
         codec_family: family.to_string(),

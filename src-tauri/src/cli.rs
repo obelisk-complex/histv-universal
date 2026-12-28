@@ -184,6 +184,21 @@ pub struct CliArgs {
     #[arg(long = "deep-repair")]
     pub deep_repair: bool,
 
+    /// Full colour (4:4:4) source on a graphics card encoder. "preserve" keeps
+    /// all colour detail by encoding on the processor, which takes longer.
+    /// "fast" uses the card and loses three quarters of the colour detail.
+    #[arg(long = "full-colour", default_value = "preserve", value_name = "CHOICE",
+          value_parser = ["preserve", "fast"])]
+    pub full_colour: String,
+
+    /// Interlaced source headed for HEVC or AV1, which lose the interlaced
+    /// label. "h264" stays labelled and needs more space. "keep-codec" gives
+    /// smaller files, where moving edges can show comb-shaped lines. "skip"
+    /// leaves the file unconverted and unchanged.
+    #[arg(long = "interlaced", default_value = "h264", value_name = "CHOICE",
+          value_parser = ["h264", "keep-codec", "skip"])]
+    pub interlaced: String,
+
     /// HW encoder failure policy
     #[arg(long = "fallback", default_value = "ask", value_name = "POLICY")]
     pub fallback: FallbackPolicy,
@@ -414,6 +429,10 @@ pub struct JobFile {
     pub compat: Option<bool>,
     #[serde(default)]
     pub preserve_av1: Option<bool>,
+    #[serde(default)]
+    pub full_colour: Option<String>,
+    #[serde(default)]
+    pub interlaced: Option<String>,
 }
 
 /// Load a job file from disk.
@@ -469,6 +488,8 @@ pub fn export_job_file(args: &CliArgs, path: &std::path::Path) -> Result<(), Str
         precision_mode: Some(args.precision_mode),
         compat: Some(args.compat),
         preserve_av1: Some(args.preserve_av1),
+        full_colour: Some(args.full_colour.clone()),
+        interlaced: Some(args.interlaced.clone()),
     };
 
     let json = serde_json::to_string_pretty(&job)

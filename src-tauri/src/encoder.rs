@@ -109,6 +109,10 @@ const AUDIO_ENCODERS: &[&str] = &["ac3", "eac3", "aac"];
 const TONEMAP_HABLE: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p";
 /// The same conversion for a source whose output stays above 8 bits.
+const TONEMAP_HABLE_444: &str =
+    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv444p";
+const TONEMAP_HABLE_444_10BIT: &str =
+    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv444p10le";
 const TONEMAP_HABLE_10BIT: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
 
@@ -880,7 +884,11 @@ pub fn x265_refusal_applies(
 }
 
 /// Whether the video is stream-copied when written as `family`.
-fn copies_video(probe: &crate::probe::ProbeResult, family: &str, settings: &BatchSettings) -> bool {
+pub(crate) fn copies_video(
+    probe: &crate::probe::ProbeResult,
+    family: &str,
+    settings: &BatchSettings,
+) -> bool {
     let decision = decide_encode_strategy(
         probe.video_bitrate_mbps,
         settings.threshold,
@@ -3049,6 +3057,10 @@ pub struct BatchRequest {
     pub preserve_av1: bool,
     #[serde(default)]
     pub force_local: bool,
+    #[serde(default)]
+    pub full_colour: String,
+    #[serde(default)]
+    pub interlaced: String,
     // GUI-only post-batch fields (not part of BatchSettings)
     #[serde(default)]
     pub show_toast: bool,
@@ -3120,6 +3132,8 @@ impl BatchRequest {
             preserve_av1: self.preserve_av1,
             force_local: self.force_local,
             local_tmp: None,
+            full_colour: self.full_colour,
+            interlaced: self.interlaced,
         }
     }
 }
@@ -3148,6 +3162,12 @@ pub struct BatchSettings {
     /// Where remote files are staged (`--local-tmp`). `None` uses
     /// `HISTV_TMP`, then the system temp directory.
     pub local_tmp: Option<std::path::PathBuf>,
+    /// Full colour source, graphics card encoder: "fast" uses the card.
+    /// Anything else keeps the colour.
+    pub full_colour: String,
+    /// Interlaced source headed for HEVC or AV1: "keep-codec", "skip", or
+    /// anything else for H.264.
+    pub interlaced: String,
     pub video_encoder: String,
     pub codec_family: String,
     pub audio_encoder: String,
@@ -3449,6 +3469,8 @@ async fn handle_post_encode(
     deliver_later: bool,
     // The animated WebP pipeline produced the output.
     is_animated_webp: bool,
+    // The user chose speed over full colour for this file.
+    may_lose_colour: bool,
     // Whether a file was at `output_file` when the overwrite question was
     // settled.
     dest_existed: bool,
@@ -3684,8 +3706,8 @@ async fn handle_post_encode(
             remux_args.extend(["-c:v".into(), "copy".into()]);
             remux_args.extend(subtitle_args(&queue[idx].probe.subtitle_codecs, ext == "mp4").0);
             remux_args.extend(audio_codec);
-            if ext == "mp4" && queue[idx].probe.dovi_profile.is_some() {
-                // Keep the source's DV configuration record (movenc drops it otherwise).
+            if ext == "mp4" {
+                // movenc drops the DV record and the 3D boxes otherwise.
                 remux_args.extend(["-strict".into(), "unofficial".into()]);
             }
             remux_args.extend(mkv_dovi_tag_args(
@@ -3955,6 +3977,7 @@ async fn handle_post_encode(
                         threads: settings.threads,
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
+                        may_lose_colour,
                         duration_secs: item_duration_secs,
                         webp: is_animated_webp.then(|| {
                             let probe = &queue[idx].probe;
@@ -4401,6 +4424,71 @@ async fn encode_single_file(
         }
     }
 
+    let copied = copies_video(&queue[idx].probe, &resolved.source_family, settings);
+    let encodes = !copied && !is_image_source && !settings.compatibility_mode && !keeps_dovi;
+    let interlaced = !copied
+        && !is_image_source
+        && crate::fidelity::interlaced(std::path::Path::new(&item_full_path)).await;
+    // Only libx264 is known to keep interlacing.
+    let codec = crate::fidelity::codec_of(&resolved);
+    if encodes && interlaced && codec != "H.264" {
+        match settings.interlaced.as_str() {
+            "keep-codec" => sink.log(&format!(
+                "  WARNING: Interlaced: {codec} drops the label that tells players to separate the two pictures in each frame, so moving edges can show comb-shaped lines"
+            )),
+            "skip" => {
+                let msg = "  Skipped (interlaced): left unconverted and unchanged";
+                sink.log(msg);
+                write_log(log_writer, msg);
+                queue[idx].status = QueueItemStatus::Skipped;
+                sink.queue_item_updated(idx, "Skipped");
+                return EncodeFileResult::Skipped;
+            }
+            _ => {
+                if stays(&resolved.encoder_name) {
+                    unable = Some(format!(
+                        "{} cannot keep this file interlaced",
+                        resolved.encoder_name
+                    ));
+                } else {
+                    sink.log(&format!(
+                        "  Interlaced: using H.264, which stays interlaced; the file is larger. {codec} here drops the label that tells players to separate the two pictures in each frame. --interlaced changes this"
+                    ));
+                    resolved.codec_family = "h264".to_string();
+                    resolved.source_family = "h264".to_string();
+                    resolved.encoder_name = software_fallback("h264").to_string();
+                }
+            }
+        }
+    }
+    if interlaced && resolved.encoder_name.starts_with("h264_") && !stays(&resolved.encoder_name) {
+        sink.log("  Interlaced: using libx264, which keeps it interlaced");
+        resolved.encoder_name = software_fallback("h264").to_string();
+    }
+    let mut keeps_colour = false;
+    let mut may_lose_colour = false;
+    if encodes && crate::fidelity::full_colour(&item_pix_fmt) {
+        let card = !resolved.encoder_name.starts_with("lib");
+        if card && settings.full_colour == "fast" {
+            may_lose_colour = true;
+            sink.log(
+                "  Full colour: encoding on the GPU for speed, which loses 75% of the colour data",
+            );
+        } else if crate::fidelity::codec_of(&resolved) == "AV1" {
+            sink.log("  WARNING: Full colour: AV1 encoding here loses 75% of the colour data");
+        } else if card && stays(&resolved.encoder_name) {
+            unable = Some(format!(
+                "{} would lose 75% of the colour data",
+                resolved.encoder_name
+            ));
+        } else {
+            keeps_colour = true;
+            if card {
+                sink.log("  Full colour: encoding on the CPU to preserve all colour data, which takes longer than the GPU. --full-colour fast changes this");
+                resolved.encoder_name = software_fallback(&resolved.codec_family).to_string();
+            }
+        }
+    }
     // Per-file pixel format and optional tonemap filter (#1, #2).
     // Compatibility mode forces SDR output — H.264 "compat" targets devices
     // that don't support 10-bit/HDR, so tonemap regardless of preserve_hdr.
@@ -4429,6 +4517,21 @@ async fn encode_single_file(
     } else {
         // SDR source
         ("yuv420p", None)
+    };
+
+    let (file_pix_fmt, tonemap_filter) = if keeps_colour {
+        (
+            match file_pix_fmt {
+                "p010le" => "yuv444p10le",
+                _ => "yuv444p",
+            },
+            tonemap_filter.map(|f| match f {
+                TONEMAP_HABLE => TONEMAP_HABLE_444,
+                _ => TONEMAP_HABLE_444_10BIT,
+            }),
+        )
+    } else {
+        (file_pix_fmt, tonemap_filter)
     };
 
     // Determine encoding strategy
@@ -5396,6 +5499,7 @@ async fn encode_single_file(
             subtitle_codecs: &queue[idx].probe.subtitle_codecs,
             card: card.as_ref(),
         });
+        crate::fidelity::keep_args(&mut ffmpeg_args, interlaced);
         insert_before_output(&mut ffmpeg_args, &tag_args);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
@@ -5708,6 +5812,7 @@ async fn encode_single_file(
                     subtitle_codecs: &queue[idx].probe.subtitle_codecs,
                     card: None,
                 });
+                crate::fidelity::keep_args(&mut sw_args, interlaced);
                 insert_before_output(&mut sw_args, &tag_args);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
@@ -5832,6 +5937,7 @@ async fn encode_single_file(
         &source_path,
         output_dir_override.is_some(),
         is_animated_webp,
+        may_lose_colour,
         // A per-file local folder starts empty; delivery checks the real
         // destination.
         *dest_existed || output_dir_override.is_some(),

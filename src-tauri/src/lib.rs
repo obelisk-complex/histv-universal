@@ -9,6 +9,7 @@ pub mod dovi_tools;
 pub mod encoder;
 pub mod events;
 pub mod ffmpeg;
+pub mod fidelity;
 pub mod gpu;
 #[cfg(feature = "dovi")]
 pub mod hdr10plus_pipeline;
@@ -542,6 +543,18 @@ mod gui_commands {
         encoder::encoder_writes_size(&encoder, width, height).await
     }
 
+    /// What the pending files would lose that the user can choose about.
+    #[tauri::command]
+    pub async fn encode_questions(
+        state: tauri::State<'_, Arc<AppState>>,
+        settings: encoder::BatchRequest,
+    ) -> Result<fidelity::Questions, String> {
+        let settings = settings.into_batch_settings();
+        let q = state.queue.read().await;
+        let detected = state.detected_video_encoders.read().await;
+        Ok(fidelity::questions(&q, &settings, &detected).await)
+    }
+
     #[tauri::command]
     pub async fn start_batch(
         app: tauri::AppHandle,
@@ -1073,6 +1086,7 @@ pub fn run() {
             repair_tags,
             deep_repair_tags,
             preflight_check,
+            encode_questions,
             start_batch,
             cancel_current,
             cancel_all,

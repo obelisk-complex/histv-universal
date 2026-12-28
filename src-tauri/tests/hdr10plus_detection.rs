@@ -193,6 +193,8 @@ fn hdr10plus_starting_at_picture_10_is_found_and_the_source_kept() {
         threads: 0,
         low_priority: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         local_tmp: None,
         video_encoder: "libx265".into(),
         codec_family: "hevc".into(),

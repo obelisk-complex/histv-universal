@@ -663,6 +663,8 @@ fn run_clip(
         threads: 0,
         low_priority: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         local_tmp: None,
         video_encoder: encoder.into(),
         codec_family: "hevc".into(),

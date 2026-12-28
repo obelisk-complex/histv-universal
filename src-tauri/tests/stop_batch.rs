@@ -125,6 +125,8 @@ exec sleep 60
         threads: 0,
         low_priority: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         local_tmp: None,
         video_encoder: "libx264".into(),
         codec_family: "h264".into(),

@@ -38,6 +38,8 @@ pub struct Check<'a> {
     pub webp: Option<(f64, (u32, u32))>,
     /// Compatibility mode: subtitle styling and fonts are not carried, by choice.
     pub compat: bool,
+    /// The user chose speed over full colour for this file.
+    pub may_lose_colour: bool,
     /// The source's length as probed, for progress. Zero when not known.
     pub duration_secs: f64,
 }
@@ -112,6 +114,10 @@ pub async fn verify(
         return Err("the original is cut short".into());
     }
     if let Some((wanted, size)) = check.webp {
+        let info = crate::webp_decode::probe_webp(check.source)?;
+        if info.is_some_and(|i| i.has_alpha) {
+            return Err("the output loses the transparency".into());
+        }
         let meter = Meter::new(check, sink, "Reading the new file");
         let mut output = scan(check.output, control, meter).await?;
         measure(&mut output, check.output, control).await?;
@@ -146,6 +152,7 @@ pub async fn verify(
     measure(&mut source, check.source, control).await?;
     measure(&mut output, check.output, control).await?;
     compare(&source, &output, check.compat)?;
+    picture_kept(check, &source, &output).await?;
     let tags = crate::tags::read(check.source).await?;
     crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
     if tags.mp4 {
@@ -166,6 +173,21 @@ pub async fn verify(
         crate::subtitles::every_line_shown(had, has)?;
     }
     Ok(())
+}
+
+/// Colour detail, transparency and 3D layout.
+async fn picture_kept(check: &Check<'_>, source: &Scan, output: &Scan) -> Result<(), String> {
+    let pix_fmt = |scan: &Scan| {
+        let video = scan.kind("video").find(|s| !s.cover_art);
+        video.map_or_else(String::new, |s| s.pix_fmt.clone())
+    };
+    let (had, has) = (pix_fmt(source), pix_fmt(output));
+    let full = crate::fidelity::full_colour;
+    if full(&had) && !full(&has) && !check.may_lose_colour && !check.compat {
+        return Err("the output loses three quarters of the colour detail".into());
+    }
+    crate::fidelity::transparency_lost(check.source, &had, check.output, &has).await?;
+    crate::fidelity::layout_lost(check.source, check.output).await
 }
 
 fn could_not_run(e: std::io::Error) -> String {
@@ -678,21 +700,24 @@ async fn shapes(
     n: usize,
     control: &dyn BatchControl,
     mut meter: Meter<'_>,
-) -> Result<(Vec<Shape>, u8), String> {
+) -> Result<(Vec<Shape>, u8, usize), String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", &format!("V:{n}")])
         .args(["-threads", &check.threads.to_string()])
         .args([
             "-show_entries",
-            "frame=width,height,sample_aspect_ratio,pix_fmt,best_effort_timestamp_time",
+            "frame=width,height,sample_aspect_ratio,pix_fmt,best_effort_timestamp_time\
+             :frame_side_data=side_data_type",
         ])
         .args(["-of", "compact"])
         .arg(path);
     below_normal(&mut cmd, check.low_priority);
     let mut found = Vec::new();
     let mut deepest = 8;
+    let mut captioned = 0;
     run(cmd, check.low_priority, control, |line| {
         meter.frame(line);
+        captioned += usize::from(line.contains("Closed Captions"));
         if let Some(shape) = shape(line).filter(|s| !found.contains(s)) {
             found.push(shape);
         }
@@ -701,7 +726,7 @@ async fn shapes(
         }
     })
     .await?;
-    Ok((found, deepest))
+    Ok((found, deepest, captioned))
 }
 
 /// Each pixel aspect the bitstream of video track `n` states at a keyframe.
@@ -806,12 +831,15 @@ async fn same_shape_changes(
         .any(|f| source.format.contains(f));
     for (n, (a, b)) in source.kind("video").zip(output.kind("video")).enumerate() {
         let meter = Meter::new(check, sink, "Checking the original's picture");
-        let (had, deepest) = shapes(check, check.source, n, control, meter).await?;
+        let (had, deepest, captions) = shapes(check, check.source, n, control, meter).await?;
         // `compare` has only the depth the header states, the first part's.
         let deeper = !check.compat && deepest > crate::probe::bit_depth(&b.pix_fmt);
-        if had.len() > 1 || deeper {
+        if had.len() > 1 || deeper || captions > 0 {
             let meter = Meter::new(check, sink, "Checking the new file's picture");
-            let (has, kept) = shapes(check, check.output, n, control, meter).await?;
+            let (has, kept, has_captions) = shapes(check, check.output, n, control, meter).await?;
+            if has_captions < captions {
+                return Err("the output loses the closed captions".into());
+            }
             if deeper && kept < deepest {
                 return Err(format!(
                     "the output is {kept}-bit and the original is {deepest}-bit"

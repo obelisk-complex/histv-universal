@@ -50,6 +50,16 @@ pub struct AppConfig {
     /// The graphics card to encode on (`gpu::Card::id`); empty: automatic.
     #[serde(default)]
     pub gpu_device: String,
+    /// "ask", "preserve" or "fast".
+    #[serde(default = "ask")]
+    pub full_colour: String,
+    /// "ask", "h264", "keep-codec" or "skip".
+    #[serde(default = "ask")]
+    pub interlaced: String,
+}
+
+fn ask() -> String {
+    "ask".to_string()
 }
 
 impl Default for AppConfig {
@@ -86,6 +96,8 @@ impl Default for AppConfig {
             preserve_av1: false,
             force_local: false,
             gpu_device: String::new(),
+            full_colour: ask(),
+            interlaced: ask(),
         }
     }
 }
