@@ -419,9 +419,11 @@ pub fn carry_args(tags: &Tags, to_mp4: bool) -> Vec<String> {
             }
         }
     }
-    // ffmpeg writes other tags to MP4 only as "mdta" keys, and then writes no
-    // cover and none of the atoms players read. So only where there are
-    // neither; otherwise the completeness check names the tag it misses.
+    // Unpatched ffmpeg writes other tags to MP4 only as "mdta" keys, and then
+    // writes no cover and none of the atoms players read. So only where there
+    // are neither; otherwise the completeness check names the tag it misses.
+    // HISTV's own ffmpeg (tools/ffmpeg/patches/, from n8.1.4) also writes them
+    // beside both, as "----" atoms, with no argument here.
     let (standard, custom): (Vec<&str>, Vec<&str>) = tags
         .file
         .iter()
