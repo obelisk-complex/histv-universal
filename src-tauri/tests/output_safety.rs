@@ -154,6 +154,8 @@ fn settings(mode: &str, out: &Path, encoder: &str, family: &str) -> BatchSetting
         threads: 0,
         low_priority: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         video_encoder: encoder.to_string(),
         codec_family: family.to_string(),
         audio_encoder: "auto".to_string(),

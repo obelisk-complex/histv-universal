@@ -112,6 +112,8 @@ fn settings(out: &std::path::Path) -> BatchSettings {
         threads: 0,
         low_priority: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         video_encoder: "libx264".into(),
         codec_family: "h264".into(),
         audio_encoder: "auto".into(),

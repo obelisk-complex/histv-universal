@@ -129,6 +129,8 @@ case "$last" in *.mkv|*.mp4) printf encoded > "$last" ;; esac
             threads: 0,
             low_priority: false,
             force_local: false,
+            full_colour: String::new(),
+            interlaced: String::new(),
             video_encoder: "av1_vaapi".into(),
             codec_family: "av1".into(),
             audio_encoder: "auto".into(),

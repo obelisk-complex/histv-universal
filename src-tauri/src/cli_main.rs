@@ -381,6 +381,8 @@ fn file_settings(
         &encoder::BatchSettings {
             compatibility_mode: args.compat,
             preserve_av1: args.preserve_av1,
+            full_colour: args.full_colour.clone(),
+            interlaced: args.interlaced.clone(),
             precision_mode: args.precision_mode,
             output_folder: String::new(),
             output_mode: String::new(),
@@ -971,6 +973,8 @@ fn run_batch(
         precision_mode: args.precision_mode,
         compatibility_mode: args.compat,
         preserve_av1: args.preserve_av1,
+        full_colour: args.full_colour.clone(),
+        interlaced: args.interlaced.clone(),
         force_local: false,
     };
 
@@ -1247,6 +1251,12 @@ fn merge_job_into_args(args: &mut cli::CliArgs, job: &cli::JobFile) {
     }
     if let Some(pav1) = job.preserve_av1 {
         args.preserve_av1 = pav1;
+    }
+    if let Some(choice) = &job.full_colour {
+        args.full_colour = choice.clone();
+    }
+    if let Some(choice) = &job.interlaced {
+        args.interlaced = choice.clone();
     }
     if job.post_command.is_some() {
         eprintln!("Warning: post_command in job files is ignored for security; use --post-command on the CLI instead");

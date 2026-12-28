@@ -232,6 +232,8 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
         compatibility_mode: options.compat,
         preserve_av1: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         video_encoder: "auto".into(),
         codec_family: "auto".into(),
         audio_encoder: "auto".into(),

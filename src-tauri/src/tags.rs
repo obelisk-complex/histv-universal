@@ -67,6 +67,37 @@ const MP4_TAGS: [&str; 27] = [
     "location-eng",
 ];
 
+/// What a player does with a track, as far as ffprobe names it. "default" and
+/// cover art are the muxer's own business.
+const FLAGS: [&str; 11] = [
+    "dub",
+    "original",
+    "comment",
+    "lyrics",
+    "karaoke",
+    "forced",
+    "hearing_impaired",
+    "visual_impaired",
+    "clean_effects",
+    "captions",
+    "descriptions",
+];
+
+/// Track tags that are compared elsewhere or written by whatever made the file.
+const TRACK_OWN: [&str; 11] = [
+    "language",
+    "title",
+    "name",
+    "creation_time",
+    "mimetype",
+    "filename",
+    "rotate",
+    "source_id",
+    "alpha_mode",
+    "stereo_mode",
+    "reel_name",
+];
+
 /// The same language under ISO 639-2's two codes.
 const LANGUAGE_PAIRS: [(&str, &str); 20] = [
     ("alb", "sqi"),
@@ -133,6 +164,9 @@ pub struct Track {
     pub handler: String,
     /// Empty when undetermined.
     pub language: String,
+    pub flags: Vec<&'static str>,
+    /// Tags someone added to the track.
+    pub custom: Vec<(String, String)>,
 }
 
 impl Track {
@@ -227,7 +261,23 @@ fn parse(json: &[u8]) -> Tags {
                 _ => return None,
             };
             let language = tag(s, "language");
+            let flags = FLAGS
+                .into_iter()
+                .filter(|f| s["disposition"][*f] == 1)
+                .collect();
+            let custom = s["tags"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| {
+                    let key = k.to_ascii_lowercase();
+                    !generated(&key) && !TRACK_OWN.contains(&key.as_str())
+                })
+                .map(|(k, v)| (k.clone(), text(v)))
+                .collect();
             Some(Track {
+                flags,
+                custom,
                 kind,
                 codec: text(&s["codec_name"]),
                 title: tag(s, "title"),
@@ -272,7 +322,7 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
         .args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
             "format=format_name,start_time:format_tags:stream=codec_type,codec_name:stream_tags\
-             :stream_disposition=attached_pic:chapter=start_time,end_time:chapter_tags",
+             :stream_disposition:chapter=start_time,end_time:chapter_tags",
         )
         .arg(path)
         .stdout(std::process::Stdio::piped())
@@ -395,6 +445,24 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
             if !had.language.is_empty() && !same_language(&had.code(), &has.code()) {
                 return Err(format!(
                     "the output loses the language of {word} track {}",
+                    n + 1
+                ));
+            }
+            if let Some(flag) = had.flags.iter().find(|f| !has.flags.contains(f)) {
+                return Err(format!(
+                    "the output loses the {} flag of {word} track {}",
+                    flag.replace('_', " "),
+                    n + 1
+                ));
+            }
+            let lost = had.custom.iter().find(|(key, value)| {
+                !has.custom
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value)
+            });
+            if let Some((key, _)) = lost {
+                return Err(format!(
+                    "the output loses the {key} tag of {word} track {}",
                     n + 1
                 ));
             }
@@ -528,7 +596,7 @@ pub fn mp4box_tags(tags: &Tags) -> String {
                 ("compilation", "1") => "yes",
                 ("compilation", "0") => "no",
                 ("compilation", _) => return None,
-                ("season" | "episode", v) if v.parse::<u8>().is_err() => return None,
+                ("season" | "episode", v) if v.parse::<u32>().is_err() => return None,
                 _ => value,
             };
             Some(format!("{name}={}\n", value.replace(['\r', '\n'], " ")))
@@ -697,8 +765,8 @@ mod tests {
 
     /// MP4Box writes all four bytes, but ffprobe reads the last one only.
     #[test]
-    fn mp4box_is_given_no_number_above_a_byte() {
-        let source = tags(r#"{"format":{"tags":{"season_number":"2020","episode_sort":"255"}}}"#);
-        assert_eq!(mp4box_tags(&source), "episode=255\n");
+    fn mp4box_is_given_whole_seasons_and_episodes() {
+        let source = tags(r#"{"format":{"tags":{"season_number":"2020","episode_sort":"256"}}}"#);
+        assert_eq!(mp4box_tags(&source), "season=2020\nepisode=256\n");
     }
 }

@@ -107,6 +107,8 @@ fn settings(encoder: &str, case: &Case) -> BatchSettings {
         compatibility_mode: false,
         preserve_av1: false,
         force_local: false,
+        full_colour: String::new(),
+        interlaced: String::new(),
         video_encoder: encoder.into(),
         codec_family: "hevc".into(),
         audio_encoder: "auto".into(),

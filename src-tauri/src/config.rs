@@ -45,6 +45,16 @@ pub struct AppConfig {
     pub preserve_av1: bool,
     #[serde(default)]
     pub force_local: bool,
+    /// "ask", "preserve" or "fast".
+    #[serde(default = "ask")]
+    pub full_colour: String,
+    /// "ask", "h264", "keep-codec" or "skip".
+    #[serde(default = "ask")]
+    pub interlaced: String,
+}
+
+fn ask() -> String {
+    "ask".to_string()
 }
 
 impl Default for AppConfig {
@@ -79,6 +89,8 @@ impl Default for AppConfig {
             compatibility_mode: false,
             preserve_av1: false,
             force_local: false,
+            full_colour: ask(),
+            interlaced: ask(),
         }
     }
 }
