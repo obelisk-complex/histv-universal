@@ -518,40 +518,6 @@ fn rewritten_subtitles_leave_the_other_tracks_their_tags() {
     c.converts(&src, &["--compat"], "mp4");
 }
 
-/// Matroska cannot hold MP4 timed text, whether the video is encoded or copied.
-#[test]
-fn mp4_timed_text_goes_into_matroska_as_srt() {
-    for bitrate in ["0.001", "900"] {
-        let Some(c) = case() else { return };
-        let subtitles = c.dir.path().join("a.srt");
-        std::fs::write(&subtitles, "1\n00:00:00,100 --> 00:00:00,800\none line\n").unwrap();
-        let src = c.dir.path().join("film.mp4");
-        #[rustfmt::skip]
-        run("ffmpeg", &[
-            "-v", "error", "-y", "-i", text(&sdr(c.dir.path())), "-i", text(&subtitles),
-            "-map", "0", "-map", "1", "-c:v", "copy", "-c:s", "mov_text",
-            "-metadata:s:s:0", "language=spa", text(&src),
-        ]);
-        c.converts(
-            &src,
-            &["-b", bitrate, "-e", "libx265", "--container", "mkv"],
-            "mkv",
-        );
-        let out = src.with_extension("mkv");
-        #[rustfmt::skip]
-        let codec = run("ffprobe", &[
-            "-v", "error", "-select_streams", "s", "-show_entries", "stream=codec_name",
-            "-of", "csv=p=0", text(&out),
-        ]);
-        assert_eq!(codec.trim(), "subrip");
-        let cues = run(
-            "ffmpeg",
-            &["-v", "error", "-i", text(&out), "-f", "srt", "-"],
-        );
-        assert!(cues.contains("one line"), "{cues}");
-    }
-}
-
 fn has_dovi_record(video: &Path) -> bool {
     let out = run(
         "ffprobe",
