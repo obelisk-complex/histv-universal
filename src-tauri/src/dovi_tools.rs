@@ -527,7 +527,13 @@ pub async fn download_mp4box(sink: &dyn EventSink) -> Result<(), String> {
         &bytes,
         &target_dir,
         sink,
-        "dpkg",
+        &|| {
+            // The C locale keeps dpkg's messages as `extract_from_deb` reads them.
+            let mut dpkg = std::process::Command::new("dpkg");
+            dpkg.env("LC_ALL", "C");
+            dpkg
+        },
+        &|| std::process::Command::new("apt-get"),
         Path::new("/usr/bin/MP4Box"),
         &can_execute,
     )?;
@@ -609,14 +615,16 @@ fn replace_gpac(
 ///
 /// GPAC's MP4Box is dynamically linked against libgpac and other system libs,
 /// so standalone extraction doesn't work reliably. Strategy:
-/// 1. Try `dpkg -i` (needs root/sudo), which installs to `system_mp4box`
+/// 1. Try `dpkg -i` (needs root/sudo), which installs to `system_mp4box`, with
+///    `apt-get install -f` for missing dependencies
 /// 2. Fall back to `dpkg-deb -x` + a local install in `target_dir/gpac`
 #[cfg(all(feature = "downloader", target_os = "linux"))]
 fn extract_from_deb(
     deb_bytes: &[u8],
     target_dir: &Path,
     sink: &dyn EventSink,
-    dpkg: &str,
+    dpkg: &dyn Fn() -> std::process::Command,
+    apt_get: &dyn Fn() -> std::process::Command,
     system_mp4box: &Path,
     runs: &dyn Fn(&Path) -> bool,
 ) -> Result<PathBuf, String> {
@@ -631,22 +639,34 @@ fn extract_from_deb(
     // Strategy 1: try dpkg -i for a full system install
     // (This puts MP4Box in /usr/bin where our resolver will find it)
     sink.log("[dovi] Attempting system install via dpkg...");
-    let dpkg_result = std::process::Command::new(dpkg)
-        .args(["-i", &deb_path.to_string_lossy()])
-        .output();
+    let dpkg_result = dpkg().args(["-i", &deb_path.to_string_lossy()]).output();
 
+    // What the user has to do if apt-get could not finish the install.
+    let mut unfinished = None;
     if let Ok(o) = dpkg_result {
-        if o.status.success() {
-            // dpkg succeeded - fix any missing deps if dpkg flagged them
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            if stderr.contains("dependency problems") {
-                let _ = std::process::Command::new("apt-get")
-                    .args(["install", "-f", "-y"])
-                    .output();
+        // dpkg only gets as far as checking dependencies as root, and then
+        // leaves the package unconfigured: apt-get installs what is missing,
+        // or removes the package.
+        let unmet = String::from_utf8_lossy(&o.stderr).contains("dependency problems");
+        if unmet {
+            sink.log("[dovi] GPAC needs more packages; running apt-get install -f...");
+            let repair = apt_get().args(["install", "-f", "-y"]).output();
+            if !repair.is_ok_and(|r| r.status.success()) {
+                unfinished = Some(
+                    "apt-get could not finish installing GPAC: run \
+                     'sudo apt-get install -f' in a terminal",
+                );
             }
+        }
+        let installed = o.status.success();
+        let works = (installed || unmet) && runs(system_mp4box);
+        if installed || works {
             // TempDir auto-cleans on drop
             sink.log("[dovi] GPAC installed system-wide via dpkg");
-            return if runs(system_mp4box) {
+            if let Some(advice) = unfinished {
+                sink.log(&format!("[dovi] WARNING: {advice}"));
+            }
+            return if works {
                 Ok(system_mp4box.to_path_buf())
             } else {
                 Err(not_running_error())
@@ -655,8 +675,26 @@ fn extract_from_deb(
     }
 
     // Strategy 2: extract the .deb contents and copy MP4Box + libgpac
-    sink.log("[dovi] System install failed (no root?), extracting locally...");
-    let deb_extract = tmp_dir.path().join("deb_contents");
+    sink.log("[dovi] System install failed, extracting locally...");
+    let local = extract_deb_locally(&deb_path, tmp_dir.path(), target_dir, sink, runs);
+    if let Some(advice) = unfinished {
+        sink.log(&format!("[dovi] WARNING: {advice}"));
+        return local.map_err(|e| format!("{e}. {advice}"));
+    }
+    local
+}
+
+/// Unpack the .deb under `work_dir` and install its MP4Box into
+/// `target_dir/gpac`.
+#[cfg(all(feature = "downloader", target_os = "linux"))]
+fn extract_deb_locally(
+    deb_path: &Path,
+    work_dir: &Path,
+    target_dir: &Path,
+    sink: &dyn EventSink,
+    runs: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, String> {
+    let deb_extract = work_dir.join("deb_contents");
     let _ = std::fs::create_dir_all(&deb_extract);
 
     let output = std::process::Command::new("dpkg-deb")
@@ -671,7 +709,7 @@ fn extract_from_deb(
         Ok(o) if o.status.success() => true,
         _ => {
             sink.log("[dovi] dpkg-deb not available, trying ar + tar...");
-            extract_deb_manual(&deb_path, &deb_extract)?
+            extract_deb_manual(deb_path, &deb_extract)?
         }
     };
 
@@ -680,7 +718,6 @@ fn extract_from_deb(
     }
 
     let mp4box = install_deb_contents(&deb_extract, target_dir, runs)?;
-    // TempDir auto-cleans on drop
     sink.log("[dovi] MP4Box extracted locally with wrapper script");
     Ok(mp4box)
 }
@@ -828,9 +865,41 @@ fn extract_from_pkg(pkg_bytes: &[u8], target_dir: &Path) -> Result<PathBuf, Stri
     install_gpac(&expand_dir, target_dir, "MP4Box", &can_execute)
 }
 
+/// Where 7-Zip can be, in the order to try: `7z` on PATH, then the 7-Zip
+/// directory under each of `program_files`. Its installer does not add it to
+/// PATH.
+#[cfg(all(feature = "downloader", any(test, target_os = "windows")))]
+fn seven_zip_candidates(program_files: [Option<PathBuf>; 2]) -> Vec<PathBuf> {
+    let installed = program_files
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join("7-Zip").join("7z.exe"));
+    std::iter::once(PathBuf::from("7z"))
+        .chain(installed)
+        .collect()
+}
+
+/// Unpack with the first of `candidates` that starts. `run` answers whether
+/// the unpacking succeeded.
+#[cfg(all(feature = "downloader", any(test, target_os = "windows")))]
+fn run_seven_zip(
+    candidates: &[PathBuf],
+    run: &dyn Fn(&Path) -> std::io::Result<bool>,
+) -> Result<(), String> {
+    match candidates.iter().find_map(|c| run(c).ok()) {
+        Some(true) => Ok(()),
+        Some(false) => Err("7-Zip could not unpack the GPAC installer. \
+                            Install GPAC from gpac.io instead"
+            .to_string()),
+        None => Err("7-Zip was not found. Install 7-Zip and try again, \
+                     or install GPAC from gpac.io"
+            .to_string()),
+    }
+}
+
 /// Extract MP4Box from a Windows installer.
-/// The GPAC Windows installer is NSIS-based. We use 7z to extract if available,
-/// otherwise prompt the user to install GPAC manually.
+/// The GPAC Windows installer is NSIS-based. We use 7-Zip to extract it, or ask
+/// for 7-Zip or GPAC to be installed.
 #[cfg(all(feature = "downloader", target_os = "windows"))]
 fn extract_from_exe(exe_bytes: &[u8], target_dir: &Path) -> Result<PathBuf, String> {
     let tmp_dir =
@@ -840,24 +909,20 @@ fn extract_from_exe(exe_bytes: &[u8], target_dir: &Path) -> Result<PathBuf, Stri
     std::fs::write(&exe_path, exe_bytes).map_err(|e| format!("Failed to write installer: {e}"))?;
 
     // Try 7z extraction (NSIS installers can be unpacked with 7z)
-    let output = std::process::Command::new("7z")
-        .args([
-            "x",
-            &exe_path.to_string_lossy(),
-            &format!("-o{}", tmp_dir.path().display()),
-            "-y",
-        ])
-        .output();
-
-    match output {
-        Ok(o) if o.status.success() => {}
-        _ => {
-            return Err(
-                "Could not extract GPAC installer. Please install GPAC manually from gpac.io"
-                    .to_string(),
-            );
-        }
-    }
+    let candidates = seven_zip_candidates(
+        ["ProgramFiles", "ProgramFiles(x86)"].map(|v| std::env::var_os(v).map(PathBuf::from)),
+    );
+    run_seven_zip(&candidates, &|seven_zip| {
+        std::process::Command::new(seven_zip)
+            .args([
+                "x",
+                &exe_path.to_string_lossy(),
+                &format!("-o{}", tmp_dir.path().display()),
+                "-y",
+            ])
+            .output()
+            .map(|o| o.status.success())
+    })?;
 
     // TempDir auto-cleans on drop
     install_gpac(tmp_dir.path(), target_dir, "MP4Box.exe", &can_execute)
@@ -1189,13 +1254,115 @@ mod tests {
                 b"deb",
                 bin.path(),
                 &crate::test_helpers::NoopSink,
-                "true",
+                &|| sh("exit 0"),
+                &|| sh("exit 0"),
                 system,
                 runs,
             )
         };
         assert_eq!(install(&yes), Ok(system.to_path_buf()));
         assert!(install(&|_| false).is_err());
+    }
+
+    /// A stand-in for dpkg or apt-get; the arguments it is given are "$@".
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    fn sh(script: &str) -> std::process::Command {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script, "sh"]);
+        cmd
+    }
+
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    const UNMET: &str =
+        "echo 'dpkg: dependency problems prevent configuration of gpac:' >&2; exit 1";
+
+    /// Run `extract_from_deb` with stand-ins. MP4Box "runs" once `apt` has
+    /// written its arguments to the returned log. `apt` gets the log in $LOG.
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    fn dpkg_then_apt(dpkg: &str, apt: &str) -> (Result<PathBuf, String>, Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("apt.log");
+        let result = extract_from_deb(
+            b"deb",
+            dir.path(),
+            &crate::test_helpers::NoopSink,
+            &|| sh(dpkg),
+            &|| {
+                let mut cmd = sh(apt);
+                cmd.env("LOG", &log);
+                cmd
+            },
+            Path::new("/system/MP4Box"),
+            &|_| std::fs::read_to_string(&log).is_ok_and(|l| l.contains("repaired")),
+        );
+        (result, std::fs::read_to_string(&log).ok())
+    }
+
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn missing_dependencies_are_installed_after_dpkg_fails() {
+        let (result, apt) = dpkg_then_apt(UNMET, r#"echo "repaired: $*" > "$LOG""#);
+        assert_eq!(result, Ok(PathBuf::from("/system/MP4Box")));
+        assert_eq!(apt.as_deref(), Some("repaired: install -f -y\n"));
+    }
+
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn a_failed_repair_says_how_to_finish_it() {
+        let (result, _) = dpkg_then_apt(UNMET, "exit 100");
+        let error = result.unwrap_err();
+        assert!(error.contains("sudo apt-get install -f"), "{error}");
+    }
+
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn apt_get_is_not_run_when_dpkg_was_refused_for_lack_of_root() {
+        let refused = "echo 'dpkg: error: requested operation requires superuser privilege' >&2; \
+                       exit 2";
+        let (result, apt) = dpkg_then_apt(refused, r#"echo ran > "$LOG""#);
+        assert_eq!(apt, None);
+        assert!(!result.unwrap_err().contains("apt-get"));
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn seven_zip_is_looked_for_where_its_installer_puts_it() {
+        let dirs = [Some(PathBuf::from("pf")), Some(PathBuf::from("pf86"))];
+        assert_eq!(
+            seven_zip_candidates(dirs),
+            [
+                PathBuf::from("7z"),
+                Path::new("pf").join("7-Zip").join("7z.exe"),
+                Path::new("pf86").join("7-Zip").join("7z.exe"),
+            ]
+        );
+        assert_eq!(seven_zip_candidates([None, None]), [PathBuf::from("7z")]);
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn without_7_zip_the_message_names_what_to_install() {
+        let absent = |_: &Path| Err(std::io::ErrorKind::NotFound.into());
+        let error = run_seven_zip(&[PathBuf::from("7z")], &absent).unwrap_err();
+        assert!(error.contains("Install 7-Zip"), "{error}");
+        assert!(error.contains("GPAC"), "{error}");
+    }
+
+    #[cfg(feature = "downloader")]
+    #[test]
+    fn the_first_7_zip_that_starts_does_the_unpacking() {
+        let candidates = [PathBuf::from("a"), PathBuf::from("b"), PathBuf::from("c")];
+        let tried = std::cell::RefCell::new(Vec::new());
+        let run = |p: &Path| {
+            tried.borrow_mut().push(p.to_path_buf());
+            if p == Path::new("a") {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                Ok(true)
+            }
+        };
+        assert_eq!(run_seven_zip(&candidates, &run), Ok(()));
+        assert_eq!(*tried.borrow(), candidates[..2]);
     }
 
     /// A missing library makes the process start and then exit with an error.
