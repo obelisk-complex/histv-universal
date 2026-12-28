@@ -148,7 +148,7 @@ pub async fn verify(
     measure(&mut source, check.source, control).await?;
     measure(&mut output, check.output, control).await?;
     compare(&source, &output, check.compat)?;
-    picture_kept(check, &source, &output).await?;
+    picture_kept(check, &source, &output, control).await?;
     let tags = crate::tags::read(check.source).await?;
     crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
     if tags.mp4 {
@@ -172,17 +172,35 @@ pub async fn verify(
 }
 
 /// Colour detail, transparency and 3D layout.
-async fn picture_kept(check: &Check<'_>, source: &Scan, output: &Scan) -> Result<(), String> {
+async fn picture_kept(
+    check: &Check<'_>,
+    source: &Scan,
+    output: &Scan,
+    control: &dyn BatchControl,
+) -> Result<(), String> {
     let pix_fmt = |scan: &Scan| {
         let video = scan.kind("video").find(|s| !s.cover_art);
         video.map_or_else(String::new, |s| s.pix_fmt.clone())
     };
     let (had, has) = (pix_fmt(source), pix_fmt(output));
     let full = crate::fidelity::full_colour;
-    if full(&had) && !full(&has) && !check.may_lose_colour && !check.compat {
+    // A GIF, APNG or WebP animation is made into ordinary 4:2:0 video.
+    let animation = source
+        .kind("video")
+        .next()
+        .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
+    if full(&had) && !full(&has) && !animation && !check.may_lose_colour && !check.compat {
         return Err("the output loses 75% of the colour data".into());
     }
-    crate::fidelity::transparency_lost(check.source, &had, check.output, &has).await?;
+    crate::fidelity::transparency_lost(
+        check.source,
+        &had,
+        check.output,
+        &has,
+        check.low_priority,
+        control,
+    )
+    .await?;
     crate::fidelity::layout_lost(check.source, check.output).await
 }
 

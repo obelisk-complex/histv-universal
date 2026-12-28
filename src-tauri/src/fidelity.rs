@@ -5,13 +5,18 @@ use std::path::Path;
 use std::process::Stdio;
 
 use crate::encoder::BatchSettings;
+use crate::events::BatchControl;
 use crate::queue::QueueItem;
 
-/// Whether every pixel has its own colour sample.
+/// Whether every pixel has its own colour: 4:4:4, RGB and palette formats.
 pub fn full_colour(pix_fmt: &str) -> bool {
-    ["yuv444", "yuvj444", "yuva444", "gbr"]
-        .iter()
-        .any(|p| pix_fmt.starts_with(p))
+    [
+        "yuv444", "yuvj444", "yuva444", "gbr", "rgb", "bgr", "argb", "abgr", "0rgb", "0bgr",
+        "x2rgb", "x2bgr", "nv24", "nv42", "p410", "p412", "p416", "xv30", "xv36", "vuy", "ayuv",
+        "xyz", "pal8", "bayer",
+    ]
+    .iter()
+    .any(|p| pix_fmt.starts_with(p))
 }
 
 /// The codec a file will be encoded as. A forced encoder says more than the
@@ -30,61 +35,91 @@ pub fn codec_of(resolved: &crate::encoder::ResolvedFileSettings) -> &'static str
 /// Whether the pixel format has room for transparency.
 fn has_alpha_plane(pix_fmt: &str) -> bool {
     [
-        "rgba", "bgra", "argb", "abgr", "yuva", "ya8", "ya16", "pal8", "gbrap",
+        "rgba", "bgra", "argb", "abgr", "yuva", "ya8", "ya16", "pal8", "gbrap", "vuya", "ayuv",
     ]
     .iter()
     .any(|p| pix_fmt.starts_with(p))
 }
 
-async fn probe(path: &Path, entries: &str) -> String {
+/// ffprobe reads only the headers and the first pictures for these; one that
+/// takes longer is stuck.
+const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn probe(path: &Path, args: &[&str]) -> String {
     let mut cmd = crate::ffmpeg::ffprobe_command();
-    cmd.args([
-        "-v",
-        "error",
-        "-select_streams",
-        "V:0",
-        "-show_entries",
-        entries,
-    ])
-    .args(["-of", "compact"])
-    .arg(path);
-    match cmd.output().await {
-        Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
-        Err(_) => String::new(),
+    cmd.args(["-v", "error", "-select_streams", "V:0"])
+        .args(args)
+        .args(["-of", "compact"])
+        .arg(path)
+        .kill_on_drop(true);
+    match tokio::time::timeout(PROBE_LIMIT, cmd.output()).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => String::new(),
     }
 }
 
-/// Whether the video is stored as interlaced.
-pub async fn interlaced(path: &Path) -> bool {
-    let out = probe(path, "stream=field_order").await;
-    ["tt", "bb", "tb", "bt"]
-        .iter()
-        .any(|order| out.contains(&format!("field_order={order}")))
+/// How an interlaced source is to be handled: `None` for a progressive one.
+/// The inner value is the field order to mark the pictures with, where the
+/// file states it and the decoder does not.
+pub type Fields = Option<Option<&'static str>>;
+
+pub async fn fields(path: &Path) -> Fields {
+    let out = probe(
+        path,
+        &[
+            "-read_intervals",
+            "%+#5",
+            "-show_entries",
+            "stream=field_order:frame=interlaced_frame",
+        ],
+    )
+    .await;
+    if out.contains("interlaced_frame=1") {
+        return Some(None);
+    }
+    let stated = |orders: [&str; 2]| {
+        orders
+            .iter()
+            .any(|o| out.contains(&format!("field_order={o}")))
+    };
+    if stated(["tt", "tb"]) {
+        Some(Some("tff"))
+    } else if stated(["bb", "bt"]) {
+        Some(Some("bff"))
+    } else {
+        None
+    }
 }
 
 /// Whether any pixel of the video lets something behind it show.
-async fn see_through(path: &Path) -> Result<bool, String> {
+async fn see_through(
+    path: &Path,
+    pix_fmt: &str,
+    low_priority: bool,
+    control: &dyn BatchControl,
+) -> Result<bool, String> {
+    // alphaextract cannot read a palette.
+    let palette = if pix_fmt == "pal8" {
+        "format=rgba,"
+    } else {
+        ""
+    };
     let mut cmd = crate::ffmpeg::ffmpeg_command();
     cmd.args(["-nostdin", "-v", "error", "-i"])
         .arg(path)
         .args(["-map", "0:V:0", "-vf"])
-        .arg(
-            "alphaextract,format=gray,signalstats,\
-             metadata=mode=print:key=lavfi.signalstats.YMIN:file=-",
-        )
-        .args(["-f", "null", "-"])
-        .stdin(Stdio::null());
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("the check could not run: {e}"))?;
-    if !out.status.success() {
-        return Err("its transparency could not be checked".into());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.strip_prefix("lavfi.signalstats.YMIN="))
-        .any(|v| v.trim() != "255"))
+        .arg(format!(
+            "{palette}alphaextract,format=gray,signalstats,\
+             metadata=mode=print:key=lavfi.signalstats.YMIN:file=-"
+        ))
+        .args(["-f", "null", "-"]);
+    let mut found = false;
+    crate::completeness::run(cmd, low_priority, control, |line| {
+        let lowest = line.strip_prefix("lavfi.signalstats.YMIN=");
+        found |= lowest.is_some_and(|v| v.trim() != "255");
+    })
+    .await?;
+    Ok(found)
 }
 
 /// Why the output may not stand for a source with transparency.
@@ -93,19 +128,25 @@ pub async fn transparency_lost(
     source_pix_fmt: &str,
     output: &Path,
     output_pix_fmt: &str,
+    low_priority: bool,
+    control: &dyn BatchControl,
 ) -> Result<(), String> {
     let lost = || Err("the output loses the transparency".to_string());
     // ffmpeg's VP8 and VP9 decoders pass over a WebM alpha channel.
-    let webm_alpha = probe(source, "stream_tags=alpha_mode")
+    let webm_alpha = probe(source, &["-show_entries", "stream_tags=alpha_mode"])
         .await
         .contains("alpha_mode=1");
     if webm_alpha {
         return lost();
     }
-    if !has_alpha_plane(source_pix_fmt) || !see_through(source).await? {
+    if !has_alpha_plane(source_pix_fmt)
+        || !see_through(source, source_pix_fmt, low_priority, control).await?
+    {
         return Ok(());
     }
-    if has_alpha_plane(output_pix_fmt) && see_through(output).await? {
+    if has_alpha_plane(output_pix_fmt)
+        && see_through(output, output_pix_fmt, low_priority, control).await?
+    {
         return Ok(());
     }
     lost()
@@ -113,12 +154,22 @@ pub async fn transparency_lost(
 
 /// Why the output may not stand for a 3D or spherical source.
 pub async fn layout_lost(source: &Path, output: &Path) -> Result<(), String> {
-    let had = probe(source, "stream_side_data=side_data_type").await;
+    let had = probe(
+        source,
+        &["-show_entries", "stream_side_data=side_data_type"],
+    )
+    .await;
     let mut has = None;
     for (kind, name) in [("Stereo 3D", "3D"), ("Spherical Mapping", "spherical")] {
         if had.contains(kind) {
             if has.is_none() {
-                has = Some(probe(output, "stream_side_data=side_data_type").await);
+                has = Some(
+                    probe(
+                        output,
+                        &["-show_entries", "stream_side_data=side_data_type"],
+                    )
+                    .await,
+                );
             }
             if !has.as_deref().unwrap_or_default().contains(kind) {
                 return Err(format!("the output loses the {name} layout"));
@@ -130,14 +181,17 @@ pub async fn layout_lost(source: &Path, output: &Path) -> Result<(), String> {
 
 /// Arguments that stop the encoder or container dropping what the source has.
 /// `args` ends with the output path.
-pub fn keep_args(args: &mut Vec<String>, interlaced: bool) {
+pub fn keep_args(args: &mut Vec<String>, fields: Fields) {
     let has = |args: &[String], value: &str| args.iter().any(|a| a == value);
+    if let Some(order) = fields {
+        keep_fields_apart(args, order);
+    }
     let mut add: Vec<&str> = Vec::new();
     // Newer builds of libx265 drop closed captions unless asked.
     if has(args, "libx265") {
         add.extend(["-a53cc", "1"]);
     }
-    if interlaced && has(args, "libx264") {
+    if fields.is_some() && has(args, "libx264") {
         add.extend(["-flags", "+ildct+ilme"]);
     }
     // MP4 takes the 3D and spherical boxes only when asked.
@@ -146,6 +200,46 @@ pub fn keep_args(args: &mut Vec<String>, interlaced: bool) {
     }
     let at = args.len().saturating_sub(1);
     args.splice(at..at, add.into_iter().map(String::from));
+}
+
+/// Makes odd sides even, as 4:2:0 needs, ahead of any upload to the card.
+pub fn pad_even(args: &mut Vec<String>) {
+    let pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
+    match args.iter().position(|a| a == "-vf") {
+        Some(i) => args[i + 1] = format!("{pad},{}", args[i + 1]),
+        None => {
+            let at = args.len().saturating_sub(1);
+            args.splice(at..at, ["-vf", pad].map(String::from));
+        }
+    }
+}
+
+/// Changes the colour sampling of an interlaced picture one field at a time, so
+/// that neither field takes colour from the other. Goes ahead of any other
+/// filter, which would otherwise be handed an already mixed picture.
+fn keep_fields_apart(args: &mut Vec<String>, order: Option<&str>) {
+    let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| i + 1);
+    let pix_fmt = after("-pix_fmt").and_then(|i| args.get(i)).cloned();
+    let filter = after("-vf");
+    // The tonemap chain works above the output's depth, and a CPU filter
+    // cannot read pictures already on the card.
+    if filter.is_some_and(|i| args[i].contains("zscale") || args[i].contains("scale_vaapi")) {
+        return;
+    }
+    let mut first = order.map_or_else(String::new, |o| format!("setfield={o},"));
+    first.push_str("scale=interl=1");
+    // Without it, the scaler converts to what the next filter asks for.
+    if let Some(pix_fmt) = &pix_fmt {
+        first.push_str(&format!(",format={pix_fmt}"));
+    }
+    match filter {
+        Some(i) => args[i] = format!("{first},{}", args[i]),
+        None if pix_fmt.is_some() => {
+            let at = args.len().saturating_sub(1);
+            args.splice(at..at, ["-vf".to_string(), first]);
+        }
+        None => {}
+    }
 }
 
 /// What a batch has to ask about before it starts.
@@ -172,10 +266,7 @@ pub async fn questions(
         if !matches!(item.status, crate::queue::QueueItemStatus::Pending)
             || settings.compatibility_mode
             || probe.dovi_profile.is_some()
-            || matches!(
-                probe.video_codec.as_str(),
-                "gif" | "apng" | "mjpeg" | "webp"
-            )
+            || matches!(probe.video_codec.as_str(), "gif" | "apng" | "webp")
         {
             continue;
         }
@@ -190,7 +281,7 @@ pub async fn questions(
             continue;
         }
         let codec = codec_of(&resolved);
-        if codec != "H.264" && interlaced(path).await {
+        if codec != "H.264" && fields(path).await.is_some() {
             found.interlaced_files += 1;
             codecs.insert(codec);
         }
@@ -204,4 +295,67 @@ pub async fn questions(
     }
     found.interlaced_codec = codecs.into_iter().collect::<Vec<&str>>().join(" or ");
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgb_and_palette_formats_are_full_colour() {
+        for name in [
+            "yuv444p10le",
+            "yuvj444p",
+            "yuva444p",
+            "gbrp12le",
+            "bgr0",
+            "0rgb",
+            "rgb24",
+            "rgb48le",
+            "bgra",
+            "pal8",
+            "x2rgb10le",
+            "nv24",
+            "p416le",
+            "xv36le",
+            "vuyx",
+            "ayuv64le",
+            "xyz12le",
+            "bayer_rggb8",
+        ] {
+            assert!(full_colour(name), "{name}");
+        }
+        for name in [
+            "yuv420p",
+            "yuv422p10le",
+            "yuvj422p",
+            "nv12",
+            "p010le",
+            "yuyv422",
+            "gray",
+            "y210le",
+        ] {
+            assert!(!full_colour(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn interlaced_filters_scale_each_field_ahead_of_the_upload() {
+        let mut args: Vec<String> = ["-vf", "format=nv12,hwupload", "out.mkv"]
+            .map(String::from)
+            .into();
+        keep_args(&mut args, Some(None));
+        assert_eq!(args[1], "scale=interl=1,format=nv12,hwupload");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_batch_stops_the_transparency_decode() {
+        let control = crate::test_helpers::CancellableBatchControl::default();
+        control
+            .cancel_all
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let endless = Path::new("/dev/zero");
+        let result = see_through(endless, "yuva420p", false, &control).await;
+        assert_eq!(result, Err("the check was cancelled".into()));
+    }
 }

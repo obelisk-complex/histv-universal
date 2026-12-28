@@ -439,8 +439,25 @@ pub struct JobFile {
 pub fn load_job_file(path: &std::path::Path) -> Result<JobFile, String> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("Could not read job file '{}': {e}", path.display()))?;
-    serde_json::from_str(&contents)
-        .map_err(|e| format!("Invalid job file '{}': {e}", path.display()))
+    let job: JobFile = serde_json::from_str(&contents)
+        .map_err(|e| format!("Invalid job file '{}': {e}", path.display()))?;
+    for (key, value, allowed) in [
+        ("fullColour", &job.full_colour, &["preserve", "fast"][..]),
+        (
+            "interlaced",
+            &job.interlaced,
+            &["h264", "keep-codec", "skip"],
+        ),
+    ] {
+        if let Some(value) = value.as_deref().filter(|v| !allowed.contains(v)) {
+            return Err(format!(
+                "Invalid job file '{}': {key} is \"{value}\", expected one of {}",
+                path.display(),
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(job)
 }
 
 /// Export current CLI args to a job file.
