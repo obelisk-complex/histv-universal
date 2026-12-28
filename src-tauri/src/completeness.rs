@@ -114,10 +114,6 @@ pub async fn verify(
         return Err("the original is cut short".into());
     }
     if let Some((wanted, size)) = check.webp {
-        let info = crate::webp_decode::probe_webp(check.source)?;
-        if info.is_some_and(|i| i.has_alpha) {
-            return Err("the output loses the transparency".into());
-        }
         let meter = Meter::new(check, sink, "Reading the new file");
         let mut output = scan(check.output, control, meter).await?;
         measure(&mut output, check.output, control).await?;

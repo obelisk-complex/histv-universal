@@ -420,10 +420,16 @@ fn a_dolby_vision_encode_keeps_what_mp4box_cannot_write() {
     let Some(c) = case() else { return };
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
     let metadata = c.dir.path().join("tags.txt");
+    // A custom tag goes beside the others only where this ffmpeg writes one.
+    let custom = if writes_freeform(c.dir.path()) {
+        "IMDB=tt0133093\n"
+    } else {
+        ""
+    };
     std::fs::write(
         &metadata,
         format!(
-            "{TAGS}IMDB=tt0133093\nkeywords=k\nlocation=+51.5-000.1/\nseason_number=2020\n\
+            "{TAGS}{custom}keywords=k\nlocation=+51.5-000.1/\nseason_number=20\n\
              [CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=900\ntitle=One\n"
         ),
     )
@@ -440,9 +446,10 @@ fn a_dolby_vision_encode_keeps_what_mp4box_cannot_write() {
     if !has_mp4box() || !has_dovi_record(&src) {
         return;
     }
-    c.converts(&src, ENCODE, "mp4");
+    let log = cli(c.home.path(), "replace", ENCODE, &src);
     let out = src.with_extension("mp4");
-    assert!(has_dovi_record(&out));
+    assert!(out.exists() && !src.exists(), "{log}");
+    assert!(has_dovi_record(&out), "{log}");
     let probed = run(
         "ffprobe",
         &[
@@ -457,10 +464,10 @@ fn a_dolby_vision_encode_keeps_what_mp4box_cannot_write() {
         ],
     );
     for wanted in [
-        "tt0133093",
+        custom.trim().rsplit('=').next().unwrap(),
         "keywords",
         "location",
-        "2020",
+        "season_number=\"20\"",
         "disposition.comment=1",
         "title=\"One\"",
     ] {

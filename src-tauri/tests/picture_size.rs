@@ -217,7 +217,7 @@ async fn a_forced_software_encoder_takes_odd_sizes_and_mp4() {
         let dir = tempfile::tempdir().unwrap();
         let odd = [
             "-vf",
-            "format=yuv444p,crop=321:241:0:0:exact=1",
+            "format=yuv422p,crop=321:241:0:0:exact=1",
             "-c:v",
             "ffv1",
         ];

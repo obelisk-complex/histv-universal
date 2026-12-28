@@ -149,6 +149,8 @@ The plan table shows each file's source size, estimated output size, resolution,
 | `--no-hdr` | | Convert HDR to SDR with tone mapping |
 | `--compat` | | H.264 video and AAC audio in MP4. Conflicts with `--preserve-av1`. |
 | `--preserve-av1` | | Keep AV1 sources as AV1. Conflicts with `--compat`. |
+| `--full-colour` | `preserve` | Full colour (4:4:4) source with a GPU encoder chosen. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. `fast` encodes on the GPU: fast, loses 75% of the colour data. |
+| `--interlaced` | `h264` | Interlaced source headed for HEVC or AV1, which drop the interlaced label. `h264`: stays interlaced, larger file. `keep-codec`: smaller file, but moving edges can show comb-shaped lines. `skip`: the file is not converted. |
 
 </details>
 

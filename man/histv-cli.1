@@ -209,6 +209,23 @@ Conflicts with
 Keep AV1 sources as AV1.
 Conflicts with
 .BR \-\-compat .
+.TP
+.BR \-\-full\-colour " \fIchoice\fR"
+Full colour (4:4:4) source with a GPU encoder chosen.
+.B preserve
+(default) encodes on the CPU: preserves all colour data, takes longer than the
+GPU.
+.B fast
+encodes on the GPU: fast, loses 75% of the colour data.
+.TP
+.BR \-\-interlaced " \fIchoice\fR"
+Interlaced source headed for HEVC or AV1, which drop the interlaced label.
+.B h264
+(default): stays interlaced, larger file.
+.BR keep\-codec :
+smaller file, but moving edges can show comb-shaped lines.
+.BR skip :
+the file is not converted.
 .SS Audio
 .TP
 .BR \-a ", " \-\-audio " \fIcodec\fR"
@@ -430,6 +447,7 @@ localTmp	string	\-\-local\-tmp
 diskLimit, diskResume	string	\-\-disk\-limit, \-\-disk\-resume
 saveLog	boolean	\-\-save\-log
 threads	number	\-\-threads
+fullColour, interlaced	string	\-\-full\-colour, \-\-interlaced
 lowPriority	boolean	\-\-low\-priority
 precisionMode	boolean	\-\-precision
 compat	boolean	\-\-compat

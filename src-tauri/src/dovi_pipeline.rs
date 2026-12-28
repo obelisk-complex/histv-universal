@@ -454,8 +454,9 @@ async fn restore_metadata(
     if let Some(flags) = flags.filter(|f| !f.is_empty()) {
         cmd.args(["-disposition:v:0", &flags]);
     }
-    cmd.args(crate::tags::carry_args(kept, true))
-        .args(["-strict", "unofficial", "-movflags", "+faststart"])
+    // The tags' own `-movflags` comes last, so that it is the one that holds.
+    cmd.args(["-strict", "unofficial", "-movflags", "+faststart"])
+        .args(crate::tags::carry_args(kept, true))
         .arg(&restored)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());

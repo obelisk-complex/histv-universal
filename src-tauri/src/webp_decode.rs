@@ -385,6 +385,16 @@ impl Canvas {
         }
     }
 
+    /// Whether any pixel of the top left `width` by `height` lets something
+    /// behind it show.
+    fn see_through(&self, width: u32, height: u32) -> bool {
+        let row = self.width as usize * 4;
+        self.pixels
+            .chunks(row)
+            .take(height as usize)
+            .any(|line| line.chunks(4).take(width as usize).any(|p| p[3] != 255))
+    }
+
     /// Return the canvas pixels as a contiguous RGBA byte slice.
     fn as_rgba(&self) -> &[u8] {
         &self.pixels
@@ -741,6 +751,7 @@ async fn run_pipeline(
     // Set when the loop stops before the last frame.
     let mut stop: Option<Stop> = None;
 
+    let mut see_through = false;
     'frames: for (i, frame) in frames.iter().enumerate() {
         // Unread and unfed, both ffmpeg processes stall on their pipes.
         while batch_control.is_paused() && !cancel_requested(batch_control) {
@@ -807,6 +818,8 @@ async fn run_pipeline(
             frame.height,
             frame.blend,
         );
+
+        see_through = see_through || canvas.see_through(info.width, info.height);
 
         // Write the composited canvas to the encoder's stdin.
         // Each frame is written multiple times to honour its duration at
@@ -940,6 +953,7 @@ async fn run_pipeline(
         exit_code,
         was_cancelled: matches!(stop, Some(Stop::Cancelled)),
         frame_count: decoded_count as u64,
+        see_through,
     })
 }
 
@@ -1055,6 +1069,8 @@ pub struct TranscodeResult {
     pub exit_code: i32,
     pub was_cancelled: bool,
     pub frame_count: u64,
+    /// Some part of the animation is transparent, which the output cannot be.
+    pub see_through: bool,
 }
 
 #[cfg(test)]

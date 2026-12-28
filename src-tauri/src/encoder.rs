@@ -3471,6 +3471,8 @@ async fn handle_post_encode(
     is_animated_webp: bool,
     // The user chose speed over full colour for this file.
     may_lose_colour: bool,
+    // The animated source is transparent somewhere.
+    see_through: bool,
     // Whether a file was at `output_file` when the overwrite question was
     // settled.
     dest_existed: bool,
@@ -3966,6 +3968,8 @@ async fn handle_post_encode(
             let encoded = std::path::Path::new(item_full_path);
             if encoded != source_path && size(source_path) != size(encoded) {
                 Some("the staged copy and the original differ in size".to_string())
+            } else if see_through {
+                Some("the output loses the transparency".to_string())
             } else if let Some(why) = forced_lost {
                 Some(why)
             } else {
@@ -5334,6 +5338,7 @@ async fn encode_single_file(
     let exit_code: i32;
     let mut final_frame_count: Option<u64>;
 
+    let mut see_through = false;
     // ── Animated WebP: dedicated decode + encode pipeline ──
     if is_animated_webp {
         sink.log("  Animated WebP: using RIFF decode pipeline");
@@ -5372,6 +5377,7 @@ async fn encode_single_file(
                 return EncodeFileResult::Failed;
             }
             Ok(r) => {
+                see_through = r.see_through;
                 final_frame_count = Some(r.frame_count);
             }
 
@@ -5937,6 +5943,7 @@ async fn encode_single_file(
         output_dir_override.is_some(),
         is_animated_webp,
         may_lose_colour,
+        see_through,
         // A per-file local folder starts empty; delivery checks the real
         // destination.
         *dest_existed || output_dir_override.is_some(),
