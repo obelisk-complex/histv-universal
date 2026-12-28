@@ -5038,14 +5038,31 @@ pub async fn probe_crf_viability(
     }
 }
 
-/// The arguments that carry the tags of `source` into an output of `ext`. A
-/// source whose tags cannot be read gets none, and the completeness check
-/// reads it again.
+/// The arguments that carry the tags of `source` into an output of `ext`, and
+/// for Matroska those that convert its timed text. A source whose tags cannot
+/// be read gets none, and the completeness check reads it again.
 async fn tag_args(source: &str, ext: &str) -> Vec<String> {
     crate::tags::read(std::path::Path::new(source))
         .await
-        .map(|tags| crate::tags::carry_args(&tags, ext == "mp4"))
+        .map(|tags| {
+            let mp4 = ext == "mp4";
+            let mut args = crate::tags::carry_args(&tags, mp4);
+            if !mp4 {
+                args.extend(timed_text_args(&tags));
+            }
+            args
+        })
         .unwrap_or_default()
+}
+
+/// Matroska cannot hold MP4 timed text (mov_text): the arguments that convert
+/// those subtitle tracks to SRT. A per-track codec wins over "-c:s copy".
+fn timed_text_args(tags: &crate::tags::Tags) -> Vec<String> {
+    tags.of('s')
+        .enumerate()
+        .filter(|(_, track)| track.codec == "mov_text")
+        .flat_map(|(i, _)| [format!("-c:s:{i}"), "srt".to_string()])
+        .collect()
 }
 
 fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
@@ -7202,6 +7219,21 @@ mod tests {
         for pos in cs_positions {
             assert_ne!(args[pos + 1], "copy");
         }
+    }
+
+    #[test]
+    fn mkv_converts_mp4_timed_text_and_copies_the_rest() {
+        let tags = crate::tags::Tags {
+            tracks: [('a', "aac"), ('s', "subrip"), ('s', "mov_text")]
+                .map(|(kind, codec)| crate::tags::Track {
+                    kind,
+                    codec: codec.to_string(),
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(timed_text_args(&tags), ["-c:s:1", "srt"]);
     }
 
     #[test]
