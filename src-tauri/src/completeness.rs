@@ -119,10 +119,6 @@ pub async fn verify(
         if let Some(why) = webp.damaged {
             return Err(format!("read errors in the original: {why}"));
         }
-        let info = crate::webp_decode::probe_webp(check.source)?;
-        if info.is_some_and(|i| i.has_alpha) {
-            return Err("the output loses the transparency".into());
-        }
         let meter = Meter::new(check, sink, "Reading the new file");
         let output = scan(check.output, control, meter).await?;
         let length = output

@@ -385,6 +385,16 @@ impl Canvas {
         }
     }
 
+    /// Whether any pixel of the top left `width` by `height` lets something
+    /// behind it show.
+    fn see_through(&self, width: u32, height: u32) -> bool {
+        let row = self.width as usize * 4;
+        self.pixels
+            .chunks(row)
+            .take(height as usize)
+            .any(|line| line.chunks(4).take(width as usize).any(|p| p[3] != 255))
+    }
+
     /// Return the canvas pixels as a contiguous RGBA byte slice.
     fn as_rgba(&self) -> &[u8] {
         &self.pixels
@@ -601,6 +611,7 @@ pub async fn transcode_animated_webp(
     let mut was_cancelled = false;
     let mut damaged: Option<String> = None;
 
+    let mut see_through = false;
     for (i, frame) in frames.iter().enumerate() {
         // Unread and unfed, both ffmpeg processes stall on their pipes.
         while batch_control.is_paused()
@@ -663,6 +674,8 @@ pub async fn transcode_animated_webp(
             frame.height,
             frame.blend,
         );
+
+        see_through = see_through || canvas.see_through(info.width, info.height);
 
         // Write the composited canvas to the encoder's stdin.
         // Each frame is written multiple times to honour its duration at
@@ -727,6 +740,7 @@ pub async fn transcode_animated_webp(
         exit_code,
         was_cancelled,
         frame_count: decoded_count as u64,
+        see_through,
         damaged: damaged.or_else(|| {
             (decoded_count as usize != total_frames)
                 .then(|| format!("{decoded_count} of {total_frames} frames decoded"))
@@ -741,6 +755,8 @@ pub struct TranscodeResult {
     pub frame_count: u64,
     /// Why the output lacks some of the source, if it does.
     pub damaged: Option<String>,
+    /// Some part of the animation is transparent, which the output cannot be.
+    pub see_through: bool,
 }
 
 #[cfg(test)]

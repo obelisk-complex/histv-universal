@@ -1808,6 +1808,8 @@ async fn handle_post_encode(
     webp: Option<Option<String>>,
     // The user chose speed over full colour for this file.
     may_lose_colour: bool,
+    // The animated source is transparent somewhere.
+    see_through: bool,
     batch_control: &dyn BatchControl,
     #[cfg(feature = "dovi")] extracted_rpus: &Option<dovi_pipeline::ExtractedRpus>,
     #[cfg(not(feature = "dovi"))] _extracted_rpus: &Option<()>,
@@ -2281,6 +2283,8 @@ async fn handle_post_encode(
             let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
             if input_staged && size(source_path) != size(item_full_path) {
                 Some("the staged copy and the original differ in size".to_string())
+            } else if see_through {
+                Some("the output loses the transparency".to_string())
             } else if let Some(why) = forced_lost {
                 Some(why)
             } else {
@@ -3449,6 +3453,7 @@ async fn encode_single_file(
     let mut final_frame_count: Option<u64>;
     let mut webp: Option<Option<String>> = None;
 
+    let mut see_through = false;
     // ── Animated WebP: dedicated decode + encode pipeline ──
     if is_animated_webp {
         sink.log("  Animated WebP: using RIFF decode pipeline");
@@ -3486,6 +3491,7 @@ async fn encode_single_file(
                 return EncodeFileResult::Failed;
             }
             Ok(r) => {
+                see_through = r.see_through;
                 final_frame_count = Some(r.frame_count);
                 webp = Some(r.damaged);
             }
@@ -3988,6 +3994,7 @@ async fn encode_single_file(
         &sources[idx],
         webp,
         may_lose_colour,
+        see_through,
         batch_control,
         &extracted_rpus,
         &extracted_hdr10plus,
