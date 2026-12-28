@@ -64,7 +64,7 @@ concurrency:
 
 env:
   # Bump for every published release of the same FFMPEG_TAG.
-  HISTV_FFMPEG_REV: "1"
+  HISTV_FFMPEG_REV: "2"
   # Source pins, recorded in each archive's BUILDINFO.txt. Tarballs are
   # checked against their SHA-256; git sources are fetched at *_COMMIT and the
   # fetch fails if *_TAG no longer points at it. Bump tag and commit together

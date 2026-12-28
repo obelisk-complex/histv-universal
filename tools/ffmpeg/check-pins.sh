@@ -161,9 +161,9 @@ if [ -z "$mtag" ]; then fail "release tag not found in com.histv.encoder.yml url
 grep -qF 'releases/download/${FFMPEG_HISTV_TAG}/${ASSET}"' "$PLATFORM" || fail 'build-platform.yml download URL is not .../${FFMPEG_HISTV_TAG}/${ASSET}'
 [ "$(grep -cF '"${SHA256}  ${ASSET}" |' "$PLATFORM")" -ge 2 ] || fail 'build-platform.yml does not check "${SHA256}  ${ASSET}" with sha256sum/shasum'
 
-# HISTV_VERIFY_PINNED skips checks that ffmpeg-n8.1.3-histv.2 cannot pass; it
+# HISTV_VERIFY_PINNED skips checks that ffmpeg-n8.1.4-histv.1 cannot pass; it
 # must not outlive that pin.
-if [ "$TAG" != ffmpeg-n8.1.3-histv.2 ] &&
+if [ "$TAG" != ffmpeg-n8.1.4-histv.1 ] &&
   grep -q HISTV_VERIFY_PINNED "$PLATFORM" "$ROOT/.github/workflows/build-flatpak.yml"; then
   fail "new pin $TAG: remove HISTV_VERIFY_PINNED from build-platform.yml and build-flatpak.yml"
 fi
