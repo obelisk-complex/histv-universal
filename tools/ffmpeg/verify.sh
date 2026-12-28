@@ -592,7 +592,7 @@ fi
 
 if [ -z "$PINNED" ]; then
 
-# --- 6. The rest of the iTunes atoms ----------------------------------------
+# --- 6. iTunes atoms, AV1 captions and subtitle colour -----------------------
 
 # be32 <number>: four big-endian bytes.
 be32() {
@@ -748,6 +748,46 @@ fi
 # A value that is not a number is left out of an integer atom.
 if run "mp4 with non-numeric rating" "$FF" $Q -i h264.mp4 -c copy -metadata rating=PG pg.mp4; then
   if LC_ALL=C grep -aqE 'rtng|PG' pg.mp4; then bad "non-numeric rating written"; else ok; fi
+fi
+
+# Closed captions survive an AV1 encode. The source is one H.264 picture, five
+# times over, each behind an ATSC A/53 SEI holding two caption pairs.
+a53_sei() {
+  printf '\x00\x00\x00\x01\x06\x04\x11\xb5\x00\x31GA94\x03\x42\xff\xfc\x94\x2c\xfc\x94\x2c\xff\x80'
+}
+# captioned <file>: the number of frames the decoder attaches captions to.
+captioned() {
+  "$FP" -v error -select_streams v:0 -show_frames -show_entries frame_side_data=side_data_type "$1" 2>/dev/null |
+    grep -c 'Closed Captions'
+}
+if run "one-picture raw h264" "$FF" $Q -f lavfi -i "$SRC_V" -frames:v 1 -c:v libx264 -preset ultrafast \
+  -pix_fmt yuv420p -f h264 one.h264; then
+  for i in 1 2 3 4 5; do a53_sei; cat one.h264; done >captions.h264
+  if [ "$(captioned captions.h264)" = 5 ]; then ok; else bad "caption source not read"; fi
+  if run "libsvtav1 encode of captions" "$FF" $Q -i captions.h264 -c:v libsvtav1 -preset 12 -crf 40 captions.mkv; then
+    n=$(captioned captions.mkv)
+    if [ "$n" = 5 ]; then ok; else bad "captions on $n of 5 AV1 frames"; fi
+    if hex captions.mkv | grep -q 'b5003147413934034200fc942cfc942cff'; then ok; else bad "AV1 caption bytes changed"; fi
+  fi
+  if run "libsvtav1 encode without captions" "$FF" $Q -i captions.h264 -c:v libsvtav1 -preset 12 -crf 40 \
+    -a53cc 0 nocaptions.mkv; then
+    n=$(captioned nocaptions.mkv)
+    if [ "$n" = 0 ]; then ok; else bad "-a53cc 0 left captions on $n frames"; fi
+  fi
+fi
+
+# SRT font colours reach the mov_text style records, and tags inside and around
+# them keep their own face.
+printf '%s\r\n' 1 '00:00:00,000 --> 00:00:00,200' '<font color="#ff0000">red</font>' '' \
+  2 '00:00:00,200 --> 00:00:00,400' '<font color="#00ff00"><i>ab</i>cd</font>' '' \
+  3 '00:00:00,400 --> 00:00:00,600' '<i><font color="#0000ff">ef</font>gh</i>' '' >colour.srt
+if run "coloured srt to mov_text" "$FF" $Q -i colour.srt -c:s mov_text colour.mp4; then
+  hex colour.mp4 >colour.hex
+  # start, end, font, face, size, RGBA
+  for want in 000000030001'00..'ff0000ff 000000020001'02..'00ff00ff 000200040001'00..'00ff00ff \
+    000000020001'02..'0000ffff 000200040001'02..'ffffffff; do
+    if grep -q "$want" colour.hex; then ok; else bad "mov_text style record missing: $want"; fi
+  done
 fi
 
 fi # HISTV_VERIFY_PINNED

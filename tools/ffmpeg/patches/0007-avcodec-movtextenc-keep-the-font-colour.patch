@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 07:35:09 -0700
+Subject: [PATCH] avcodec/movtextenc: keep the font colour
+
+"\c" is the primary colour, as "\1c" is, and was ignored: SRT font colours
+were written as white. "\c" with no value goes back to the style's colour.
+
+A new style record started from the defaults, so a tag closing inside another
+lost the outer one's colour or face. Carry them on.
+---
+ libavcodec/movtextenc.c | 20 +++++++-------------
+ 1 file changed, 7 insertions(+), 13 deletions(-)
+
+diff --git a/libavcodec/movtextenc.c b/libavcodec/movtextenc.c
+index 589540e..aadee88 100644
+--- a/libavcodec/movtextenc.c
++++ b/libavcodec/movtextenc.c
+@@ -372,7 +372,6 @@ static int mov_text_style_start(MovTextContext *s)
+         s->style_attributes_temp.style_end = s->text_pos;
+         s->style_attributes[s->count++] = s->style_attributes_temp;
+         s->box_flags |= STYL_BOX;
+-        s->style_attributes_temp = s->d;
+         s->style_attributes_temp.style_start = s->text_pos;
+     } else { // style entry matches defaults, drop entry
+         s->style_attributes_temp = s->d;
+@@ -399,16 +398,6 @@ static uint8_t mov_text_style_to_flag(const char style)
+     return style_flag;
+ }
+ 
+-static void mov_text_style_set(MovTextContext *s, uint8_t style_flags)
+-{
+-    if (!((s->style_attributes_temp.style_flag & style_flags) ^ style_flags)) {
+-        // setting flags that that are already set
+-        return;
+-    }
+-    if (mov_text_style_start(s))
+-        s->style_attributes_temp.style_flag |= style_flags;
+-}
+-
+ static void mov_text_style_cb(void *priv, const char style, int close)
+ {
+     MovTextContext *s = priv;
+@@ -441,8 +430,11 @@ static void mov_text_color_cb(void *priv, unsigned int color, unsigned int color
+ {
+     MovTextContext *s = priv;
+ 
++    if (color_id <= 1 && color == 0xFFFFFFFF && s->ass_dialog_style)
++        // "\c" with no value goes back to the colour of the style
++        color = s->ass_dialog_style->primary_color & 0xffffff;
+     color = BGR_TO_RGB(color) << 8;
+-    if (color_id == 1) {    //primary color changes
++    if (color_id <= 1) {    //primary color changes; "\c" is "\1c"
+         mov_text_color_set(s, color);
+     } else if (color_id == 2) {    //secondary color changes
+         if (!(s->box_flags & HCLR_BOX))
+@@ -557,7 +549,9 @@ static void mov_text_ass_style_set(MovTextContext *s, ASSStyle *style)
+         style_flags = (!!style->bold      * STYLE_FLAG_BOLD)   |
+                       (!!style->italic    * STYLE_FLAG_ITALIC) |
+                       (!!style->underline * STYLE_FLAG_UNDERLINE);
+-        mov_text_style_set(s, style_flags);
++        if (s->style_attributes_temp.style_flag != style_flags &&
++            mov_text_style_start(s))
++            s->style_attributes_temp.style_flag = style_flags;
+         color = BGR_TO_RGB(style->primary_color & 0xffffff) << 8;
+         mov_text_color_set(s, color);
+         alpha = 255 - ((uint32_t)style->primary_color >> 24);
+-- 
+2.43.0
+

@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 07:35:09 -0700
+Subject: [PATCH] avcodec/libsvtav1: keep A53 closed captions
+
+Captions carried on the input frames were dropped. Write them as ITU-T T.35
+metadata, which libdav1d reads back. Set a53cc to 0 to leave them out.
+---
+ configure              |  2 +-
+ libavcodec/libsvtav1.c | 18 ++++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/configure b/configure
+index c09a0df..0605841 100755
+--- a/configure
++++ b/configure
+@@ -3815,7 +3815,7 @@ libspeex_encoder_select="audio_frame_queue"
+ libsvtav1_encoder_deps="libsvtav1"
+ libsvtjpegxs_encoder_deps="libsvtjpegxs"
+ libsvtjpegxs_decoder_deps="libsvtjpegxs"
+-libsvtav1_encoder_select="dovi_rpuenc"
++libsvtav1_encoder_select="atsc_a53 dovi_rpuenc"
+ libtheora_encoder_deps="libtheora"
+ libtwolame_encoder_deps="libtwolame"
+ libuavs3d_decoder_deps="libuavs3d"
+diff --git a/libavcodec/libsvtav1.c b/libavcodec/libsvtav1.c
+index ab78334..0019260 100644
+--- a/libavcodec/libsvtav1.c
++++ b/libavcodec/libsvtav1.c
+@@ -37,6 +37,7 @@
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/avassert.h"
+ 
++#include "atsc_a53.h"
+ #include "codec_internal.h"
+ #include "dovi_rpu.h"
+ #include "encode.h"
+@@ -74,6 +75,7 @@ typedef struct SvtContext {
+     int enc_mode;
+     int crf;
+     int qp;
++    int a53_cc;
+ } SvtContext;
+ 
+ static const struct {
+@@ -595,6 +597,20 @@ static int eb_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+         return AVERROR_INVALIDDATA;
+     }
+ 
++    if (svt_enc->a53_cc) {
++        void *a53;
++        size_t size;
++
++        /* Closed captions, as the ITU-T T.35 message ATSC A/53 defines. */
++        if ((ret = ff_alloc_a53_sei(frame, 0, &a53, &size)) < 0)
++            return ret;
++        if (a53) {
++            ret = svt_add_metadata(headerPtr, EB_AV1_METADATA_TYPE_ITUT_T35, a53, size);
++            av_free(a53);
++            if (ret < 0)
++                return AVERROR(ENOMEM);
++        }
++    }
+ 
+     svt_ret = svt_av1_enc_send_picture(svt_enc->svt_handle, headerPtr);
+     if (svt_ret != EB_ErrorNone)
+@@ -811,6 +827,8 @@ static const AVOption options[] = {
+       AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 63, VE },
+     { "svtav1-params", "Set the SVT-AV1 configuration using a :-separated list of key=value parameters", OFFSET(svtav1_opts), AV_OPT_TYPE_DICT, { 0 }, 0, 0, VE },
+ 
++    { "a53cc", "Use A53 Closed Captions (if available)", OFFSET(a53_cc), AV_OPT_TYPE_BOOL, {.i64 = 1 }, 0, 1, VE },
++
+     { "dolbyvision", "Enable Dolby Vision RPU coding", OFFSET(dovi.enable), AV_OPT_TYPE_BOOL, {.i64 = FF_DOVI_AUTOMATIC }, -1, 1, VE, .unit = "dovi" },
+     {   "auto", NULL, 0, AV_OPT_TYPE_CONST, {.i64 = FF_DOVI_AUTOMATIC}, .flags = VE, .unit = "dovi" },
+ 
+-- 
+2.43.0
+
