@@ -128,6 +128,7 @@ exec sleep 60
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
+        data_loss: "ask".into(),
         video_encoder: "libx264".into(),
         codec_family: "h264".into(),
         audio_encoder: "auto".into(),

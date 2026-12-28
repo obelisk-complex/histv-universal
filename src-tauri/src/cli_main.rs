@@ -383,6 +383,7 @@ fn file_settings(
             preserve_av1: args.preserve_av1,
             full_colour: args.full_colour.clone(),
             interlaced: args.interlaced.clone(),
+            data_loss: args.data_loss.clone(),
             precision_mode: args.precision_mode,
             output_folder: String::new(),
             output_mode: String::new(),
@@ -975,6 +976,7 @@ fn run_batch(
         preserve_av1: args.preserve_av1,
         full_colour: args.full_colour.clone(),
         interlaced: args.interlaced.clone(),
+        data_loss: args.data_loss.clone(),
         force_local: false,
     };
 
@@ -1254,6 +1256,9 @@ fn merge_job_into_args(args: &mut cli::CliArgs, job: &cli::JobFile) {
     }
     if let Some(choice) = &job.full_colour {
         args.full_colour = choice.clone();
+    }
+    if let Some(choice) = &job.data_loss {
+        args.data_loss = choice.clone();
     }
     if let Some(choice) = &job.interlaced {
         args.interlaced = choice.clone();

@@ -13,6 +13,7 @@
 //!
 //! Anything that cannot be read or measured keeps the source.
 
+use crate::losses::{Loss, Losses};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -42,6 +43,9 @@ pub struct Check<'a> {
     pub compat: bool,
     /// The user chose speed over full colour for this file.
     pub may_lose_colour: bool,
+    /// Extra data the user accepted losing for this file. Nothing else is
+    /// excused by it.
+    pub accepted: crate::losses::Losses,
     /// The source's length as probed, for progress. Zero when not known.
     pub duration_secs: f64,
 }
@@ -146,11 +150,12 @@ pub async fn verify(
     let meter = Meter::new(check, sink, "Reading the new file");
     let output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
-    compare(&source, &output, check.compat)?;
+    compare(&source, &output, check.compat, &check.accepted)?;
     picture_kept(check, &source, &output, control).await?;
     let tags = crate::tags::read(check.source).await?;
-    crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
-    if tags.mp4 {
+    let wanted = tags.accepting(&check.accepted);
+    crate::tags::survive(&wanted, &crate::tags::read(check.output).await?)?;
+    if tags.mp4 && !check.accepted.contains(&Loss::Tags) {
         crate::atoms::survive(check.source, check.output)?;
     }
     let animation = source
@@ -167,8 +172,9 @@ pub async fn verify(
         return Ok(());
     }
     sink.check_progress("Checking the subtitles", 0.0);
-    let had = crate::subtitles::extract(check.source, &converted, control).await?;
-    let has = crate::subtitles::extract(check.output, &converted, control).await?;
+    let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
+    let had = crate::subtitles::extract(check.source, &from, control).await?;
+    let has = crate::subtitles::extract(check.output, &to, control).await?;
     for (had, has) in had.iter().zip(&has) {
         crate::subtitles::every_line_shown(had, has)?;
     }
@@ -193,18 +199,29 @@ async fn picture_kept(
         .kind("video")
         .next()
         .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
-    if full(&had) && !full(&has) && !animation && !check.may_lose_colour && !check.compat {
+    if full(&had)
+        && !full(&has)
+        && !animation
+        && !check.may_lose_colour
+        && !check.accepted.contains(&Loss::Colour)
+        && !check.compat
+    {
         return Err("the output loses 75% of the colour data".into());
     }
-    crate::fidelity::transparency_lost(
-        check.source,
-        &had,
-        check.output,
-        &has,
-        check.low_priority,
-        control,
-    )
-    .await?;
+    if !check.accepted.contains(&Loss::Transparency) {
+        crate::fidelity::transparency_lost(
+            check.source,
+            &had,
+            check.output,
+            &has,
+            check.low_priority,
+            control,
+        )
+        .await?;
+    }
+    if check.accepted.contains(&Loss::Layout) {
+        return Ok(());
+    }
     crate::fidelity::layout_lost(check.source, check.output).await
 }
 
@@ -651,7 +668,7 @@ async fn same_picture_changes(
     if had.len() > 1 || had_captions > 0 {
         let meter = Meter::new(check, sink, "Checking the new file's picture");
         let (has, has_captions) = pictures(check, check.output, control, meter).await?;
-        if has_captions < had_captions {
+        if has_captions < had_captions && !check.accepted.contains(&Loss::Captions) {
             return Err("the output loses the closed captions".into());
         }
         if had
@@ -933,9 +950,13 @@ pub(crate) async fn wrong_picture_size(
         .filter(|why| why.starts_with("the output's picture"))
 }
 
-fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
+fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Result<(), String> {
+    let given_up = |s: &&Stream| {
+        accepted.contains(&Loss::PictureSubtitles) && BITMAP_SUBTITLES.contains(&s.codec.as_str())
+    };
     for kind in ["video", "audio", "subtitle"] {
-        let (had, has) = (source.kind(kind).count(), output.kind(kind).count());
+        let had = source.kind(kind).filter(|s| !given_up(s)).count();
+        let has = output.kind(kind).count();
         if has < had {
             return Err(format!("the output has {has} of {had} {kind} tracks"));
         }
@@ -956,7 +977,7 @@ fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
         .filter(|s| !(compat && is_font(s)));
     let had = wanted.count() + covers(source);
     let has = output.kind("attachment").count() + covers(output);
-    if has < had {
+    if has < had && !accepted.contains(&Loss::Attachments) {
         return Err(format!("the output has {has} of {had} attached files"));
     }
     for kind in ["video", "audio"] {
@@ -968,7 +989,9 @@ fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
             )?;
         }
     }
-    data_survives(source, output)?;
+    if !accepted.contains(&Loss::DataTracks) {
+        data_survives(source, output)?;
+    }
     // Some encoders stop at 5.1. No setting asks for fewer channels.
     for (a, b) in source.kind("audio").zip(output.kind("audio")) {
         if b.channels < a.channels {
@@ -980,8 +1003,8 @@ fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {
     }
     let ass_to_text = converted_text_subtitles(source, output)
         .into_iter()
-        .any(|n| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
-    if ass_to_text && !compat {
+        .any(|(n, _)| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
+    if ass_to_text && !compat && !accepted.contains(&Loss::SubtitleStyle) {
         return Err("MP4 cannot keep the styling and positioning of the ASS subtitles".into());
     }
     Ok(())
@@ -1061,15 +1084,19 @@ pub(crate) const BITMAP_SUBTITLES: [&str; 4] =
     ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
 
 /// The source's text subtitle tracks that the output holds in another format,
-/// numbered among the source's subtitle tracks.
-fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<usize> {
+/// each as its number among the subtitle tracks of the source and the output.
+fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<(usize, usize)> {
+    let bitmap = |s: &Stream| BITMAP_SUBTITLES.contains(&s.codec.as_str());
+    // Picture subtitles left out of the output take no place there.
+    let left_out = !output.subtitles().into_iter().any(bitmap);
     source
         .subtitles()
         .into_iter()
-        .zip(output.subtitles())
         .enumerate()
-        .filter(|(_, (a, b))| a.codec != b.codec && !BITMAP_SUBTITLES.contains(&a.codec.as_str()))
-        .map(|(n, _)| n)
+        .filter(|(_, a)| !(left_out && bitmap(a)))
+        .zip(output.subtitles().into_iter().enumerate())
+        .filter(|((_, a), (_, b))| a.codec != b.codec && !bitmap(a))
+        .map(|((n, _), (m, _))| (n, m))
         .collect()
 }
 
@@ -1091,7 +1118,7 @@ async fn decode(
     ]);
     // Text that was converted for the output is decoded here too: a line
     // ffmpeg cannot read is left out of the output without failing it.
-    for n in converted_text_subtitles(source, output) {
+    for (n, _) in converted_text_subtitles(source, output) {
         cmd.args([format!("-c:s:{n}"), "ass".to_string()]);
     }
     cmd.args(["-f", "null", "-"]);
@@ -1263,8 +1290,8 @@ mod tests {
                 "stream|index=1|codec_type=subtitle",
             ])
         };
-        assert!(compare(&source, &output(6.0), false).is_ok());
-        assert!(compare(&source, &output(4.0), false).is_err());
+        assert!(compare(&source, &output(6.0), false, &Losses::new()).is_ok());
+        assert!(compare(&source, &output(4.0), false, &Losses::new()).is_err());
     }
 
     #[test]
@@ -1327,9 +1354,14 @@ mod tests {
             "stream|index=0|codec_type=video",
             "stream|index=1|codec_type=video|disposition:attached_pic=1",
         ]);
-        assert!(compare(&source, &kept, false).is_ok());
+        assert!(compare(&source, &kept, false, &Losses::new()).is_ok());
         // Without its cover the output has every video track, but not every file.
-        let lost = compare(&source, &scan(&["stream|index=0|codec_type=video"]), false);
+        let lost = compare(
+            &source,
+            &scan(&["stream|index=0|codec_type=video"]),
+            false,
+            &Losses::new(),
+        );
         assert_eq!(lost.unwrap_err(), "the output has 0 of 1 attached files");
     }
 
@@ -1340,5 +1372,23 @@ mod tests {
             input_error("[matroska,webm @ 0x1] File ended prematurely").as_deref(),
             Some("File ended prematurely")
         );
+    }
+
+    #[test]
+    fn an_accepted_loss_excuses_nothing_else() {
+        let source = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=audio",
+            "stream|index=2|codec_type=subtitle|codec_name=hdmv_pgs_subtitle",
+        ]);
+        let accepted = Losses::from([Loss::PictureSubtitles]);
+        let whole = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=audio",
+        ]);
+        assert!(compare(&source, &whole, false, &accepted).is_ok());
+        assert!(compare(&source, &whole, false, &Losses::new()).is_err());
+        let silent = scan(&["stream|index=0|codec_type=video"]);
+        assert!(compare(&source, &silent, false, &accepted).is_err());
     }
 }

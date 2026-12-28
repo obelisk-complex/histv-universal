@@ -205,6 +205,7 @@ fn replace(rt: &tokio::runtime::Runtime, queue: &mut [QueueItem], container: &st
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
+        data_loss: "ask".into(),
         video_encoder: "libx265".into(),
         codec_family: "hevc".into(),
         audio_encoder: "auto".into(),

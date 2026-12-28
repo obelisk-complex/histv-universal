@@ -1450,6 +1450,8 @@ pub struct BatchRequest {
     pub full_colour: String,
     #[serde(default)]
     pub interlaced: String,
+    #[serde(default = "batch_req_default_data_loss")]
+    pub data_loss: String,
     // GUI-only post-batch fields (not part of BatchSettings)
     #[serde(default)]
     pub show_toast: bool,
@@ -1463,6 +1465,9 @@ pub struct BatchRequest {
 
 fn batch_req_default_output_folder() -> String {
     "output".to_string()
+}
+fn batch_req_default_data_loss() -> String {
+    "ask".into()
 }
 fn batch_req_default_output_mode() -> String {
     "folder".to_string()
@@ -1522,6 +1527,7 @@ impl BatchRequest {
             force_local: self.force_local,
             full_colour: self.full_colour,
             interlaced: self.interlaced,
+            data_loss: self.data_loss,
         }
     }
 }
@@ -1553,6 +1559,9 @@ pub struct BatchSettings {
     /// Interlaced source headed for HEVC or AV1: "keep-codec", "skip", or
     /// anything else for H.264.
     pub interlaced: String,
+    /// What to do with a file that would lose extra data and whose original
+    /// is at stake: "convert", "keep", "skip" or "ask", which keeps.
+    pub data_loss: String,
     pub video_encoder: String,
     pub codec_family: String,
     pub audio_encoder: String,
@@ -1569,6 +1578,8 @@ const P5_ENTRY_LOST: &str = "Dolby Vision profile 5 sample entry not kept in MP4
 /// removed.
 #[derive(Debug, Default)]
 struct MetadataLoss {
+    /// Losses the user accepted for this file, which are not recorded.
+    accepted: crate::losses::Losses,
     dovi: bool,
     hdr10plus: bool,
     reasons: Vec<String>,
@@ -1581,6 +1592,9 @@ struct MetadataLoss {
 
 impl MetadataLoss {
     fn dovi(&mut self, reason: impl Into<String>) {
+        if self.accepted.contains(&crate::losses::Loss::DolbyVision) {
+            return;
+        }
         self.unchecked = false;
         self.dovi = true;
         self.reasons.push(reason.into());
@@ -1596,6 +1610,9 @@ impl MetadataLoss {
     }
 
     fn hdr10plus(&mut self, reason: impl Into<String>) {
+        if self.accepted.contains(&crate::losses::Loss::Hdr10Plus) {
+            return;
+        }
         self.unchecked = false;
         self.hdr10plus = true;
         self.reasons.push(reason.into());
@@ -2283,9 +2300,11 @@ async fn handle_post_encode(
             let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
             if input_staged && size(source_path) != size(item_full_path) {
                 Some("the staged copy and the original differ in size".to_string())
-            } else if see_through {
+            } else if see_through && !loss.accepted.contains(&crate::losses::Loss::Transparency) {
                 Some("the output loses the transparency".to_string())
-            } else if let Some(why) = forced_lost {
+            } else if let Some(why) =
+                forced_lost.filter(|_| !loss.accepted.contains(&crate::losses::Loss::ForcedMarks))
+            {
                 Some(why)
             } else {
                 crate::completeness::verify(
@@ -2296,6 +2315,7 @@ async fn handle_post_encode(
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
                         may_lose_colour,
+                        accepted: loss.accepted.clone(),
                         duration_secs: item_duration_secs,
                         webp: webp
                             .as_ref()
@@ -4483,6 +4503,8 @@ async fn run_encode_loop_impl(
         let mut awaiting_delivery: Vec<(usize, std::path::PathBuf, bool, MetadataLoss)> =
             Vec::new();
         let mut wave_out_dirs: Vec<std::path::PathBuf> = Vec::new();
+        // Settings of the files whose original stays because of what they would lose.
+        let mut kept: std::collections::HashMap<usize, BatchSettings> = Default::default();
 
         // ── Encode each file in this work unit ────────────────
         // Cancel leaves this loop with `break`, not `break 'outer`, so the
@@ -4535,14 +4557,59 @@ async fn run_encode_loop_impl(
             };
             let mut original = queue[idx].clone();
             original.full_path.clone_from(&sources[idx]);
-            let destination = destination_path(&original, settings);
+            // "ask" left unanswered looks no further: the check after the
+            // encode keeps the original of anything that lost something.
+            let lost = if settings.data_loss != "ask" && crate::losses::originals_at_stake(settings)
+            {
+                crate::losses::predict(&original, settings, detected_encoders).await
+            } else {
+                Default::default()
+            };
+            let mut loss = MetadataLoss::default();
+            if !lost.is_empty() {
+                let names = crate::losses::list(&lost);
+                let msg = match settings.data_loss.as_str() {
+                    "convert" => format!(
+                        "  {}: converting anyway, which loses {names}",
+                        original.file_name
+                    ),
+                    "skip" => format!(
+                        "  {}: skipped, converting it would lose {names}",
+                        original.file_name
+                    ),
+                    _ => format!(
+                        "  {}: converting it would lose {names}. Writing a new file and keeping the original",
+                        original.file_name
+                    ),
+                };
+                sink.log(&msg);
+                write_log(&mut log_writer, &msg);
+                match settings.data_loss.as_str() {
+                    "convert" => loss.accepted = lost,
+                    "skip" => {
+                        queue[idx].status = QueueItemStatus::Skipped;
+                        sink.queue_item_updated(idx, "Skipped");
+                        skip_count += 1;
+                        continue;
+                    }
+                    _ => {
+                        let mut own = settings.clone();
+                        own.delete_source = false;
+                        if own.output_mode == "replace" {
+                            own.output_mode = "beside".into();
+                        }
+                        kept.insert(idx, own);
+                    }
+                }
+            }
+            let file_settings = kept.get(&idx).unwrap_or(settings);
+            let destination = destination_path(&original, file_settings);
             let dest_existed = destination.exists();
 
-            let mut loss = MetadataLoss::default();
             let result = encode_single_file(
                 idx,
                 queue,
-                settings,
+                file_settings,
                 item_out_dir.as_deref(),
                 detected_encoders,
                 preserve_hdr,
@@ -4593,6 +4660,7 @@ async fn run_encode_loop_impl(
             queue[idx].full_path = original_path;
             if let Some(pos) = awaiting_delivery.iter().position(|a| a.0 == idx) {
                 let (_, out_dir, dest_existed, loss) = awaiting_delivery.swap_remove(pos);
+                let settings = kept.get(&idx).unwrap_or(settings);
                 let destination = destination_path(&queue[idx], settings);
                 let local_output = out_dir.join(destination.file_name().unwrap_or_default());
                 // An output not known to be whole goes beside whatever is

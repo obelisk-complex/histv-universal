@@ -213,7 +213,11 @@ impl Case {
         let original = std::fs::read(src).unwrap();
         let log = cli(self.home.path(), "replace", flags, src);
         assert!(std::fs::read(src).unwrap() == original, "{log}");
-        assert!(log.contains("the output loses the"), "{log}");
+        // Named ahead of the encode, or by the check after it.
+        assert!(
+            log.contains("would lose track names and tags") || log.contains("the output loses the"),
+            "{log}"
+        );
     }
 }
 
@@ -768,7 +772,10 @@ fn an_atom_ffmpeg_cannot_read_keeps_the_original() {
             let log = cli(c.home.path(), "replace", flags, &src);
             assert!(std::fs::read(&src).unwrap() == original, "{log}");
             let name: String = name.iter().map(|&b| char::from(b)).collect();
-            assert!(log.contains(&format!("loses the {name} tag")), "{log}");
+            assert!(
+                log.contains("would lose track names and tags"),
+                "{name}: {log}"
+            );
         }
     }
 }
