@@ -430,7 +430,7 @@ fn holds_subtitles(trak: &[u8]) -> bool {
 }
 
 /// The type and body of each box in `data`.
-fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], std::ops::Range<usize>)> {
+pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], std::ops::Range<usize>)> {
     let mut at = 0;
     std::iter::from_fn(move || {
         let header = data.get(at..at + 8)?;
@@ -467,7 +467,7 @@ fn disable_tracks(path: &Path, wanted: &[bool]) -> std::io::Result<()> {
 }
 
 /// Where the body of the file's `moov` box starts, and that body.
-fn read_moov(file: &mut std::fs::File) -> std::io::Result<Option<(u64, Vec<u8>)>> {
+pub(crate) fn read_moov(file: &mut std::fs::File) -> std::io::Result<Option<(u64, Vec<u8>)>> {
     use std::io::{Read, Seek, SeekFrom};
     let len = file.metadata()?.len();
     let mut at = 0;

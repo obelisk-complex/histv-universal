@@ -1,3 +1,4 @@
+pub mod atoms;
 pub mod chapters;
 pub mod completeness;
 pub mod covers;

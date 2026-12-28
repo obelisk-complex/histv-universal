@@ -146,10 +146,11 @@ pub async fn verify(
     measure(&mut source, check.source, control).await?;
     measure(&mut output, check.output, control).await?;
     compare(&source, &output, check.compat)?;
-    crate::tags::survive(
-        &crate::tags::read(check.source).await?,
-        &crate::tags::read(check.output).await?,
-    )?;
+    let tags = crate::tags::read(check.source).await?;
+    crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
+    if tags.mp4 {
+        crate::atoms::survive(check.source, check.output)?;
+    }
     same_shape_changes(check, &source, &output, control, sink).await?;
     same_channel_changes(check, &source, &output, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;

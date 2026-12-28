@@ -290,6 +290,7 @@ fn with_cover(dir: &Path, video: &Path) -> PathBuf {
 
 const ENCODE: &[&str] = &["-b", "0.001", "-e", "libx265"];
 const TO_MP4: &[&str] = &["-b", "0.001", "-e", "libx265", "--container", "mp4"];
+const TO_MKV: &[&str] = &["-b", "0.001", "-e", "libx265", "--container", "mkv"];
 const IMDB: &str = "IMDB=tt000\n";
 
 #[test]
@@ -613,4 +614,125 @@ fn matroska_needs_no_blank_chapter() {
     let src = late_chapters(c.dir.path());
     let log = cli(c.home.path(), "replace", ENCODE, &src);
     assert_chapters(&src, &[(2.0, "One"), (4.0, "Two = half")], &log);
+}
+
+fn mp4_box(kind: &[u8], body: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(body.len() + 8).unwrap().to_be_bytes();
+    [&size[..], kind, body].concat()
+}
+
+/// An iTunes atom holding one value of the given type.
+fn atom(name: &[u8; 4], kind: u32, value: &[u8]) -> Vec<u8> {
+    let data = [&kind.to_be_bytes()[..], &[0; 4], value].concat();
+    mp4_box(name, &mp4_box(b"data", &data))
+}
+
+fn freeform(name: &str, value: &str) -> Vec<u8> {
+    let label = |kind: &[u8], s: &str| mp4_box(kind, &[&[0; 4][..], s.as_bytes()].concat());
+    let data = [&1u32.to_be_bytes()[..], &[0; 4], value.as_bytes()].concat();
+    let body = [
+        label(b"mean", "com.apple.iTunes"),
+        label(b"name", name),
+        mp4_box(b"data", &data),
+    ];
+    mp4_box(b"----", &body.concat())
+}
+
+/// An H.264 MP4 whose iTunes list holds `atoms`.
+fn with_atoms(dir: &Path, atoms: &[Vec<u8>]) -> PathBuf {
+    let plain = std::fs::read(sdr(dir)).unwrap();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < plain.len() {
+        let size = u32::from_be_bytes(plain[at..at + 4].try_into().unwrap()) as usize;
+        let body = &plain[at + 8..at + size];
+        if &plain[at + 4..at + 8] != b"moov" {
+            out.extend_from_slice(&plain[at..at + size]);
+            at += size;
+            continue;
+        }
+        // Last in the file, so no offset into the data moves.
+        assert_eq!(at + size, plain.len());
+        let mut moov = Vec::new();
+        let mut child = 0;
+        while child < body.len() {
+            let size = u32::from_be_bytes(body[child..child + 4].try_into().unwrap()) as usize;
+            if &body[child + 4..child + 8] != b"udta" {
+                moov.extend_from_slice(&body[child..child + size]);
+            }
+            child += size;
+        }
+        let hdlr = mp4_box(b"hdlr", &[&[0; 8][..], b"mdirappl", &[0; 9]].concat());
+        let ilst = mp4_box(b"ilst", &atoms.concat());
+        let meta = mp4_box(b"meta", &[&[0; 4][..], &hdlr, &ilst].concat());
+        moov.extend(mp4_box(b"udta", &meta));
+        out.extend(mp4_box(b"moov", &moov));
+        at = plain.len();
+    }
+    let src = dir.join("film.mp4");
+    std::fs::write(&src, out).unwrap();
+    src
+}
+
+/// ffmpeg never reads these, so no check of what ffprobe lists misses them.
+#[test]
+fn an_atom_ffmpeg_cannot_read_keeps_the_original() {
+    let unread: [(&[u8; 4], u32, &[u8]); 5] = [
+        (b"tmpo", 21, &[0, 120]),
+        (b"purl", 0, b"http://example.org/feed"),
+        (b"\xa9wrk", 1, b"Work"),
+        (b"\xa9mvn", 1, b"Movement"),
+        (b"shwm", 21, &[1]),
+    ];
+    for (name, kind, value) in unread {
+        for flags in [TO_MKV, TO_MP4] {
+            let Some(c) = case() else { return };
+            let atoms = [atom(b"\xa9nam", 1, b"The Film"), atom(name, kind, value)];
+            let src = with_atoms(c.dir.path(), &atoms);
+            let original = std::fs::read(&src).unwrap();
+            let log = cli(c.home.path(), "replace", flags, &src);
+            assert!(std::fs::read(&src).unwrap() == original, "{log}");
+            let name: String = name.iter().map(|&b| char::from(b)).collect();
+            assert!(log.contains(&format!("loses the {name} tag")), "{log}");
+        }
+    }
+}
+
+/// The atoms that are carried today, some under another name.
+#[test]
+fn atoms_ffmpeg_carries_do_not_keep_the_original() {
+    let strings: [&[u8; 4]; 14] = [
+        b"\xa9nam", b"\xa9ART", b"aART", b"\xa9alb", b"\xa9day", b"\xa9com", b"\xa9inf",
+        b"\xa9cpy", b"\xa9grp", b"\xa9lyr", b"desc", b"ldes", b"tvsh", b"keyw",
+    ];
+    for flags in [TO_MKV, TO_MP4] {
+        let Some(c) = case() else { return };
+        let mut atoms: Vec<Vec<u8>> = strings.iter().map(|n| atom(n, 1, b"2020")).collect();
+        atoms.extend([
+            atom(b"gnre", 0, &[0, 9]),
+            atom(b"trkn", 0, &[0, 0, 0, 3, 0, 9, 0, 0]),
+            atom(b"disk", 0, &[0, 0, 0, 1, 0, 2]),
+            atom(b"cpil", 21, &[1]),
+            atom(b"tvsn", 21, &[0, 0, 0, 2]),
+            atom(b"\xa9xyz", 1, b"+51.5000-000.1000/"),
+        ]);
+        if writes_freeform(c.dir.path()) {
+            atoms.push(freeform("MyTag", "mine"));
+        }
+        let src = with_atoms(c.dir.path(), &atoms);
+        let original = std::fs::read(&src).unwrap();
+        let log = cli(c.home.path(), "replace", flags, &src);
+        let out = src.with_extension(if flags == TO_MKV { "mkv" } else { "mp4" });
+        assert!(std::fs::read(&out).is_ok_and(|o| o != original), "{log}");
+    }
+}
+
+/// MP4 writes custom tags as keys where there is nothing else to write.
+#[test]
+fn a_freeform_atom_alone_is_carried_into_mp4() {
+    let Some(c) = case() else { return };
+    let src = with_atoms(c.dir.path(), &[freeform("MyTag", "mine")]);
+    let original = std::fs::read(&src).unwrap();
+    let log = cli(c.home.path(), "replace", TO_MP4, &src);
+    assert!(std::fs::read(&src).unwrap() != original, "{log}");
 }
