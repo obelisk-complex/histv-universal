@@ -2627,6 +2627,9 @@ async fn encode_single_file(
     }
     // AMD's AV1 encoder codes only some sizes exactly. One that was forced
     // without passing detection is assumed to be such a one.
+    // Under `--fallback no` a forced one is not swapped: the size it would pad
+    // is kept here, and the file fails if it has to be encoded.
+    let mut refused_size = None;
     if resolved.encoder_name == "av1_vaapi" {
         let pads = detected_encoders
             .iter()
@@ -2634,10 +2637,14 @@ async fn encode_single_file(
             .is_none_or(|e| e.pads_sizes);
         let (w, h) = shown_size(&queue[idx].probe);
         if pads && !(w.is_multiple_of(64) && h.is_multiple_of(16)) {
-            sink.log(&format!(
-                "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
-            ));
-            resolved.encoder_name = software_fallback("av1").to_string();
+            if settings.video_encoder == "av1_vaapi" && batch_control.software_refused() {
+                refused_size = Some((w, h));
+            } else {
+                sink.log(&format!(
+                    "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
+                ));
+                resolved.encoder_name = software_fallback("av1").to_string();
+            }
         }
     }
     // Per-file pixel format and optional tonemap filter (#1, #2).
@@ -2896,6 +2903,18 @@ async fn encode_single_file(
     } else {
         decision
     };
+
+    if let Some((w, h)) = refused_size.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
+        let msg = format!(
+            "  ERROR: {item_file_name}: Not converted: av1_vaapi would pad this {w}x{h} picture, \
+             and --fallback no does not allow a software encoder"
+        );
+        sink.log(&msg);
+        write_log(log_writer, &msg);
+        queue[idx].status = QueueItemStatus::Failed;
+        sink.queue_item_updated(idx, "Failed");
+        return EncodeFileResult::Failed;
+    }
 
     // A card that passed detection may still not take this file.
     let mut render_node = None;
