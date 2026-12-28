@@ -1,3 +1,4 @@
+pub mod chapters;
 pub mod completeness;
 pub mod covers;
 pub mod disk_monitor;

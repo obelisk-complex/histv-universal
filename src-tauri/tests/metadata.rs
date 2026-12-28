@@ -617,3 +617,122 @@ fn compatibility_mode_overrides_the_codec() {
     let log = cli(c.home.path(), "folder", &flags, &src);
     assert_eq!(codec(&out.join("video.mp4")), "h264", "{log}");
 }
+
+/// The codec of the first video track.
+fn codec(video: &Path) -> String {
+    #[rustfmt::skip]
+    let out = run("ffprobe", &[
+        "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+        "-of", "csv=p=0", text(video),
+    ]);
+    out.trim().trim_end_matches(',').to_string()
+}
+
+/// `--codec auto`, the default, keeps H.264 as H.264, and the plan names the
+/// encoder that does it.
+#[test]
+fn auto_codec_follows_each_file() {
+    let Some(c) = case() else { return };
+    let video = sdr(c.dir.path());
+    let src = c.dir.path().join("film.mkv");
+    run(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            text(&video),
+            "-c",
+            "copy",
+            text(&src),
+        ],
+    );
+    let log = cli(c.home.path(), "replace", &["-b", "0.001"], &src);
+    assert_eq!(codec(&src), "h264", "{log}");
+    let plan = log.lines().find(|l| l.contains("Encoding plan")).unwrap();
+    assert!(plan.contains("264") && !plan.contains("hevc"), "{plan}");
+}
+
+/// Compatibility mode is H.264 whatever `--codec` says.
+#[test]
+fn compatibility_mode_overrides_the_codec() {
+    let Some(c) = case() else { return };
+    let src = sdr(c.dir.path());
+    let out = c.dir.path().join("out");
+    let flags = ["--compat", "--codec", "hevc", "--output", text(&out)];
+    let log = cli(c.home.path(), "folder", &flags, &src);
+    assert_eq!(codec(&out.join("video.mp4")), "h264", "{log}");
+}
+
+/// Start and title of each chapter.
+fn chapters(video: &Path) -> Vec<(f64, String)> {
+    #[rustfmt::skip]
+    let out = run("ffprobe", &[
+        "-v", "error", "-show_entries", "chapter=start_time:chapter_tags=title",
+        "-of", "json", text(video),
+    ]);
+    let found: serde_json::Value = serde_json::from_str(&out).unwrap();
+    found["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let start: f64 = c["start_time"].as_str().unwrap().parse().unwrap();
+            let title = c["tags"]["title"].as_str().unwrap_or_default();
+            (start, title.to_string())
+        })
+        .collect()
+}
+
+/// Chapters at 2-3s and 4-6s, with a gap before, between and after.
+fn late_chapters(dir: &Path) -> PathBuf {
+    let list = dir.join("chapters.txt");
+    std::fs::write(
+        &list,
+        ";FFMETADATA1\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=2000\nEND=3000\ntitle=One\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=4000\nEND=6000\ntitle=Two \\= half\n",
+    )
+    .unwrap();
+    let src = dir.join("film.mkv");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=24:d=8",
+        "-f", "lavfi", "-i", "sine=d=8", "-f", "ffmetadata", "-i", text(&list),
+        "-map", "0", "-map", "1", "-map_chapters", "2", "-c:v", "libx264", "-c:a", "aac",
+        text(&src),
+    ]);
+    src
+}
+
+fn assert_chapters(video: &Path, wanted: &[(f64, &str)], log: &str) {
+    let found = chapters(video);
+    assert_eq!(found.len(), wanted.len(), "{found:?}\n{log}");
+    for ((start, title), (at, name)) in found.iter().zip(wanted) {
+        assert!((start - at).abs() < 0.1, "{found:?}\n{log}");
+        assert_eq!(title, name, "{log}");
+    }
+}
+
+/// MP4 moves a first chapter to zero unless a blank one leads to it.
+#[test]
+fn a_late_first_chapter_stays_where_it_was_in_mp4() {
+    for flags in [TO_MP4, &["-b", "900", "--container", "mp4"]] {
+        let Some(c) = case() else { return };
+        let src = late_chapters(c.dir.path());
+        let original = std::fs::read(&src).unwrap();
+        let log = cli(c.home.path(), "replace", flags, &src);
+        let out = src.with_extension("mp4");
+        assert!(std::fs::read(&out).is_ok_and(|o| o != original), "{log}");
+        assert_chapters(&out, &[(0.0, ""), (2.0, "One"), (4.0, "Two = half")], &log);
+    }
+}
+
+#[test]
+fn matroska_needs_no_blank_chapter() {
+    let Some(c) = case() else { return };
+    let src = late_chapters(c.dir.path());
+    let log = cli(c.home.path(), "replace", ENCODE, &src);
+    assert_chapters(&src, &[(2.0, "One"), (4.0, "Two = half")], &log);
+}

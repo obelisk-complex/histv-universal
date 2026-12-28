@@ -60,14 +60,14 @@ async fn pictures(path: &Path, control: &dyn BatchControl) -> Result<Pictures, S
 }
 
 /// Run ffmpeg to completion, or say why it could not.
-async fn ffmpeg(args: Vec<OsString>, control: &dyn BatchControl) -> Result<(), String> {
+pub(crate) async fn ffmpeg(args: Vec<OsString>, control: &dyn BatchControl) -> Result<(), String> {
     let mut cmd = crate::ffmpeg::ffmpeg_command();
     cmd.args(["-v", "error", "-nostdin", "-y"]).args(args);
     run(cmd, false, control, |_| {}).await.map(|_| ())
 }
 
 /// A file of our own next to `output`, never queued and removed on drop.
-fn scratch(output: &Path, ext: &str) -> (PathBuf, RemoveOnDrop) {
+pub(crate) fn scratch(output: &Path, ext: &str) -> (PathBuf, RemoveOnDrop) {
     let path = crate::output_install::staged_output_path(&output.with_extension(ext));
     (path.clone(), RemoveOnDrop(Some(path)))
 }
