@@ -203,7 +203,7 @@ When the output folder is inside a folder you named as an input, or contains one
 | `--dry-run` | | Print the plan without encoding. With `--repair-tags` or `--deep-repair`, list what would be repaired without writing |
 | `--repair-tags` | | Rewrite stale MKV statistics tags in the input files, then exit. |
 | `--deep-repair` | | Like `--repair-tags`, reading every packet for exact byte and frame counts |
-| `--fallback <POLICY>` | `ask` | When a hardware encoder fails: `ask`, `yes` (retry in software), `no` (stop). Asked once per batch.. With a forced hardware encoder (`--encoder`), `no` also fails a file it cannot take, instead of using software: one below the card's minimum size, 10-bit on an 8-bit encoder, an AV1 size it cannot write exactly, or Dolby Vision that would go to libx265. |
+| `--fallback <POLICY>` | `ask` | When a hardware encoder fails: `ask`, `yes` (retry in software), `no` (stop). Asked once per batch. With a forced hardware encoder (`--encoder`), `no` also fails a file it cannot take, instead of using another encoder: one below the card's minimum size, 10-bit on an 8-bit encoder, an AV1 size it cannot write exactly, or Dolby Vision that needs a different encoder. |
 | `--remote <POLICY>` | `auto` | Local copies of sources: `auto` (network drives), `always`, `never` |
 | `--local-tmp <DIR>` | | Folder for local copies of network files. Overrides `HISTV_TMP`. |
 | `--disk-limit <PCT>` | `off` | Pause when the output drive reaches this usage (50-99). Turns on `--delete-source`. |

@@ -1,5 +1,5 @@
-//! `--fallback no` with a forced hardware encoder on a Dolby Vision file: it
-//! fails instead of going to libx265. Real encode loop, stub ffmpeg and MP4Box.
+//! `--fallback no` with a forced hardware encoder on a Dolby Vision file: where
+//! Dolby Vision would replace the encoder, the file fails. Real encode loop, stub ffmpeg and MP4Box.
 
 #![cfg(all(target_os = "linux", feature = "dovi"))]
 
@@ -72,13 +72,27 @@ fn write_stub(path: &Path, script: &str) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// Encode a Dolby Vision file with each forced VAAPI encoder, refused or not,
-/// and with the choice left to the app.
-async fn check(root: &Path) {
-    for forced in ["hevc_vaapi", "h264_vaapi"] {
-        let family = &forced[..4];
+/// A forced encoder, the source's Dolby Vision profile, the encoders detection
+/// found, and whether Dolby Vision replaces the forced one.
+type Case = (&'static str, u8, &'static [&'static str], bool);
+
+/// Messages that say an encoder was replaced.
+fn swapped(log: &str) -> bool {
+    [
+        "falling back to lib",
+        "switching from",
+        "forcing HEVC encoder",
+    ]
+    .iter()
+    .any(|m| log.contains(m))
+}
+
+/// Encode a Dolby Vision file for each case: the forced encoder refused or not,
+/// and the choice left to the app.
+async fn check(root: &Path, cases: &[Case]) {
+    for &(forced, profile, detected, replaces) in cases {
         for (chosen, refused) in [(forced, true), (forced, false), ("auto", true)] {
-            let case = format!("{forced}-{chosen}-{refused}");
+            let case = format!("{forced}-p{profile}-{chosen}-{refused}");
             let from = root.join(&case);
             let out = root.join(format!("{case}-out"));
             std::fs::create_dir_all(&from).unwrap();
@@ -98,8 +112,8 @@ async fn check(root: &Path) {
                 item.probe.pix_fmt = "yuv420p10le".into();
                 item.probe.is_hdr = true;
                 item.probe.color_transfer = "smpte2084".into();
-                item.probe.dovi_profile = Some(8);
-                item.probe.dovi_bl_compat_id = Some(1);
+                item.probe.dovi_profile = Some(profile);
+                item.probe.dovi_bl_compat_id = Some(u8::from(profile == 8));
                 item.probe.video_bitrate_mbps = mbps;
                 item.probe.duration_secs = 0.0;
             }
@@ -129,11 +143,14 @@ async fn check(root: &Path) {
                 audio_cap: 640,
                 output_container: "auto".into(),
             };
-            let encoders = ["hevc_vaapi", "h264_vaapi"].map(|name| EncoderInfo {
-                name: name.into(),
-                codec_family: name[..4].into(),
-                is_hardware: true,
-            });
+            let encoders: Vec<_> = detected
+                .iter()
+                .map(|name| EncoderInfo {
+                    name: name.to_string(),
+                    codec_family: name.split('_').next().unwrap().into(),
+                    is_hardware: true,
+                })
+                .collect();
             let sink = Sink::default();
             let control = Control { refused };
             run_encode_loop(
@@ -142,14 +159,12 @@ async fn check(root: &Path) {
             .await;
             let log = sink.0.lock().unwrap().join("\n");
 
-            let stops = chosen != "auto" && refused;
+            let stops = replaces && chosen != "auto" && refused;
             let why = log.lines().filter(|l| l.contains("--fallback no"));
-            assert_eq!(
-                why.clone().count(),
-                usize::from(stops),
-                "{case} {family}\n{log}"
-            );
-            assert_eq!(log.contains("libx265"), !stops, "{case}\n{log}");
+            assert_eq!(why.clone().count(), usize::from(stops), "{case}\n{log}");
+            if chosen != "auto" {
+                assert_eq!(swapped(&log), replaces && !refused, "{case}\n{log}");
+            }
             if stops {
                 let line = why.collect::<String>();
                 for part in ["encoded.mkv", "Dolby Vision", forced] {
@@ -166,6 +181,21 @@ async fn check(root: &Path) {
     }
 }
 
+/// An MP4Box of this GPAC version; 2.2 is the first that packages Dolby Vision.
+fn mp4box(bin: &Path, version: &str) {
+    write_stub(
+        &bin.join("MP4Box"),
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = -version ] && echo 'MP4Box - GPAC version {version}' >&2\n\
+             exit 0\n"
+        ),
+    );
+    histv_lib::dovi_tools::init(Some(bin), &Sink::default());
+}
+
+const VAAPI: &[&str] = &["hevc_vaapi", "h264_vaapi"];
+const NVENC: &[&str] = &["h264_nvenc", "hevc_nvenc"];
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_software_encoder_fails_a_dolby_vision_file_on_vaapi() {
     let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("forced_dovi_fallback");
@@ -176,27 +206,51 @@ async fn a_refused_software_encoder_fails_a_dolby_vision_file_on_vaapi() {
         &bin.join("ffmpeg"),
         r#"#!/bin/sh
 case "$*" in
-  *encoder=libx265*) echo "  -dolbyvision <boolean>"; exit 0 ;;
-  *-encoders*) echo " V....D libx265 H.265"; exit 0 ;;
+  *encoder=libx265*|*encoder=libsvtav1*) echo "  -dolbyvision <boolean>"; exit 0 ;;
+  *-encoders*) printf ' V....D libx265 H.265\n V....D libsvtav1 AV1\n'; exit 0 ;;
 esac
 for last in "$@"; do :; done
 case "$last" in *.mkv|*.mp4|*.hevc) printf encoded > "$last" ;; esac
 "#,
     );
-    write_stub(
-        &bin.join("MP4Box"),
-        r#"#!/bin/sh
-[ "$1" = -version ] && echo 'MP4Box - GPAC version 2.4' >&2
-exit 0
-"#,
-    );
     histv_lib::ffmpeg::init(Some(&bin), None, &Sink::default());
-    histv_lib::dovi_tools::init(Some(&bin), &Sink::default());
+    mp4box(&bin, "2.4");
 
-    check(&root.join("pipeline")).await;
-    // An ffmpeg whose libx265 codes Dolby Vision itself: the route changes the
-    // encoder before the RPU pipeline is reached.
+    check(
+        &root.join("pipeline"),
+        &[
+            ("hevc_vaapi", 8, VAAPI, true),
+            ("h264_vaapi", 8, VAAPI, true),
+            ("h264_nvenc", 8, NVENC, true),
+            ("av1_nvenc", 8, &["av1_nvenc", "hevc_nvenc"], true),
+            ("hevc_nvenc", 8, NVENC, false),
+        ],
+    )
+    .await;
+
+    // An ffmpeg whose libx265 and libsvtav1 code Dolby Vision themselves: the
+    // route names the encoder.
     detect_encoders(&Sink::default()).await;
-    assert!(ffmpeg_caps().dovi_x265);
-    check(&root.join("native")).await;
+    assert!(ffmpeg_caps().dovi_x265 && ffmpeg_caps().dovi_svtav1);
+    check(
+        &root.join("native"),
+        &[
+            ("hevc_vaapi", 8, VAAPI, true),
+            ("h264_vaapi", 8, VAAPI, true),
+            ("av1_nvenc", 10, &["av1_nvenc"], true),
+            ("hevc_nvenc", 5, NVENC, false),
+        ],
+    )
+    .await;
+
+    // No MP4Box that packages Dolby Vision, so no hardware route.
+    mp4box(&bin, "1.0");
+    check(
+        &root.join("no-mp4box"),
+        &[
+            ("hevc_nvenc", 5, NVENC, true),
+            ("h264_nvenc", 8, NVENC, true),
+        ],
+    )
+    .await;
 }

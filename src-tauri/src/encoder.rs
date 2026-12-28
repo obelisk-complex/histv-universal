@@ -3339,7 +3339,7 @@ fn refuse_software(
     sink: &dyn EventSink,
 ) -> EncodeFileResult {
     let msg = format!(
-        "  ERROR: {}: Not converted: {why}, and --fallback no does not allow a software encoder",
+        "  ERROR: {}: Not converted: {why}, and --fallback no does not allow another encoder",
         queue[idx].file_name
     );
     sink.log(&msg);
@@ -4321,7 +4321,9 @@ async fn encode_single_file(
             if resolved.codec_family != "hevc" {
                 resolved.codec_family = "hevc".to_string();
                 resolved.encoder_name = pick_encoder("hevc", detected_encoders);
-                sink.log("  Dolby Vision requires HEVC output - forcing HEVC encoder");
+                if !forced_hardware {
+                    sink.log("  Dolby Vision requires HEVC output - forcing HEVC encoder");
+                }
             }
             // AMD VAAPI 10-bit HEVC encoding previously produced visible
             // artifacts. Fall back to libx265 unless HISTV_ALLOW_VAAPI_DV=1
@@ -4348,9 +4350,14 @@ async fn encode_single_file(
         }
         _ => {}
     }
-    if forced_hardware && resolved.encoder_name.starts_with("lib") && dovi_route_kind.is_some() {
+    if forced_hardware
+        && resolved.encoder_name != settings.video_encoder
+        && dovi_route_kind.is_some()
+    {
         let name = &settings.video_encoder;
-        unable = Some(if is_vaapi_encoder(name) {
+        unable = Some(if !name.starts_with(&*resolved.codec_family) {
+            format!("Dolby Vision requires HEVC output, so {name} is not used")
+        } else if is_vaapi_encoder(name) {
             format!("VAAPI 10-bit encoding is unreliable for Dolby Vision, so {name} is not used")
         } else {
             format!("{name} cannot encode Dolby Vision here")

@@ -645,12 +645,24 @@ fn extract_from_deb(
     let mut unfinished = None;
     if let Ok(o) = dpkg_result {
         // dpkg only gets as far as checking dependencies as root, and then
-        // leaves the package unconfigured: apt-get installs what is missing,
-        // or removes the package.
+        // leaves the package unconfigured: apt-get installs what is missing.
         let unmet = String::from_utf8_lossy(&o.stderr).contains("dependency problems");
         if unmet {
             sink.log("[dovi] GPAC needs more packages; running apt-get install -f...");
-            let repair = apt_get().args(["install", "-f", "-y"]).output();
+            // --no-remove: the repair is for gpac, and must not take another
+            // broken package away with it.
+            let repair = apt_get()
+                .args(["install", "-f", "-y", "--no-remove"])
+                .output();
+            match &repair {
+                Ok(r) => {
+                    let said = [&r.stdout, &r.stderr].map(|s| String::from_utf8_lossy(s));
+                    for line in said.iter().flat_map(|s| s.lines()) {
+                        sink.log(&format!("[dovi] apt-get: {line}"));
+                    }
+                }
+                Err(e) => sink.log(&format!("[dovi] apt-get did not run: {e}")),
+            }
             if !repair.is_ok_and(|r| r.status.success()) {
                 unfinished = Some(
                     "apt-get could not finish installing GPAC: run \
@@ -1303,7 +1315,30 @@ mod tests {
     fn missing_dependencies_are_installed_after_dpkg_fails() {
         let (result, apt) = dpkg_then_apt(UNMET, r#"echo "repaired: $*" > "$LOG""#);
         assert_eq!(result, Ok(PathBuf::from("/system/MP4Box")));
-        assert_eq!(apt.as_deref(), Some("repaired: install -f -y\n"));
+        assert_eq!(
+            apt.as_deref(),
+            Some("repaired: install -f -y --no-remove\n")
+        );
+    }
+
+    /// apt-get says which packages stand in the way.
+    #[cfg(all(feature = "downloader", target_os = "linux"))]
+    #[test]
+    fn what_apt_get_says_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = crate::test_helpers::RecordingSink::new();
+        let _ = extract_from_deb(
+            b"deb",
+            dir.path(),
+            &sink,
+            &|| sh(UNMET),
+            &|| sh("echo 'Depends: libfoo'; echo 'E: would remove' >&2; exit 100"),
+            Path::new("/system/MP4Box"),
+            &|_| false,
+        );
+        let log = sink.take_logs().join("\n");
+        assert!(log.contains("Depends: libfoo"), "{log}");
+        assert!(log.contains("E: would remove"), "{log}");
     }
 
     #[cfg(all(feature = "downloader", target_os = "linux"))]
