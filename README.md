@@ -1,10 +1,26 @@
 # Honey, I Shrunk The Vids
 
-[![Quillx](https://raw.githubusercontent.com/qainsights/quillx/main/badges/quillx-4.svg)](https://github.com/qainsights/quillx) Architecture, integration decisions, and review are mine. Claude generated the implementation under close direction. Output reviewed line by line (but that doesn't mean I caught everything).
-
 A cross-platform batch video encoder that shrinks your video files to a target quality level. No need to babysit the queue or tweak settings per file - just pick a target bitrate, add your files, and hit start.
 
+[![Quillx](https://raw.githubusercontent.com/qainsights/quillx/main/badges/quillx-4.svg)](https://github.com/qainsights/quillx) Architecture, integration decisions, and review are mine. Claude generated the implementation under close direction. Output reviewed line by line (but that doesn't mean I caught everything).
+
 Available as a desktop app and a headless CLI for servers (see [CLI-README.md](CLI-README.md)) The CLI can be used with Sonarr/Radarr via Custom Script; please see the [Sonarr-Radarr Guide](Sonarr-Radarr-Integration.md) for details. Both GUI and CLI use the same encoding engine for compatibility and maintainability. Portable binaries are on the GitHub [Releases page](https://github.com/obelisk-complex/histv-universal/releases).
+
+---
+
+## Get the app
+
+Each file is the desktop app with ffmpeg included, so there is nothing else to install.
+
+| Platform | File |
+|---|---|
+| Windows | [`histv-windows-full.zip`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-windows-full.zip) |
+| Linux | [`histv-linux-full.AppImage`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-linux-full.AppImage) |
+| Linux, sandboxed | [`histv-linux.flatpak`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-linux.flatpak) |
+| macOS, Apple Silicon | [`histv-macos-arm64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-arm64-full.dmg) |
+| macOS, Intel | [`histv-macos-x64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-x64-full.dmg) |
+
+Unzip on Windows, `chmod +x` the AppImage, or open the DMG and drag the app to Applications. The ffmpeg builds need macOS 11 or later, or Linux with glibc 2.35 or later. Command-line builds and builds without ffmpeg are listed under [Download](#download).
 
 ---
 
@@ -156,7 +172,7 @@ cargo build --manifest-path src-tauri/Cargo.toml --release --bin histv-cli --no-
 | Feature | Default | What it gates |
 |---------|---------|---------------|
 | `custom-protocol` | GUI | Tauri custom-protocol handler (required for release GUI builds) |
-| `downloader` | GUI | In-app ffmpeg downloader (pulls in `reqwest` + `futures-util`); GUI-only — the CLI expects ffmpeg on your PATH |
+| `downloader` | GUI | In-app ffmpeg downloader (pulls in `reqwest` + `futures-util`); GUI only, the CLI expects ffmpeg on your PATH |
 | `dovi` | GUI, CLI | Dolby Vision RPU preservation and HDR10+ pipelines |
 | `cli` | CLI | Builds the headless `histv-cli` binary without any Tauri/GTK/WebKit dependencies |
 
@@ -182,7 +198,7 @@ If an encode makes the file meaningfully bigger than it was (accounting for cont
 
 ### Dolby Vision and HDR10+
 
-When "Preserve HDR" is ticked, the app automatically detects Dolby Vision and HDR10+ content and preserves the dynamic metadata through re-encoding. No extra settings needed — the app picks the best path for each file:
+When "Preserve HDR" is ticked, the app automatically detects Dolby Vision and HDR10+ content and preserves the dynamic metadata through re-encoding. No extra settings needed: the app picks the best path for each file:
 
 | Source | Tools needed | Result |
 |--------|-------------|--------|
@@ -197,7 +213,7 @@ A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata n
 
 The app asks before a batch replaces source files, listing them; "Don't ask again" stops the question.
 
-Before Replace or delete source removes an original, the app decodes all of it and compares it with the output. The original is kept, and the file shows as "Original kept", if the original has read errors or ends before its declared length, or if the output is shorter, decodes to another picture size, lacks a video, audio or subtitle track or an attached file, loses a forced subtitle flag, has fewer audio channels (E-AC-3 and AC-3 stop at 5.1), has fewer bits per colour outside Compatibility mode (so 12-bit and 16-bit originals are always kept), loses a data track such as camera telemetry, or drops or cuts short a line of subtitles converted to MP4. It is also kept if the output lacks one of the original's tags (such as the title or a comment), a track's name or language, or a chapter or its title. MP4 cannot hold most custom tags alongside standard tags or cover art, so a yt-dlp MKV converted to MP4 is kept, for example, because of the web address recorded in it; MKV output holds these tags. MP4 output also keeps originals with a regional language code such as `en-US`, or with several languages on one track. MP4 output outside Compatibility mode also keeps originals with ASS/SSA subtitles, whose styling and positioning it cannot hold. The output is saved as `name.unverified.ext`, or under its normal name in the output folder if that name is free. Files named `.unverified` are never queued, and an original with one beside its output shows "Not re-encoded" until you delete or rename it. The check adds the time of one decode to each of these files. MKV output keeps attached files, such as fonts and cover images. MP4 cannot hold fonts, so those originals are kept.
+Before Replace or delete source removes an original, the app decodes all of it and compares it with the output. The original is kept, and the file shows as "Original kept", if the original has read errors or ends before its declared length, or if the output is shorter, decodes to another picture size, lacks a video, audio or subtitle track or an attached file, loses a forced subtitle flag, has fewer audio channels (E-AC-3 and AC-3 stop at 5.1), has fewer bits per colour outside Compatibility mode (so 12-bit and 16-bit originals are always kept), loses a data track such as camera telemetry, or drops or cuts short a line of subtitles converted to MP4. It is also kept if the output lacks one of the original's tags (such as the title or a comment), a track's name or language, or a chapter or its title. With HISTV's ffmpeg, MP4 output holds custom tags, and an MP4 with an iTunes field that ffmpeg cannot write back, such as a sort name or a content rating, keeps its original. With another ffmpeg, MP4 cannot hold most custom tags alongside standard tags or cover art, so a yt-dlp MKV converted to MP4 is kept; MKV output holds these tags. MP4 output also keeps originals with a regional language code such as `en-US`, or with several languages on one track. MP4 output outside Compatibility mode also keeps originals with ASS/SSA subtitles, whose styling and positioning it cannot hold. The output is saved as `name.unverified.ext`, or under its normal name in the output folder if that name is free. Files named `.unverified` are never queued, and an original with one beside its output shows "Not re-encoded" until you delete or rename it. The check adds the time of one decode to each of these files. MKV output keeps attached files, such as fonts and cover images. MP4 cannot hold fonts, so those originals are kept.
 
 Compatibility mode writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. Originals are still replaced or deleted.
 
@@ -282,9 +298,9 @@ People with a pile of video files at different sizes and formats who want to shr
 
 ### Third-party software
 
-The **-full** builds bundle [FFmpeg](https://ffmpeg.org) n8.1.3. [MP4Box](https://gpac.io) (GPAC) is not bundled; the app offers to download it when Dolby Vision packaging needs it. The bundled ffmpeg and ffprobe are HISTV's own static builds, compiled from unmodified upstream source with `--enable-gpl --enable-version3` and linked against GPL libraries (x264, x265), so they are distributed under the [GNU General Public Licence v3+](https://www.gnu.org/licenses/gpl-3.0.html). They also contain SVT-AV1, dav1d, zimg, Opus, libogg, libvorbis and LAME (LGPL v2+), plus libva, libdrm, zlib and libvpl on Linux; every component and its licence is listed in [THIRD-PARTY-LICENCES](THIRD-PARTY-LICENCES). MP4Box is licensed under the [GNU Lesser General Public Licence v2.1+](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
+The **-full** builds bundle [FFmpeg](https://ffmpeg.org) n8.1.4. [MP4Box](https://gpac.io) (GPAC) is not bundled; the app offers to download it when Dolby Vision packaging needs it. The bundled ffmpeg and ffprobe are HISTV's own static builds, compiled from unmodified upstream source with `--enable-gpl --enable-version3` and linked against GPL libraries (x264, x265), so they are distributed under the [GNU General Public Licence v3+](https://www.gnu.org/licenses/gpl-3.0.html). They also contain SVT-AV1, dav1d, zimg, Opus, libogg, libvorbis and LAME (LGPL v2+), plus libva, libdrm, zlib and libvpl on Linux; every component and its licence is listed in [THIRD-PARTY-LICENCES](THIRD-PARTY-LICENCES). MP4Box is licensed under the [GNU Lesser General Public Licence v2.1+](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html).
 
-The corresponding source is the upstream source at the versions pinned in [`build-ffmpeg.yml`](https://github.com/obelisk-complex/histv-universal/blob/ffmpeg-n8.1.3-histv.2/.github/workflows/build-ffmpeg.yml), which is also the build recipe. Each archive ships a `BUILDINFO.txt` with every source pin and the exact configure line, and the archives are published as the `ffmpeg-*` [releases](https://github.com/obelisk-complex/histv-universal/releases). We will also provide the source on request for three years from the date of each release - file an issue on this repo.
+The corresponding source is the upstream source at the versions pinned in [`build-ffmpeg.yml`](https://github.com/obelisk-complex/histv-universal/blob/ffmpeg-n8.1.4-histv.1/.github/workflows/build-ffmpeg.yml), which is also the build recipe. Each archive ships a `BUILDINFO.txt` with every source pin and the exact configure line, and the archives are published as the `ffmpeg-*` [releases](https://github.com/obelisk-complex/histv-universal/releases). We will also provide the source on request for three years from the date of each release - file an issue on this repo.
 
 Dolby Vision processing uses the [dolby_vision](https://crates.io/crates/dolby_vision) crate by quietvoid (MIT). HDR10+ processing uses the [hdr10plus](https://crates.io/crates/hdr10plus) crate by quietvoid (MIT).
 

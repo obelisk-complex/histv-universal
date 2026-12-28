@@ -323,8 +323,20 @@ fn custom_tags_alone_are_written_to_mp4() {
     c.converts(&src, TO_MP4, "mp4");
 }
 
-/// ffmpeg writes a custom tag to MP4 only by moving every tag out of the
-/// atoms players read.
+/// Whether this ffmpeg writes a custom tag to MP4 as a "----" atom, beside the
+/// cover and the atoms players read: HISTV's own does from n8.1.4.
+fn writes_freeform(dir: &Path) -> bool {
+    let probe = dir.join("freeform.mp4");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "sine=d=0.1",
+        "-metadata", "IMDB=tt000", text(&probe),
+    ]);
+    ilst(&probe).contains(&"----".into())
+}
+
+/// Any other ffmpeg writes a custom tag to MP4 only by moving every tag out of
+/// the atoms players read.
 #[test]
 fn standard_tags_stay_where_players_read_them() {
     let Some(c) = case() else { return };
@@ -332,7 +344,15 @@ fn standard_tags_stay_where_players_read_them() {
     let atoms = ilst(&into_folder(&c, TO_MP4, &src));
     assert!(atoms.contains(&"\u{a9}nam".into()), "{atoms:?}");
     assert!(atoms.contains(&"\u{a9}ART".into()), "{atoms:?}");
-    c.keeps(&src, TO_MP4);
+    if !writes_freeform(c.dir.path()) {
+        return c.keeps(&src, TO_MP4);
+    }
+    assert!(atoms.contains(&"----".into()), "{atoms:?}");
+    c.converts(&src, TO_MP4, "mp4");
+    let atoms = ilst(&src.with_extension("mp4"));
+    for atom in ["\u{a9}nam", "\u{a9}ART", "----"] {
+        assert!(atoms.contains(&atom.into()), "{atoms:?}");
+    }
 }
 
 #[test]
@@ -349,7 +369,15 @@ fn a_cover_outlives_a_custom_tag() {
     let src = with_cover(c.dir.path(), &video);
     let atoms = ilst(&into_folder(&c, TO_MP4, &src));
     assert!(atoms.contains(&"covr".into()), "{atoms:?}");
-    c.keeps(&src, TO_MP4);
+    if !writes_freeform(c.dir.path()) {
+        return c.keeps(&src, TO_MP4);
+    }
+    assert!(atoms.contains(&"----".into()), "{atoms:?}");
+    c.converts(&src, TO_MP4, "mp4");
+    let atoms = ilst(&src.with_extension("mp4"));
+    for atom in ["covr", "----"] {
+        assert!(atoms.contains(&atom.into()), "{atoms:?}");
+    }
 }
 
 /// The MP4Box route writes standard tags and track names.

@@ -53,6 +53,8 @@ fn main() {
         }
     }
 
+    args.output = histv_lib::ffmpeg::file_arg(&args.output);
+
     // Create the CLI event sink (Arc-wrapped for sharing across probe tasks)
     let sink = Arc::new(cli_sink::CliSink::new(args.log_level.clone()));
 

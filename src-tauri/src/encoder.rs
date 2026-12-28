@@ -520,11 +520,7 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
 
     // Classify each video encoder: software encoders are added immediately,
     // hardware candidates are collected for concurrent verification.
-    struct HwCandidate {
-        name: &'static str,
-        family: &'static str,
-    }
-    let mut hw_candidates: Vec<HwCandidate> = Vec::new();
+    let mut hw_candidates: Vec<(&'static str, &'static str)> = Vec::new();
 
     for &enc_name in HEVC_PRIORITY
         .iter()
@@ -558,34 +554,10 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
         }
 
         sink.log(&format!("[detect] {enc_name} - queued for testing..."));
-        hw_candidates.push(HwCandidate {
-            name: enc_name,
-            family,
-        });
+        hw_candidates.push((enc_name, family));
     }
 
-    // Test hardware encoder candidates sequentially. Concurrent test
-    // encodes can fail on GPUs that don't support multiple simultaneous
-    // encoding sessions (e.g. AMD AMF), causing all candidates to be
-    // rejected even though they work individually.
-    for candidate in &hw_candidates {
-        let ok = test_encode(candidate.name, "256x256").await.is_some();
-        if ok {
-            let pads_sizes = candidate.name == "av1_vaapi" && pads_sizes(candidate.name).await;
-            sink.log(&format!("[detect] {} (HW) - works", candidate.name));
-            video_encoders.push(EncoderInfo {
-                name: candidate.name.to_string(),
-                codec_family: candidate.family.to_string(),
-                is_hardware: true,
-                pads_sizes,
-            });
-        } else {
-            sink.log(&format!(
-                "[detect] {} (HW) - not available (test encode failed)",
-                candidate.name
-            ));
-        }
-    }
+    video_encoders.extend(test_hardware_encoders(sink, &hw_candidates, test_detect).await);
 
     // Check audio encoders
     for &aenc in AUDIO_ENCODERS {
@@ -611,6 +583,38 @@ pub async fn detect_encoders(sink: &dyn EventSink) -> (Vec<EncoderInfo>, Vec<Str
     ));
 
     (video_encoders, audio_encoders)
+}
+
+/// Run `passes` on each `(name, family)` candidate and return those that pass.
+async fn test_hardware_encoders<F: std::future::Future<Output = bool>>(
+    sink: &dyn EventSink,
+    candidates: &[(&'static str, &'static str)],
+    passes: impl Fn(&'static str) -> F,
+) -> Vec<EncoderInfo> {
+    let mut working = Vec::new();
+    // Sequentially: concurrent test encodes can fail on GPUs that don't
+    // support multiple simultaneous encoding sessions (e.g. AMD AMF), causing
+    // all candidates to be rejected even though they work individually.
+    for &(name, family) in candidates {
+        if passes(name).await {
+            let pads_sizes = name == "av1_vaapi" && pads_sizes(name).await;
+            sink.log(&format!("[detect] {name} (HW) - works"));
+            working.push(EncoderInfo {
+                name: name.to_string(),
+                codec_family: family.to_string(),
+                is_hardware: true,
+                pads_sizes,
+            });
+        } else {
+            sink.log(&format!(
+                "[detect] {name} (HW) - not available (test encode failed)"
+            ));
+        }
+    }
+    if working.is_empty() && !candidates.is_empty() {
+        sink.log("[detect] No graphics card encoder works, so the processor will be used");
+    }
+    working
 }
 
 /// Run `cmd` with a null stdin and collect its output, or `None` if it
@@ -639,9 +643,184 @@ async fn pads_sizes(encoder_name: &str) -> bool {
     crate::completeness::decoded_size(file.path()).await != Some((1366, 766))
 }
 
+/// Frame size of the detection encode. Hardware encoders have minimum sizes
+/// (HEVC on an RX 9070 XT needs a width of 384), and 720p is inside them all.
+const DETECT_SIZE: &str = "1280x720";
+
+/// Longest one test encode may take.
+const DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether `encoder_name` passes its detection encode.
+async fn test_detect(encoder_name: &str) -> bool {
+    let nodes = detection_nodes(encoder_name);
+    detect_on_nodes(ffbin::ffmpeg_command, encoder_name, &nodes).await
+}
+
+/// The render nodes to try `encoder` on, in order. A single `None` where no
+/// node is involved, or there is none to try.
+fn detection_nodes(encoder: &str) -> Vec<Option<String>> {
+    #[cfg(target_os = "linux")]
+    if is_vaapi_encoder(encoder) || is_qsv_encoder(encoder) {
+        let nodes = dri_render_nodes_for(encoder);
+        if !nodes.is_empty() {
+            return nodes.into_iter().map(Some).collect();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = encoder;
+    vec![None]
+}
+
+/// Render nodes for `encoder`, preferred first.
+#[cfg(target_os = "linux")]
+fn dri_render_nodes_for(encoder: &str) -> Vec<String> {
+    dri_render_nodes(
+        std::path::Path::new("/dev/dri"),
+        std::path::Path::new("/sys/class/drm"),
+        is_qsv_encoder(encoder),
+    )
+}
+
+/// The node each encoder passed detection on. Every later step for that
+/// encoder uses it (`render_node_for`).
+static PASSED_NODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, String>>,
+> = std::sync::LazyLock::new(std::sync::Mutex::default);
+
+/// Test `encoder` on each of `nodes` until one passes, and remember which.
+async fn detect_on_nodes(
+    ffmpeg: impl Fn() -> tokio::process::Command,
+    encoder: &str,
+    nodes: &[Option<String>],
+) -> bool {
+    let mut passed = None;
+    for node in nodes {
+        if test_encode_on(ffmpeg(), encoder, node.as_deref(), DETECT_SIZE, false)
+            .await
+            .is_some()
+        {
+            passed = Some(node.clone());
+            break;
+        }
+    }
+    let mut remembered = PASSED_NODES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match passed.clone().flatten() {
+        Some(node) => remembered.insert(encoder.to_string(), node),
+        None => remembered.remove(encoder),
+    };
+    passed.is_some()
+}
+
+/// Render node for `encoder` (Linux only): the one it passed detection on,
+/// else the first.
+fn render_node_for(encoder: &str) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        PASSED_NODES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(encoder)
+            .cloned()
+            .or_else(|| dri_render_nodes_for(encoder).into_iter().next())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = encoder;
+        None
+    }
+}
+
 /// Test a hardware encoder by encoding a single black frame of `size` to a
 /// temp file. `None` if the encoder did not produce it.
 async fn test_encode(encoder_name: &str, size: &str) -> Option<tempfile::NamedTempFile> {
+    let node = render_node_for(encoder_name);
+    test_encode_on(
+        ffbin::ffmpeg_command(),
+        encoder_name,
+        node.as_deref(),
+        size,
+        false,
+    )
+    .await
+}
+
+/// Where one file is encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CardChoice {
+    /// On the card, on this render node if one was tried.
+    Card(Option<String>),
+    /// No card takes this picture, for this reason.
+    Software(String),
+}
+
+/// Which of `nodes` can encode a `size` picture of `pix_fmt` with `encoder`.
+/// Detection tried one 8-bit 720p frame on one card, which says nothing about
+/// smaller pictures (cards have minimum sizes) or 10-bit ones (older cards
+/// write 8 bits only), so those are tried here.
+async fn card_for_file(
+    ffmpeg: impl Fn() -> tokio::process::Command,
+    encoder: &str,
+    nodes: &[Option<String>],
+    size: (u32, u32),
+    pix_fmt: &str,
+) -> CardChoice {
+    let ten_bit = pix_fmt == "p010le";
+    let (w, h) = size;
+    if !ten_bit && w >= 1280 && h >= 720 {
+        return CardChoice::Card(None);
+    }
+    let frame = if w == 0 || h == 0 {
+        DETECT_SIZE.to_string()
+    } else {
+        format!("{}x{}", w.next_multiple_of(2), h.next_multiple_of(2))
+    };
+    for node in nodes {
+        if test_encode_on(ffmpeg(), encoder, node.as_deref(), &frame, ten_bit)
+            .await
+            .is_some()
+        {
+            return CardChoice::Card(node.clone());
+        }
+    }
+    // A card that fails the detection frame too is broken, not limited: the
+    // encode then fails and offers software as for any other failure.
+    for node in nodes {
+        if test_encode_on(ffmpeg(), encoder, node.as_deref(), DETECT_SIZE, false)
+            .await
+            .is_some()
+        {
+            let depth = if ten_bit { "10-bit " } else { "" };
+            return CardChoice::Software(format!(
+                "{encoder} cannot encode this {w}x{h} {depth}picture"
+            ));
+        }
+    }
+    CardChoice::Card(None)
+}
+
+/// The nodes to try a file on: the one detection passed on, then the rest.
+fn nodes_to_try(encoder: &str) -> Vec<Option<String>> {
+    let mut nodes = detection_nodes(encoder);
+    if let Some(passed) = render_node_for(encoder) {
+        nodes.retain(|n| n.as_deref() != Some(passed.as_str()));
+        nodes.insert(0, Some(passed));
+    }
+    nodes
+}
+
+/// `test_encode` on `node`, with the ffmpeg of `cmd`, in 10 bits if
+/// `ten_bit`.
+async fn test_encode_on(
+    mut cmd: tokio::process::Command,
+    encoder_name: &str,
+    node: Option<&str>,
+    size: &str,
+    ten_bit: bool,
+) -> Option<tempfile::NamedTempFile> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = node;
     // Use a temp file - some hardware encoders fail with -f null.
     // NamedTempFile auto-deletes on drop.
     let tmp_file = match tempfile::Builder::new()
@@ -661,30 +840,34 @@ async fn test_encode(encoder_name: &str, size: &str) -> Option<tempfile::NamedTe
     // multi-GPU systems.
     #[cfg(target_os = "linux")]
     if is_vaapi_encoder(encoder_name) {
-        if let Some(render_node) = find_dri_render_node() {
-            args.extend(["-vaapi_device".into(), render_node]);
+        if let Some(render_node) = node {
+            args.extend(["-vaapi_device".into(), render_node.into()]);
         } else {
             return None;
         }
     }
     #[cfg(target_os = "linux")]
     if is_qsv_encoder(encoder_name) {
-        if let Some(render_node) = find_dri_render_node() {
+        if let Some(render_node) = node {
             args.extend([
                 "-init_hw_device".into(),
-                "qsv=qs".into(),
+                format!("vaapi=va:{render_node}"),
+                "-init_hw_device".into(),
+                "qsv=qs@va".into(),
                 "-filter_hw_device".into(),
                 "qs".into(),
-                "-qsv_device".into(),
-                render_node,
             ]);
         } else {
             return None;
         }
     }
 
-    // 256x256 minimum - some HW encoders reject smaller resolutions
-    // nv12 pixel format - required by most hardware encoders
+    // nv12 (p010 in 10 bits) - required by most hardware encoders
+    let (surface, pix_fmt) = if ten_bit {
+        ("p010", "p010le")
+    } else {
+        ("nv12", "nv12")
+    };
     args.extend([
         "-y".into(),
         "-f".into(),
@@ -698,62 +881,85 @@ async fn test_encode(encoder_name: &str, size: &str) -> Option<tempfile::NamedTe
     // VAAPI needs frames uploaded to the hardware device
     #[cfg(target_os = "linux")]
     if is_vaapi_encoder(encoder_name) {
-        args.extend(["-vf".into(), "format=nv12,hwupload".into()]);
+        args.extend(["-vf".into(), format!("format={surface},hwupload")]);
     }
     #[cfg(target_os = "linux")]
     if is_qsv_encoder(encoder_name) {
         args.extend([
             "-vf".into(),
-            "format=nv12,hwupload=extra_hw_frames=64".into(),
+            format!("format={pix_fmt},hwupload=extra_hw_frames=64"),
         ]);
     }
     if !is_vaapi_encoder(encoder_name) && !is_qsv_encoder(encoder_name) {
-        args.extend(["-pix_fmt".into(), "nv12".into()]);
+        args.extend(["-pix_fmt".into(), pix_fmt.into()]);
     }
 
     args.extend(["-c:v".into(), encoder_name.into(), tmp_str]);
 
-    let result = ffbin::ffmpeg_command()
-        .args(&args)
+    cmd.args(&args)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn();
-
-    let done = match result {
-        Ok(child) => child
-            .wait_with_output()
-            .await
-            .is_ok_and(|o| o.status.success()),
-        Err(_) => false,
-    };
-    done.then_some(tmp_file)
+        .stderr(std::process::Stdio::piped());
+    output_with_timeout(cmd, DETECT_TIMEOUT)
+        .await
+        .is_some_and(|o| o.status.success())
+        .then_some(tmp_file)
 }
 
-#[cfg(target_os = "linux")]
-/// Find the first available DRI render node in `dir` (e.g.
-/// `renderD128`). Returns the full path as a string, or `None` if no
-/// render node is found or the directory cannot be read.
+/// The DRI render nodes in `dir` (e.g. `renderD128`), as full paths in the
+/// order to try them, from `<sysfs>/<node>/device`. QSV: Intel GPUs first.
+/// Everything else: dedicated GPUs first (a possible APU after the others),
+/// the one with more VRAM ahead. Ties
+/// keep node number order (`read_dir` order is arbitrary). Every node stays in
+/// the list, so unreadable metadata only costs a preference.
 ///
-/// Split from the public wrapper so tests can pass a temporary
-/// directory instead of requiring `/dev/dri` to exist.
-fn find_dri_render_node_in(dir: &std::path::Path) -> Option<String> {
-    std::fs::read_dir(dir).ok()?.find_map(|entry| {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("renderD") {
-            Some(format!("{}/{name}", dir.display()))
-        } else {
-            None
-        }
-    })
-}
-
-/// Find the first available DRI render node (e.g. /dev/dri/renderD128).
-/// Returns None if no render node is found.
-#[cfg(target_os = "linux")]
-fn find_dri_render_node() -> Option<String> {
-    find_dri_render_node_in(std::path::Path::new("/dev/dri"))
+/// The ranking follows kalzEOS/video-transcoder (GPL-3.0), commit ba75e6a5e.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dri_render_nodes(dir: &std::path::Path, sysfs: &std::path::Path, qsv: bool) -> Vec<String> {
+    let mut nodes: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+            let num: u32 = name.strip_prefix("renderD")?.parse().ok()?;
+            let device = sysfs.join(&name).join("device");
+            let read = |file: &str| std::fs::read_to_string(device.join(file)).ok();
+            let preference = if qsv {
+                let intel = read("vendor").is_some_and(|v| v.trim() == "0x8086");
+                (intel, (false, 0))
+            } else {
+                let number = |file| read(file).and_then(|v| v.trim().parse::<u64>().ok());
+                let vram = number("mem_info_vram_total").unwrap_or(0);
+                // A PCIe card reports a real maximum link width; an integrated
+                // GPU reports none, 0 or 255. Some APUs report 16, so VRAM
+                // decides between those and a card.
+                let dedicated = match number("max_link_width") {
+                    Some(width) => matches!(width, 1 | 2 | 4 | 8 | 12 | 16 | 32),
+                    None => vram > 0 && !device.join("uma").exists(),
+                };
+                // Some APUs report x16 too, and Intel Arc gives no VRAM
+                // figure to outrank their carve-out with. amdgpu has none of
+                // these files for an APU.
+                let apu_like = read("vendor").is_some_and(|v| v.trim() == "0x1002")
+                    && ["mem_info_vram_vendor", "board_info", "unique_id"]
+                        .iter()
+                        .all(|file| !device.join(file).exists());
+                (
+                    dedicated,
+                    if dedicated {
+                        (!apu_like, vram)
+                    } else {
+                        (false, 0)
+                    },
+                )
+            };
+            Some((std::cmp::Reverse(preference), num, name))
+        })
+        .collect();
+    nodes.sort();
+    nodes
+        .into_iter()
+        .map(|(_, _, name)| format!("{}/{name}", dir.display()))
+        .collect()
 }
 
 fn ensure_fallback(encoders: &mut Vec<EncoderInfo>, name: &str, family: &str) {
@@ -1476,6 +1682,27 @@ fn mkv_dovi_tag_args(ext: &str, dovi_hevc_copy: bool) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// Fail a file that the forced encoder cannot take, for the reason `why`, as
+/// `--fallback no` allows no other encoder.
+fn refuse_software(
+    idx: usize,
+    queue: &mut [QueueItem],
+    why: &str,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) -> EncodeFileResult {
+    let msg = format!(
+        "  ERROR: {}: Not converted: {why}, and --fallback no does not allow another encoder",
+        queue[idx].file_name
+    );
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::Failed;
+    sink.queue_item_updated(idx, "Failed");
+    EncodeFileResult::Failed
 }
 
 /// Result of encoding a single file, returned by `encode_single_file`.
@@ -2368,6 +2595,14 @@ async fn encode_single_file(
         .unwrap_or_default();
     let mut resolved =
         resolve_file_settings(&item_video_codec, &source_ext, settings, detected_encoders);
+    // `--fallback no`: a forced encoder is not swapped for another. Why it
+    // cannot take this file is kept, and stops it if it has to be encoded.
+    let stays =
+        |encoder: &str| encoder == settings.video_encoder && batch_control.software_refused();
+    let mut unable = None;
+    let forced_hardware = settings.video_encoder != "auto"
+        && !settings.video_encoder.starts_with("lib")
+        && batch_control.software_refused();
     // DV Tier 1 requires HEVC output — the RPU inject pipeline only works with
     // HEVC bitstreams. If the source has an H.264 base layer (DV Profile 8
     // with HDR10 compat), force the codec family to HEVC and re-resolve the
@@ -2383,7 +2618,9 @@ async fn encode_single_file(
             .max_by_key(|e| e.is_hardware as u8)
             .map(|e| e.name.clone())
             .unwrap_or_else(|| software_fallback("hevc").to_string());
-        sink.log("  Dolby Vision requires HEVC output - forcing HEVC encoder");
+        if !forced_hardware {
+            sink.log("  Dolby Vision requires HEVC output - forcing HEVC encoder");
+        }
     }
     // AMD VAAPI 10-bit HEVC encoding previously produced visible artifacts
     // (green bar, halos). The green bar is fixable via hevc_metadata BSF
@@ -2401,12 +2638,24 @@ async fn encode_single_file(
             );
         } else {
             let sw = software_fallback("hevc").to_string();
-            sink.log(&format!(
-                "  Dolby Vision: VAAPI 10-bit encoding unreliable - falling back to {} (set HISTV_ALLOW_VAAPI_DV=1 to test VAAPI DV)",
-                sw,
-            ));
+            if !forced_hardware {
+                sink.log(&format!(
+                    "  Dolby Vision: VAAPI 10-bit encoding unreliable - falling back to {} (set HISTV_ALLOW_VAAPI_DV=1 to test VAAPI DV)",
+                    sw,
+                ));
+            }
             resolved.encoder_name = sw;
         }
+    }
+    if forced_hardware && resolved.encoder_name != settings.video_encoder && is_dovi_tier1 {
+        let name = &settings.video_encoder;
+        unable = Some(if !name.starts_with(&*resolved.codec_family) {
+            format!("Dolby Vision requires HEVC output, so {name} is not used")
+        } else if is_vaapi_encoder(name) {
+            format!("VAAPI 10-bit encoding is unreliable for Dolby Vision, so {name} is not used")
+        } else {
+            format!("{name} cannot encode Dolby Vision here")
+        });
     }
     let item_pix_fmt = queue[idx].probe.pix_fmt.clone();
     // More than 8 bits per sample is kept, except in compatibility mode.
@@ -2414,8 +2663,17 @@ async fn encode_single_file(
         && !is_image_source
         && crate::probe::is_high_bit_depth(&item_pix_fmt);
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
-        sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
-        resolved.encoder_name = software_fallback("h264").to_string();
+        if stays(&resolved.encoder_name) {
+            unable = Some(format!(
+                "{} writes 8-bit and this source is 10-bit",
+                resolved.encoder_name
+            ));
+        } else {
+            sink.log(
+                "  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit",
+            );
+            resolved.encoder_name = software_fallback("h264").to_string();
+        }
     }
     // AMD's AV1 encoder codes only some sizes exactly. One that was forced
     // without passing detection is assumed to be such a one.
@@ -2426,10 +2684,14 @@ async fn encode_single_file(
             .is_none_or(|e| e.pads_sizes);
         let (w, h) = shown_size(&queue[idx].probe);
         if pads && !(w.is_multiple_of(64) && h.is_multiple_of(16)) {
-            sink.log(&format!(
-                "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
-            ));
-            resolved.encoder_name = software_fallback("av1").to_string();
+            if stays(&resolved.encoder_name) {
+                unable = Some(format!("av1_vaapi would pad this {w}x{h} picture"));
+            } else {
+                sink.log(&format!(
+                    "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
+                ));
+                resolved.encoder_name = software_fallback("av1").to_string();
+            }
         }
     }
     // Per-file pixel format and optional tonemap filter (#1, #2).
@@ -2462,12 +2724,14 @@ async fn encode_single_file(
     };
 
     let orientation = queue[idx].probe.orientation;
-    let file_encoder = &resolved.encoder_name;
+    let mut file_encoder = resolved.encoder_name.clone();
     let file_codec_family = &resolved.codec_family;
     #[cfg(feature = "dovi")]
-    let vaapi_refused = is_hdr10plus_tier2 && vaapi_hdr10plus_refused(file_encoder).await;
+    let hdr10plus_wanted = is_hdr10plus_tier2;
     #[cfg(feature = "dovi")]
-    let is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
+    let mut vaapi_refused = is_hdr10plus_tier2 && vaapi_hdr10plus_refused(&file_encoder).await;
+    #[cfg(feature = "dovi")]
+    let mut is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
     #[cfg(not(feature = "dovi"))]
     let vaapi_refused = false;
     // A DV Tier 1 re-encode goes in MP4, where MP4Box sets the DV flags.
@@ -2477,7 +2741,7 @@ async fn encode_single_file(
         sink.log("  Dolby Vision requires MP4 container - output set to MP4 for this file");
     }
     let sw_fallback = software_fallback(file_codec_family).to_string();
-    let is_sw = file_encoder.starts_with("lib");
+    let mut is_sw = file_encoder.starts_with("lib");
     let target_codec = file_codec_family.as_str();
 
     sink.batch_status(&format!("[{}/{}] {}", file_counter, total, item_file_name));
@@ -2686,6 +2950,43 @@ async fn encode_single_file(
     } else {
         decision
     };
+
+    if let Some(why) = unable.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
+        return refuse_software(idx, queue, &why, log_writer, write_log, sink);
+    }
+
+    // A card that passed detection may still not take this file.
+    let mut render_node = None;
+    if !matches!(decision, EncodeDecision::Copy) && !is_sw {
+        let size = shown_size(&queue[idx].probe);
+        let nodes = nodes_to_try(&file_encoder);
+        match card_for_file(
+            ffbin::ffmpeg_command,
+            &file_encoder,
+            &nodes,
+            size,
+            file_pix_fmt,
+        )
+        .await
+        {
+            CardChoice::Card(node) => render_node = node,
+            CardChoice::Software(why) => {
+                if stays(&file_encoder) {
+                    return refuse_software(idx, queue, &why, log_writer, write_log, sink);
+                }
+                sink.log(&format!("  {why}: using software"));
+                file_encoder = sw_fallback.clone();
+                is_sw = true;
+                // What a VAAPI encoder could not keep, software can.
+                #[cfg(feature = "dovi")]
+                {
+                    vaapi_refused = false;
+                    is_hdr10plus_tier2 = hdr10plus_wanted;
+                }
+            }
+        }
+    }
+    let file_encoder = &file_encoder;
 
     // ── Pre-encode: DV/HDR10+ metadata extraction ────────────
     // Only extract when actually re-encoding (not copy). Extraction is
@@ -3197,6 +3498,7 @@ async fn encode_single_file(
             colour_metadata,
             vaapi_size_fix: size_fix.as_ref(),
             software_decode,
+            render_node: render_node.as_deref(),
         });
         if vaapi_hevc && ext == "mp4" {
             let tag = vaapi_hevc_tag(ffmpeg_major().await);
@@ -3462,6 +3764,7 @@ async fn encode_single_file(
                     colour_metadata: None, // SW encode propagates from input
                     vaapi_size_fix: None,
                     software_decode: false,
+                    render_node: None,
                 });
                 crate::subtitles::leave_out(&mut sw_args, &picture_subtitles);
                 insert_before_output(&mut sw_args, &tag_args);
@@ -4772,6 +5075,8 @@ struct FfmpegAssemblyParts<'a> {
     vaapi_size_fix: Option<&'a HevcVaapiSizeFix>,
     /// Decode in software even where VAAPI could decode on the device.
     software_decode: bool,
+    /// The card chosen for this file. `None`: the one detection passed on.
+    render_node: Option<&'a str>,
 }
 
 /// Colour metadata to embed in the ffmpeg output. Only needed for
@@ -4825,10 +5130,18 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
     // the GPU, avoiding the broken software→hwupload path for 10-bit.
     let mut vaapi_hwaccel_decode = false;
 
+    #[cfg(target_os = "linux")]
+    let chosen_node = |enc: &str| {
+        parts
+            .render_node
+            .map(str::to_string)
+            .or_else(|| render_node_for(enc))
+    };
+
     if let Some(enc) = encoder_name {
         #[cfg(target_os = "linux")]
         if is_vaapi_encoder(enc) {
-            if let Some(render_node) = find_dri_render_node() {
+            if let Some(render_node) = chosen_node(enc) {
                 // 10-bit (HDR/DV preservation): the software-decode +
                 // format=p010le,hwupload path silently produces green or
                 // corrupt frames on AMD VAAPI because hwupload cannot
@@ -4891,18 +5204,16 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
         }
         #[cfg(target_os = "linux")]
         if is_qsv_encoder(enc) {
-            // QSV needs an Intel GPU. Use find_dri_render_node() to locate
-            // a DRI render node; on multi-GPU systems this is typically the
-            // Intel iGPU (renderD128). Specifying -qsv_device avoids MFX
-            // session creation failures when multiple GPUs are present.
-            if let Some(render_node) = find_dri_render_node() {
+            // The session is derived from the VAAPI device of the node detection
+            // passed on: `-qsv_device` after `-init_hw_device` is ignored.
+            if let Some(render_node) = chosen_node(enc) {
                 hw_device_init = vec![
                     "-init_hw_device".into(),
-                    "qsv=qs".into(),
+                    format!("vaapi=va:{render_node}"),
+                    "-init_hw_device".into(),
+                    "qsv=qs@va".into(),
                     "-filter_hw_device".into(),
                     "qs".into(),
-                    "-qsv_device".into(),
-                    render_node,
                 ];
             } else {
                 // No render node - QSV cannot work without an Intel GPU.
@@ -5707,6 +6018,7 @@ pub async fn stop_batch(task: tokio::task::JoinHandle<()>) {
 mod tests {
     use super::*;
     use crate::queue::AudioStreamInfo;
+    use crate::test_helpers::RecordingSink;
     use crate::test_helpers::{default_encoders, default_settings, NoopSink};
 
     // ══════════════════════════════════════════════════════════════
@@ -6772,6 +7084,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(args.contains(&"-tag:v".to_string()));
         assert!(args.contains(&"hvc1".to_string()));
@@ -6795,6 +7108,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(!args.contains(&"-tag:v".to_string()));
         assert!(!args.contains(&"hvc1".to_string()));
@@ -6819,6 +7133,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(!args.contains(&"-tag:v".to_string()));
         assert!(!args.contains(&"hvc1".to_string()));
@@ -6851,6 +7166,7 @@ mod tests {
                 colour_metadata: None,
                 vaapi_size_fix: None,
                 software_decode: true,
+                render_node: None,
             });
             assert_eq!(args.contains(&"hvc1".to_string()), tagged, "{encoder}");
         }
@@ -6872,6 +7188,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(args.contains(&"-c:s".to_string()));
         assert!(args.contains(&"mov_text".to_string()));
@@ -6903,6 +7220,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(args.contains(&"-c:s".to_string()));
         assert!(args.contains(&"copy".to_string()));
@@ -6930,6 +7248,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(args.contains(&"-vf".to_string()));
         assert!(args.iter().any(|a| a.contains("tonemap=hable")));
@@ -6962,6 +7281,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
     }
 
@@ -7237,40 +7557,300 @@ mod tests {
     // lib regression would surface broadly.
 
     // ══════════════════════════════════════════════════════════════
-    //  find_dri_render_node_in (hardware device detection)
+    //  detection on several render nodes (issue #30)
+    // ═══════════════════════════════════════════════════════════════
+
+    /// A card like the reporter's: it encodes on renderD129 only and rejects
+    /// frames narrower than 384.
+    #[cfg(target_os = "linux")]
+    const STUB_FFMPEG: &str = r#"
+for a; do
+    case "$a" in
+        color=black:s=*) w=${a#color=black:s=}; w=${w%%x*} ;;
+        /dev/dri/*) node=$a ;;
+    esac
+    out=$a
+done
+[ "$w" -ge 384 ] || exit 1
+case "$node" in *renderD129) : > "$out" ;; *) exit 1 ;; esac
+"#;
+
+    /// renderD128 is an older card that writes 8-bit only; renderD129 writes
+    /// both. Neither takes a picture narrower than 384.
+    #[cfg(target_os = "linux")]
+    const TWO_CARDS: &str = r#"
+for a; do
+    case "$a" in
+        color=black:s=*) w=${a#color=black:s=}; w=${w%%x*} ;;
+        /dev/dri/*) node=$a ;;
+        *p010*) deep=1 ;;
+    esac
+    out=$a
+done
+[ "$w" -ge 384 ] || exit 1
+case "$node" in
+    *renderD128) [ -z "$deep" ] || exit 1 ;;
+    *renderD129) ;;
+    *) exit 1 ;;
+esac
+: > "$out"
+"#;
+
+    #[cfg(target_os = "linux")]
+    async fn picks(nodes: &[&str], size: (u32, u32), pix_fmt: &str) -> (CardChoice, Vec<String>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("ffmpeg.sh");
+        std::fs::write(&script, TWO_CARDS).unwrap();
+        let stub = || {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg(&script);
+            cmd
+        };
+        let nodes: Vec<_> = nodes
+            .iter()
+            .map(|n| Some(format!("/dev/dri/{n}")))
+            .collect();
+        let choice = card_for_file(stub, "hevc_vaapi", &nodes, size, pix_fmt).await;
+        let logs = match &choice {
+            CardChoice::Software(reason) => vec![reason.clone()],
+            CardChoice::Card(_) => Vec::new(),
+        };
+        (choice, logs)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn card(node: &str) -> CardChoice {
+        CardChoice::Card(Some(format!("/dev/dri/{node}")))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_picture_no_card_takes_is_encoded_in_software() {
+        let nodes = ["renderD128", "renderD129"];
+        let (choice, logs) = picks(&nodes, (320, 240), "yuv420p").await;
+        assert!(matches!(choice, CardChoice::Software(_)), "{choice:?}");
+        assert_eq!(logs.len(), 1, "{logs:?}");
+
+        let (choice, logs) = picks(&nodes, (640, 360), "yuv420p").await;
+        assert_eq!(choice, card("renderD128"));
+        assert!(logs.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_10_bit_file_goes_to_a_card_that_writes_10_bit() {
+        let (choice, _) = picks(&["renderD128", "renderD129"], (1920, 1080), "p010le").await;
+        assert_eq!(choice, card("renderD129"));
+
+        let (choice, logs) = picks(&["renderD128"], (1920, 1080), "p010le").await;
+        assert!(matches!(choice, CardChoice::Software(_)), "{choice:?}");
+        assert_eq!(logs.len(), 1, "{logs:?}");
+    }
+
+    /// A card that fails every trial is broken, not too small: the encode goes
+    /// ahead, so the failure and the software prompt are as they were.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_card_that_fails_every_trial_keeps_the_encoder() {
+        let (choice, logs) = picks(&["renderD130"], (320, 240), "yuv420p").await;
+        assert_eq!(choice, CardChoice::Card(None));
+        assert!(logs.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    /// The layout of issue #30: an Intel iGPU below an RX 9070 XT.
+    #[test]
+    fn render_nodes_dedicated_first_for_vaapi_intel_first_for_qsv() {
+        let dev = tempfile::tempdir().unwrap();
+        let sys = tempfile::tempdir().unwrap();
+        let gpu = |node: &str, files: &[(&str, &str)]| {
+            std::fs::File::create(dev.path().join(node)).unwrap();
+            let device = sys.path().join(node).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            for (file, value) in files {
+                std::fs::write(device.join(file), value).unwrap();
+            }
+        };
+        let order = |qsv| -> Vec<String> {
+            dri_render_nodes(dev.path(), sys.path(), qsv)
+                .iter()
+                .map(|path| path.rsplit('/').next().unwrap().to_string())
+                .collect()
+        };
+        gpu(
+            "renderD128",
+            &[("vendor", "0x8086\n"), ("max_link_width", "0\n")],
+        );
+        gpu(
+            "renderD129",
+            &[
+                ("vendor", "0x1002\n"),
+                ("max_link_width", "16\n"),
+                ("mem_info_vram_total", "17095983104\n"),
+            ],
+        );
+        assert_eq!(order(false), ["renderD129", "renderD128"]);
+        assert_eq!(order(true), ["renderD128", "renderD129"]);
+
+        // Intel Arc reports a PCIe link and no VRAM figure, and the APU beside
+        // it reports x16 and its carve-out.
+        {
+            let dev = tempfile::tempdir().unwrap();
+            let sys = tempfile::tempdir().unwrap();
+            for (node, files) in [
+                (
+                    "renderD128",
+                    &[
+                        ("vendor", "0x1002\n"),
+                        ("max_link_width", "16\n"),
+                        ("mem_info_vram_total", "2147483648\n"),
+                    ][..],
+                ),
+                (
+                    "renderD129",
+                    &[("vendor", "0x8086\n"), ("max_link_width", "1\n")][..],
+                ),
+            ] {
+                std::fs::File::create(dev.path().join(node)).unwrap();
+                let device = sys.path().join(node).join("device");
+                std::fs::create_dir_all(&device).unwrap();
+                for (file, value) in files {
+                    std::fs::write(device.join(file), value).unwrap();
+                }
+            }
+            let first = || dri_render_nodes(dev.path(), sys.path(), false).remove(0);
+            assert!(first().ends_with("renderD129"));
+            // A Radeon card, which names its memory maker, stays ahead of both.
+            std::fs::write(
+                sys.path().join("renderD128/device/mem_info_vram_vendor"),
+                "samsung\n",
+            )
+            .unwrap();
+            assert!(first().ends_with("renderD128"));
+        }
+
+        // An APU that reports a x16 link ranks below the card with more VRAM.
+        gpu(
+            "renderD127",
+            &[
+                ("vendor", "0x1002\n"),
+                ("max_link_width", "16\n"),
+                ("mem_info_vram_total", "2147483648\n"),
+            ],
+        );
+        assert_eq!(order(false), ["renderD129", "renderD127", "renderD128"]);
+    }
+
+    #[tokio::test]
+    async fn detection_says_when_no_graphics_card_encoder_works() {
+        let line = "[detect] No graphics card encoder works, so the processor will be used";
+        let candidates = [("hevc_vaapi", "hevc"), ("h264_nvenc", "h264")];
+        let said = |sink: &RecordingSink| sink.take_logs().iter().filter(|l| *l == line).count();
+
+        let sink = RecordingSink::new();
+        let working = test_hardware_encoders(&sink, &candidates, |_| async { false }).await;
+        assert!(working.is_empty());
+        assert_eq!(said(&sink), 1);
+
+        let sink = RecordingSink::new();
+        let working =
+            test_hardware_encoders(
+                &sink,
+                &candidates,
+                |name| async move { name == "hevc_vaapi" },
+            )
+            .await;
+        assert_eq!(working.len(), 1);
+        assert_eq!(said(&sink), 0);
+
+        // Nothing to test, nothing to report.
+        let sink = RecordingSink::new();
+        test_hardware_encoders(&sink, &[], |_| async { false }).await;
+        assert_eq!(said(&sink), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_node_that_passes_detection_is_the_one_encodes_use() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = dir.path().join("ffmpeg.sh");
+        std::fs::write(&script, STUB_FFMPEG).unwrap();
+        let stub = || {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.arg(&script);
+            cmd
+        };
+        let nodes = ["/dev/dri/renderD128", "/dev/dri/renderD129"].map(|n| Some(n.to_string()));
+        // Its own name, so the remembered node reaches no other test.
+        let encoder = "stubcard_vaapi";
+
+        assert!(detect_on_nodes(stub, encoder, &nodes).await);
+
+        assert_eq!(
+            render_node_for(encoder).as_deref(),
+            Some("/dev/dri/renderD129")
+        );
+        let empty: &[String] = &[];
+        let args = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+            input_path: "input.mkv",
+            output_path: "output.mkv",
+            video_args: &["-c:v", encoder],
+            pix_fmt: "nv12",
+            audio_map_args: empty,
+            audio_codec_args: empty,
+            is_image_source: false,
+            threads: 0,
+            tonemap_filter: None,
+            codec_family: "hevc",
+            colour_metadata: None,
+            vaapi_size_fix: None,
+            software_decode: false,
+            render_node: None,
+        });
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-vaapi_device" && w[1] == "/dev/dri/renderD129"));
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    //  dri_render_nodes (hardware device detection)
     // ══════════════════════════════════════════════════════════════
+
+    /// The first node in `dir`, which has no sysfs entries: node number order.
+    #[cfg(target_os = "linux")]
+    fn first_node(dir: &std::path::Path) -> Option<String> {
+        dri_render_nodes(dir, dir, false).into_iter().next()
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_found() {
+    fn test_render_nodes_found() {
         let tmp = tempfile::tempdir().unwrap();
         // Create a fake render node entry
         std::fs::File::create(tmp.path().join("renderD128")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert_eq!(result, Some(format!("{}/renderD128", tmp.path().display())));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_picks_first_numeric() {
+    fn test_render_nodes_picks_first_numeric() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::File::create(tmp.path().join("renderD129")).unwrap();
         std::fs::File::create(tmp.path().join("renderD128")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
-        // read_dir order is not guaranteed, but the result must be
-        // one of the two render nodes
+        let result = first_node(tmp.path());
         assert!(result.is_some());
         let path = result.unwrap();
-        assert!(path.ends_with("renderD128") || path.ends_with("renderD129"));
+        assert!(path.ends_with("renderD128"));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_skips_card_nodes() {
+    fn test_render_nodes_skips_card_nodes() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::File::create(tmp.path().join("card0")).unwrap();
         std::fs::File::create(tmp.path().join("controlD64")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert_eq!(
             result, None,
             "card/control entries must not be treated as render nodes"
@@ -7279,16 +7859,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_empty_dir() {
+    fn test_render_nodes_empty_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert_eq!(result, None);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_nonexistent_dir() {
-        let result = find_dri_render_node_in(std::path::Path::new(
+    fn test_render_nodes_nonexistent_dir() {
+        let result = first_node(std::path::Path::new(
             "/nonexistent/path/that/does/not/exist",
         ));
         assert_eq!(result, None);
@@ -7296,12 +7876,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_find_dri_render_node_mixed_entries() {
+    fn test_render_nodes_mixed_entries() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::File::create(tmp.path().join("card0")).unwrap();
         std::fs::File::create(tmp.path().join("renderD128")).unwrap();
         std::fs::File::create(tmp.path().join("controlD64")).unwrap();
-        let result = find_dri_render_node_in(tmp.path());
+        let result = first_node(tmp.path());
         assert!(result.is_some());
         assert!(result.unwrap().ends_with("renderD128"));
     }
@@ -7310,7 +7890,7 @@ mod tests {
     //  hw_device_init / hw_upload_filter in assemble_ffmpeg_args
     // ══════════════════════════════════════════════════════════════
 
-    /// QSV encoder must emit `-init_hw_device qsv=qs` and
+    /// QSV encoder must emit `-init_hw_device qsv=qs@va` and
     /// `-filter_hw_device qs` before `-i`, and the hwupload filter
     /// must appear in `-vf`. Skipped when no DRI render node exists
     /// (e.g. CI without a GPU); the no-render-node path is covered
@@ -7318,7 +7898,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_emits_hw_device_init_and_upload() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7337,6 +7917,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         // hw_device_init args must precede -i
@@ -7348,7 +7929,8 @@ mod tests {
         );
 
         // Verify full QSV init chain
-        assert_eq!(args[hw_init_pos + 1], "qsv=qs");
+        assert!(args[hw_init_pos + 1].starts_with("vaapi=va:/dev/dri/renderD"));
+        assert_eq!(args[hw_init_pos + 3], "qsv=qs@va");
         let filter_hw_pos = args.iter().position(|a| a == "-filter_hw_device").unwrap();
         assert_eq!(args[filter_hw_pos + 1], "qs");
 
@@ -7377,6 +7959,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
         assert!(
             args.iter().any(|a| a == "-init_hw_device"),
@@ -7385,7 +7968,7 @@ mod tests {
         let hw_init_pos = args.iter().position(|a| a == "-init_hw_device").unwrap();
         let init_value = &args[hw_init_pos + 1];
         assert!(
-            init_value == "qsv=qs" || init_value == "qsv=qs_child_device_missing",
+            init_value.starts_with("vaapi=va:") || init_value == "qsv=qs_child_device_missing",
             "unexpected QSV init device value: {init_value}"
         );
     }
@@ -7398,7 +7981,7 @@ mod tests {
     #[test]
     fn test_assemble_vaapi_emits_hw_device_init_and_upload() {
         // Skip if no DRI render node available (e.g. CI without GPU)
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7418,6 +8001,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         // -vaapi_device must precede -i
@@ -7439,7 +8023,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_missing_render_node_still_emits_vaapi_device() {
-        // This test verifies the fallback path where find_dri_render_node()
+        // This test verifies the fallback path where no render node is found
         // returns None. We cannot control the real /dev/dri from a test, so
         // we verify the *invariant*: if the encoder is _vaapi, the args must
         // contain -vaapi_device regardless of whether a real node exists.
@@ -7458,6 +8042,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         // VAAPI must always have -vaapi_device in args. If the render
@@ -7475,7 +8060,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_10bit_tonemap_uses_vaapi_device() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7495,6 +8080,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         // When tonemap is present, can't use hwaccel decode (tonemap is CPU)
@@ -7532,6 +8118,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         assert!(!args.iter().any(|a| a == "-vaapi_device"));
@@ -7559,6 +8146,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         assert!(!args.iter().any(|a| a == "-vaapi_device"));
@@ -7573,7 +8161,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_tonemap_chains_hwupload() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7592,6 +8180,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -7615,7 +8204,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_tonemap_chains_hwupload() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7635,6 +8224,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -7660,7 +8250,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_10bit_uses_hwaccel_decode() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7680,6 +8270,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         // Must use hwaccel decode for 10-bit VAAPI
@@ -7722,7 +8313,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_vaapi_8bit_uses_nv12() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7742,6 +8333,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -7758,7 +8350,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_10bit_uses_p010le() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7777,6 +8369,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -7797,7 +8390,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_assemble_qsv_8bit_uses_nv12() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7816,6 +8409,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         let vf_pos = args.iter().position(|a| a == "-vf").unwrap();
@@ -7834,7 +8428,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_colour_metadata_present_for_vaapi_hwaccel_decode() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7859,6 +8453,7 @@ mod tests {
             }),
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         assert!(
@@ -7899,6 +8494,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         assert!(
@@ -7920,7 +8516,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_colour_metadata_absent_for_vaapi_8bit() {
-        if find_dri_render_node().is_none() {
+        if dri_render_nodes_for("hevc_vaapi").is_empty() {
             eprintln!("skipping: no /dev/dri/renderD* available");
             return;
         }
@@ -7940,6 +8536,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         assert!(
@@ -8047,6 +8644,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: fix.as_ref(),
             software_decode: false,
+            render_node: None,
         });
 
         assert!(
@@ -8078,6 +8676,7 @@ mod tests {
             colour_metadata: None,
             vaapi_size_fix: None,
             software_decode: false,
+            render_node: None,
         });
 
         assert!(

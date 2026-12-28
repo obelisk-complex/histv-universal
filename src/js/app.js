@@ -141,7 +141,9 @@
       setupTooltips();
       setupModalButtons();
       setupBottomButtons();
-      listenTauriEvents();
+      await listenTauriEvents();
+      // Replays log lines emitted before the listener existed
+      await invoke('attach_log_listener');
 
       // In case encoder detection completed before listeners were ready
       const alreadyDone = await invoke('get_encoder_detection_status');
@@ -2968,7 +2970,7 @@
       });
 
       // Log messages
-      listen('log', (event) => {
+      const logHeard = listen('log', (event) => {
         appendLog(event.payload);
       });
 
@@ -3252,5 +3254,8 @@
         const { action, countdown } = event.payload;
         startCountdown(action, countdown);
       });
+
+      // Log lines sent before this listener is in place are lost.
+      return logHeard;
     }
 

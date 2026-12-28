@@ -6,6 +6,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # Cancel an in-flight run when a newer commit lands on the same branch/PR, so
 # force-pushes and rapid pushes don't queue up redundant macOS/Windows runners.
@@ -85,8 +86,9 @@ jobs:
       - name: Frontend JS tests
         run: node --test src/js/lib.test.js src/js/app.test.js
 
-  # Cross-platform compile check and tests
+  # Cross-platform compile check and tests. Starts only once Linux is green.
   check-platforms:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -94,11 +96,11 @@ jobs:
           - os: macos-15
             features: "dovi,cli"
             ffmpeg_asset: histv-ffmpeg-macos-arm64.zip
-            ffmpeg_sha: 6e8d74820cefbbc3b997cb972b13f1dbca9b60da013b2e80a899d249c7e9f80e
+            ffmpeg_sha: dc3697ec16479edddb7220df20d2d5c2f01c996805c6921a4acf213c0c97d6a7
           - os: windows-2022
             features: "dovi,cli"
             ffmpeg_asset: histv-ffmpeg-windows-x64.zip
-            ffmpeg_sha: 32f0ef2378efb7db546cd76e9b7d32de3175b6df0af0b84fe1ac713a477edb94
+            ffmpeg_sha: b572f65dbc868b4f9978a394cb45731241dc82bc355fc380039aaaa0640bc8ae
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -138,7 +140,7 @@ jobs:
         shell: bash
         run: |
           curl -fsSL --retry 3 -o ffmpeg.zip \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/ffmpeg-n8.1.3-histv.2/${{ matrix.ffmpeg_asset }}"
+            "https://github.com/${GITHUB_REPOSITORY}/releases/download/ffmpeg-n8.1.4-histv.1/${{ matrix.ffmpeg_asset }}"
           if command -v sha256sum >/dev/null 2>&1; then
             echo "${{ matrix.ffmpeg_sha }}  ffmpeg.zip" | sha256sum -c -
           else
@@ -174,6 +176,36 @@ jobs:
         uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537 # action commit 2026-03-27; Rust version pinned via RUST_VERSION
         with:
           toolchain: ${{ env.RUST_VERSION }}
+
+      # Backs the RUSTSEC-2024-0429 ignore in src-tauri/.cargo/audit.toml.
+      # grep exits 1 for no match; any other status is an error and fails.
+      - name: No glib VariantStrIter use in HISTV sources
+        working-directory: src-tauri
+        run: |
+          if grep -rnE 'VariantStrIter|array_iter_str' src tests; then
+            echo "::error::HISTV code uses glib's VariantStrIter; the RUSTSEC-2024-0429 ignore no longer holds"
+            exit 1
+          else
+            rc=$?
+            [ "$rc" -eq 1 ] || { echo "::error::grep failed with status ${rc}"; exit 1; }
+          fi
+
+      # Backs the RUSTSEC-2025-0057 (fxhash) and RUSTSEC-2026-0097 (rand)
+      # ignores: both run on the build host only.
+      - name: fxhash and rand 0.7 are linked into no binary
+        working-directory: src-tauri
+        run: |
+          for crate in fxhash rand@0.7.3; do
+            if ! out=$(cargo tree -i "$crate" --locked --target all --all-features -e normal,no-proc-macro); then
+              echo "::error::cargo tree failed for ${crate}; drop its ignore from .cargo/audit.toml if it left the lockfile"
+              exit 1
+            fi
+            if [ -n "$out" ]; then
+              echo "::error::${crate} is now a normal dependency; its ignore no longer holds"
+              echo "$out"
+              exit 1
+            fi
+          done
 
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked

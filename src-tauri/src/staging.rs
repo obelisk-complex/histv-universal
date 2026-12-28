@@ -13,6 +13,10 @@ use crate::remote::MountCache;
 
 /// Resolves the staging directory from flags, env vars, or platform default.
 pub fn resolve_staging_dir(local_tmp: Option<&Path>) -> PathBuf {
+    crate::ffmpeg::file_arg(&staging_dir_setting(local_tmp))
+}
+
+fn staging_dir_setting(local_tmp: Option<&Path>) -> PathBuf {
     if let Some(dir) = local_tmp {
         return dir.to_path_buf();
     }

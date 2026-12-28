@@ -9,7 +9,7 @@ The standard builds do not include FFmpeg.
 FFmpeg
 ------
 
-FFmpeg (https://ffmpeg.org), version n8.1.3, is built with --enable-gpl
+FFmpeg (https://ffmpeg.org), version n8.1.4, is built with --enable-gpl
 and --enable-version3 and linked with GPL-licensed libraries (x264 and
 x265), so the bundled ffmpeg and ffprobe binaries are distributed under
 the GNU General Public Licence version 3 or later (GPLv3+). The full
@@ -17,10 +17,9 @@ licence text is in FFMPEG-LICENSE.txt, next to this file (in the Flatpak:
 /app/share/licenses/ffmpeg/LICENSE.txt).
 
 The binaries are histv's own static builds. They are compiled from the
-unmodified upstream source of FFmpeg and each library below; no patches
-are applied. iconv is disabled on every platform, and no library is
-picked up from the build machine: only the components named here are
-linked.
+upstream source of FFmpeg and each library below, with histv's patches to
+FFmpeg, libaribcaption and zvbi (tools/ffmpeg/patches/). No library is
+picked up from the build machine except those named here.
 
 Libraries compiled into the binaries (versions as pinned in the build
 recipe; the licence file read at each pinned version is in brackets):
@@ -40,6 +39,11 @@ recipe; the licence file read at each pinned version is in brackets):
       BSD 3-Clause [COPYING]
   libogg 1.3.6 and libvorbis 1.3.7
       BSD 3-Clause [COPYING in each]
+  libaribcaption v1.1.2
+      MIT [LICENSE]
+  libzvbi (zvbi v0.2.47), built without its GPL-2.0-only files
+      LGPL v2 or later, with some files under BSD or MIT terms [source
+      file headers]
   LAME 3.100
       LGPL v2 or later [COPYING (GNU Library General Public License
       version 2), libmp3lame/lame.c header]
@@ -53,13 +57,18 @@ Linux and Windows builds only:
   AMD AMF headers v1.4.36 (headers only; the AMF runtime is part of the
   user's AMD graphics driver)
       MIT [LICENSE.txt]
-  nv-codec-headers n12.2.72.0 (headers only; the NVENC/NVDEC runtime is
+  nv-codec-headers n13.0.19.1 (headers only; the NVENC/NVDEC runtime is
   part of the user's NVIDIA graphics driver)
       MIT [notice in include/ffnvcodec/*.h; the repository has no
       separate licence file]
   Vulkan-Headers vulkan-sdk-1.4.341.0 (headers only; the Vulkan loader
   and driver are the user's, loaded at run time)
       Apache-2.0 or MIT [LICENSE.md]
+
+Windows build only:
+
+  GNU libiconv 1.19.1
+      LGPL v2.1 or later [COPYING.LIB]
 
 Linux builds only:
 
@@ -86,13 +95,13 @@ toolchain (the compiler version is recorded in FFMPEG-BUILDINFO.txt):
 
 The macOS build links Apple's libc++ and system frameworks dynamically
 (VideoToolbox and AudioToolbox among them); none of them are
-distributed. The Linux build needs only glibc, and the Windows build
+distributed; it also uses the system's libiconv. The Linux build needs only glibc, and the Windows build
 links only Windows system DLLs, including the Direct3D 11 and 12 and
 DXVA2 interfaces used by the D3D11VA, D3D12VA and DXVA2 hardware paths.
 
 Source code availability:
-  The corresponding source is the unmodified upstream source of the
-  components above at the pinned versions. Each versioned release
+  The corresponding source is the upstream source of the components
+  above at the pinned versions, with histv's patches. Each versioned release
   (tags beginning with "ffmpeg-") at
   https://github.com/obelisk-complex/histv-universal/releases carries
   an asset named histv-ffmpeg-sources.tar. It holds every pinned source
