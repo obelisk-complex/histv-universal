@@ -1,0 +1,522 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:55:24 -0700
+Subject: [PATCH] avformat/mov, movenc: read and write the rest of the iTunes
+ atoms
+
+tmpo, purl, (c)wrk and the other work, movement, credit and store atoms were
+not read, so a remux dropped them. The atoms mov.c did read by name, such as
+sonm, rtng and pcst, were not written. One table now serves both: each is
+read under its key and written back as the same atom.
+
+Integers were read from their first byte only, and egid, which holds text, was
+read as one. Read integers whole, and write them at the width iTunes uses,
+wider if the value needs it. purl and egid are read as UTF-8 under type 0 too.
+
+(c)aut and (c)enc in an ilst are no longer read over the artist and the
+encoder. A freeform atom whose name is one of the new keys, or already holds
+another value, is named "----:com.apple.iTunes:name", so that it is written
+back as it was. Keep a track or disc total that has no number, and write disk
+six bytes long, as iTunes does.
+---
+ libavformat/isom.h      |  10 ++++
+ libavformat/isom_tags.c |  69 +++++++++++++++++++++++
+ libavformat/mov.c       | 107 +++++++++++++++++++++++++++---------
+ libavformat/movenc.c    | 119 ++++++++++++++++++++--------------------
+ 4 files changed, 219 insertions(+), 86 deletions(-)
+
+diff --git a/libavformat/isom.h b/libavformat/isom.h
+index c7264de..f92cab2 100644
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -41,6 +41,16 @@
+ extern const AVCodecTag ff_mp4_obj_type[];
+ extern const AVCodecTag ff_codec_movvideo_tags[];
+ extern const AVCodecTag ff_codec_movaudio_tags[];
++
++/* An iTunes "ilst" atom and the metadata key it stands for. */
++typedef struct MOVItunesAtom {
++    uint32_t tag;
++    const char *key;
++    uint8_t width; /* of an integer, in bytes, as iTunes writes it; 0: text */
++} MOVItunesAtom;
++
++/* The atoms movenc.c has no line of its own for, ending with a zero tag. */
++extern const MOVItunesAtom ff_mov_itunes_atoms[];
+ extern const AVCodecTag ff_codec_movsubtitle_tags[];
+ extern const AVCodecTag ff_codec_movdata_tags[];
+ 
+diff --git a/libavformat/isom_tags.c b/libavformat/isom_tags.c
+index 1cd655b..19c6a98 100644
+--- a/libavformat/isom_tags.c
++++ b/libavformat/isom_tags.c
+@@ -380,3 +380,72 @@ const struct AVCodecTag *avformat_get_mov_audio_tags(void)
+ {
+     return ff_codec_movaudio_tags;
+ }
++
++const MOVItunesAtom ff_mov_itunes_atoms[] = {
++    { MKTAG('s','o','n','m'), "sort_name", 0 },
++    { MKTAG('s','o','a','r'), "sort_artist", 0 },
++    { MKTAG('s','o','a','l'), "sort_album", 0 },
++    { MKTAG('s','o','a','a'), "sort_album_artist", 0 },
++    { MKTAG('s','o','c','o'), "sort_composer", 0 },
++    { MKTAG('s','o','s','n'), "sort_show", 0 },
++    { MKTAG('c','a','t','g'), "category", 0 },
++    { MKTAG('a','p','I','D'), "account_id", 0 },
++    { MKTAG('p','u','r','d'), "purchase_date", 0 },
++    { MKTAG('p','u','r','l'), "podcast_url", 0 },
++    { MKTAG('e','g','i','d'), "episode_uid", 0 },
++    { MKTAG('s','d','e','s'), "store_description", 0 },
++    { MKTAG('o','w','n','r'), "owner", 0 },
++    { MKTAG('x','i','d',' '), "xid", 0 },
++    { MKTAG('p','r','I','D'), "product_id", 0 },
++    { MKTAG('r','l','d','t'), "release_date", 0 },
++    { MKTAG('r','a','t','e'), "rating_percent", 0 },
++    { MKTAG(0xa9,'w','r','k'), "work", 0 },
++    { MKTAG(0xa9,'m','v','n'), "movement_name", 0 },
++    { MKTAG(0xa9,'n','r','t'), "narrator", 0 },
++    { MKTAG(0xa9,'p','u','b'), "publisher", 0 },
++    { MKTAG(0xa9,'c','o','n'), "conductor", 0 },
++    { MKTAG(0xa9,'s','o','l'), "soloist", 0 },
++    { MKTAG(0xa9,'a','r','g'), "arranger", 0 },
++    { MKTAG(0xa9,'a','r','d'), "art_director", 0 },
++    { MKTAG(0xa9,'s','n','e'), "sound_engineer", 0 },
++    { MKTAG(0xa9,'x','p','d'), "executive_producer", 0 },
++    { MKTAG(0xa9,'d','e','s'), "song_description", 0 },
++    { MKTAG(0xa9,'c','a','k'), "acknowledgement", 0 },
++    { MKTAG(0xa9,'e','q','u'), "equalizer", 0 },
++    { MKTAG(0xa9,'l','n','t'), "liner_notes", 0 },
++    { MKTAG(0xa9,'p','h','g'), "phonogram_rights", 0 },
++    { MKTAG(0xa9,'t','h','x'), "thanks", 0 },
++    { MKTAG(0xa9,'a','u','t'), "lyricist", 0 },
++    { MKTAG(0xa9,'e','n','c'), "encoded_by", 0 },
++    { MKTAG(0xa9,'d','i','r'), "director", 0 },
++    { MKTAG(0xa9,'s','t','3'), "subtitle", 0 },
++    { MKTAG(0xa9,'o','p','e'), "original_artist", 0 },
++    { MKTAG(0xa9,'p','r','d'), "producer", 0 },
++    { MKTAG(0xa9,'p','r','f'), "performers", 0 },
++    { MKTAG(0xa9,'m','a','k'), "make", 0 },
++    { MKTAG(0xa9,'m','o','d'), "model", 0 },
++    { MKTAG(0xa9,'s','r','c'), "original_source", 0 },
++    { MKTAG(0xa9,'f','m','t'), "original_format", 0 },
++    { MKTAG(0xa9,'r','e','q'), "playback_requirements", 0 },
++    { MKTAG(0xa9,'d','i','s'), "disclaimer", 0 },
++    { MKTAG(0xa9,'h','s','t'), "host_computer", 0 },
++    { MKTAG(0xa9,'w','r','n'), "warning", 0 },
++    { MKTAG(0xa9,'u','r','l'), "URL", 0 },
++    { MKTAG(0xa9,'e','d','1'), "edit_date", 0 },
++    { MKTAG(0xa9,'c','h','p'), "chapter", 0 },
++    { MKTAG('a','k','I','D'), "account_type", 1 },
++    { MKTAG('r','t','n','g'), "rating", 1 },
++    { MKTAG('p','c','s','t'), "podcast", 1 },
++    { MKTAG('i','t','n','u'), "itunes_u", 1 },
++    { MKTAG('s','h','w','m'), "show_movement", 1 },
++    { MKTAG(0xa9,'m','v','i'), "movement", 2 },
++    { MKTAG(0xa9,'m','v','c'), "movement_count", 2 },
++    { MKTAG('t','m','p','o'), "tmpo", 2 },
++    { MKTAG('c','n','I','D'), "itunes_catalog_id", 4 },
++    { MKTAG('a','t','I','D'), "itunes_artist_id", 4 },
++    { MKTAG('g','e','I','D'), "itunes_genre_id", 4 },
++    { MKTAG('s','f','I','D'), "itunes_storefront_id", 4 },
++    { MKTAG('c','m','I','D'), "itunes_composer_id", 4 },
++    { MKTAG('p','l','I','D'), "itunes_album_id", 8 },
++    { 0 },
++};
+diff --git a/libavformat/mov.c b/libavformat/mov.c
+index fe91b7f..2ad060a 100644
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -108,26 +108,21 @@ static int mov_metadata_track_or_disc_number(MOVContext *c, AVIOContext *pb,
+     return 0;
+ }
+ 
+-static int mov_metadata_int8_bypass_padding(MOVContext *c, AVIOContext *pb,
+-                                            unsigned len, const char *key)
++static int mov_metadata_integer(MOVContext *c, AVIOContext *pb,
++                                unsigned len, const char *key)
+ {
+-    /* A big-endian integer, four bytes as iTunes, movenc and MP4Box write it. */
+-    uint32_t val = 0;
++    /* A big-endian integer of one to eight bytes. */
++    uint64_t val = 0;
++    char str[24];
+ 
+-    for (unsigned i = 0; i < FFMIN(len, 4); i++)
++    if (!len || len > 8)
++        return 0;
++    for (unsigned i = 0; i < len; i++)
+         val = val << 8 | avio_r8(pb);
+ 
+     c->fc->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+-    av_dict_set_int(&c->fc->metadata, key, val, 0);
+-
+-    return 0;
+-}
+-
+-static int mov_metadata_int8_no_padding(MOVContext *c, AVIOContext *pb,
+-                                        unsigned len, const char *key)
+-{
+-    c->fc->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
+-    av_dict_set_int(&c->fc->metadata, key, avio_r8(pb), 0);
++    snprintf(str, sizeof(str), "%"PRIu64, val);
++    av_dict_set(&c->fc->metadata, key, str, 0);
+ 
+     return 0;
+ }
+@@ -349,6 +344,22 @@ static int mov_metadata_hmmt(MOVContext *c, AVIOContext *pb, unsigned len)
+     return 0;
+ }
+ 
++/* A freeform atom read earlier under a name differing from key only in case
++ * would be replaced by it: give it its long name, as mov_read_custom() would
++ * have done had it come later. */
++static int mov_keep_freeform_tag(AVDictionary **metadata, const char *key)
++{
++    const AVDictionaryEntry *t = av_dict_get(*metadata, key, NULL, 0);
++    char *name;
++
++    if (!t || !strcmp(t->key, key))
++        return 0;
++    name = av_asprintf("----:com.apple.iTunes:%s", t->key);
++    if (!name)
++        return AVERROR(ENOMEM);
++    return av_dict_set(metadata, name, t->value, AV_DICT_DONT_STRDUP_KEY);
++}
++
+ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ {
+     char tmp_key[AV_FOURCC_MAX_STRING_SIZE] = {0};
+@@ -375,22 +386,21 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+         if (c->export_xmp) { key = "xmp"; raw = 1; } break;
+     case MKTAG( 'a','A','R','T'): key = "album_artist";    break;
+     case MKTAG( 'a','k','I','D'): key = "account_type";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 'a','p','I','D'): key = "account_id"; break;
+     case MKTAG( 'c','a','t','g'): key = "category"; break;
+     case MKTAG( 'c','p','i','l'): key = "compilation";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 'c','p','r','t'): key = "copyright"; break;
+     case MKTAG( 'd','e','s','c'): key = "description"; break;
+     case MKTAG( 'd','i','s','k'): key = "disc";
+         parse = mov_metadata_track_or_disc_number; break;
+-    case MKTAG( 'e','g','i','d'): key = "episode_uid";
+-        parse = mov_metadata_int8_no_padding; break;
++    case MKTAG( 'e','g','i','d'): key = "episode_uid"; break;
+     case MKTAG( 'F','I','R','M'): key = "firmware"; raw = 1; break;
+     case MKTAG( 'g','n','r','e'): key = "genre";
+         parse = mov_metadata_gnre; break;
+     case MKTAG( 'h','d','v','d'): key = "hd_video";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 'H','M','M','T'):
+         return mov_metadata_hmmt(c, pb, atom.size);
+     case MKTAG( 'k','e','y','w'): key = "keywords";  break;
+@@ -401,12 +411,12 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     case MKTAG( 'm','o','d','l'): key = "model"; break;
+     case MKTAG( 'n','a','m','e'): key = "name"; break;
+     case MKTAG( 'p','c','s','t'): key = "podcast";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 'p','g','a','p'): key = "gapless_playback";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 'p','u','r','d'): key = "purchase_date"; break;
+     case MKTAG( 'r','t','n','g'): key = "rating";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 's','o','a','a'): key = "sort_album_artist"; break;
+     case MKTAG( 's','o','a','l'): key = "sort_album";   break;
+     case MKTAG( 's','o','a','r'): key = "sort_artist";  break;
+@@ -414,16 +424,16 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     case MKTAG( 's','o','n','m'): key = "sort_name";    break;
+     case MKTAG( 's','o','s','n'): key = "sort_show";    break;
+     case MKTAG( 's','t','i','k'): key = "media_type";
+-        parse = mov_metadata_int8_no_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 't','r','k','n'): key = "track";
+         parse = mov_metadata_track_or_disc_number; break;
+     case MKTAG( 't','v','e','n'): key = "episode_id"; break;
+     case MKTAG( 't','v','e','s'): key = "episode_sort";
+-        parse = mov_metadata_int8_bypass_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG( 't','v','n','n'): key = "network";   break;
+     case MKTAG( 't','v','s','h'): key = "show";      break;
+     case MKTAG( 't','v','s','n'): key = "season_number";
+-        parse = mov_metadata_int8_bypass_padding; break;
++        parse = mov_metadata_integer; break;
+     case MKTAG(0xa9,'A','R','T'): key = "artist";    break;
+     case MKTAG(0xa9,'P','R','D'): key = "producer";  break;
+     case MKTAG(0xa9,'a','l','b'): key = "album";     break;
+@@ -460,6 +470,18 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     case MKTAG(0xa9,'w','r','t'): key = "composer";  break;
+     case MKTAG(0xa9,'x','y','z'): key = "location";  break;
+     }
++    /* In iTunes metadata, unlike QuickTime user data, these two are not the
++     * artist and the encoding tool. */
++    if (c->itunes_metadata &&
++        (atom.type == MKTAG(0xa9,'a','u','t') || atom.type == MKTAG(0xa9,'e','n','c')))
++        key = NULL;
++    for (const MOVItunesAtom *a = ff_mov_itunes_atoms; !key && a->tag; a++) {
++        if (a->tag != atom.type)
++            continue;
++        key = a->key;
++        if (a->width)
++            parse = mov_metadata_integer;
++    }
+ retry:
+     if (c->itunes_metadata && atom.size > 8) {
+         int data_size = avio_rb32(pb);
+@@ -516,6 +538,14 @@ retry:
+     if (atom.size < 0 || str_size >= INT_MAX/2)
+         return AVERROR_INVALIDDATA;
+ 
++    /* A number stored as text is read as text. */
++    if (parse == mov_metadata_integer && data_type == 1)
++        parse = NULL;
++    /* iTunes writes these two as type 0, and they are UTF-8. */
++    if (c->itunes_metadata && data_type == 0 &&
++        (atom.type == MKTAG('p','u','r','l') || atom.type == MKTAG('e','g','i','d')))
++        data_type = 1;
++
+     // Allocates enough space if data_type is a int32 or float32 number, otherwise
+     // worst-case requirement for output string in case of utf8 coded input
+     num = (data_type >= 21 && data_type <= 23);
+@@ -586,6 +616,13 @@ retry:
+             str[str_size] = 0;
+         }
+         c->fc->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
++        if (c->itunes_metadata) {
++            int ret = mov_keep_freeform_tag(metadata, key);
++            if (ret < 0) {
++                av_free(str);
++                return ret;
++            }
++        }
+         av_dict_set(metadata, key, str, 0);
+         if (*language && strcmp(language, "und")) {
+             snprintf(key2, sizeof(key2), "%s-%s", key, language);
+@@ -5443,6 +5480,21 @@ static int mov_read_keys(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+     return 0;
+ }
+ 
++/* Whether a freeform atom cannot go by its bare name: the muxer would write
++ * that as an atom of its own, or another value already has it. */
++static int mov_freeform_name_taken(const AVDictionary *metadata,
++                                   const char *key, const char *val)
++{
++    const AVDictionaryEntry *t = av_dict_get(metadata, key, NULL, 0);
++
++    if (t && strcmp(t->value, val))
++        return 1;
++    for (const MOVItunesAtom *a = ff_mov_itunes_atoms; a->tag; a++)
++        if (!strcmp(key, a->key))
++            return 1;
++    return 0;
++}
++
+ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+ {
+     int64_t end = av_sat_add64(avio_tell(pb), atom.size);
+@@ -5516,7 +5568,8 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+              * type that is not text, cannot be written back at all. */
+             int text = type == 1 && end - avio_tell(pb) <= 12;
+ 
+-            if (!text || strcmp(mean, "com.apple.iTunes")) {
++            if (!text || strcmp(mean, "com.apple.iTunes") ||
++                mov_freeform_name_taken(c->fc->metadata, key, val)) {
+                 char *full = av_asprintf("----%s:%s:%s", text ? "" : "binary", mean, key);
+                 if (!full) {
+                     ret = AVERROR(ENOMEM);
+diff --git a/libavformat/movenc.c b/libavformat/movenc.c
+index d15e1d3..119433e 100644
+--- a/libavformat/movenc.c
++++ b/libavformat/movenc.c
+@@ -4618,24 +4618,6 @@ static int mov_write_string_metadata(AVFormatContext *s, AVIOContext *pb,
+     return mov_write_string_tag(pb, name, t->value, lang, long_style);
+ }
+ 
+-/* iTunes bpm number */
+-static int mov_write_tmpo_tag(AVIOContext *pb, AVFormatContext *s)
+-{
+-    AVDictionaryEntry *t = av_dict_get(s->metadata, "tmpo", NULL, 0);
+-    int size = 0, tmpo = t ? atoi(t->value) : 0;
+-    if (tmpo) {
+-        size = 26;
+-        avio_wb32(pb, size);
+-        ffio_wfourcc(pb, "tmpo");
+-        avio_wb32(pb, size-8); /* size */
+-        ffio_wfourcc(pb, "data");
+-        avio_wb32(pb, 0x15);  //type specifier
+-        avio_wb32(pb, 0);
+-        avio_wb16(pb, tmpo);        // data
+-    }
+-    return size;
+-}
+-
+ /* 3GPP TS 26.244 */
+ static int mov_write_loci_tag(AVFormatContext *s, AVIOContext *pb)
+ {
+@@ -4695,46 +4677,47 @@ static int mov_write_trkn_tag(AVIOContext *pb, MOVMuxContext *mov,
+                                        disc ? "disc" : "track",
+                                        NULL, 0);
+     int size = 0, track = t ? atoi(t->value) : 0;
+-    if (track) {
+-        int tracks = 0;
+-        char *slash = strchr(t->value, '/');
+-        if (slash)
+-            tracks = atoi(slash + 1);
+-        avio_wb32(pb, 32); /* size */
++    const char *slash = t ? strchr(t->value, '/') : NULL;
++    int tracks = slash ? atoi(slash + 1) : 0;
++    if (track || tracks) {
++        /* "disk" has no trailing two bytes, as iTunes writes it. */
++        size = disc ? 30 : 32;
++        avio_wb32(pb, size);
+         ffio_wfourcc(pb, disc ? "disk" : "trkn");
+-        avio_wb32(pb, 24); /* size */
++        avio_wb32(pb, size - 8);
+         ffio_wfourcc(pb, "data");
+         avio_wb32(pb, 0);        // 8 bytes empty
+         avio_wb32(pb, 0);
+         avio_wb16(pb, 0);        // empty
+         avio_wb16(pb, track);    // track / disc number
+         avio_wb16(pb, tracks);   // total track / disc number
+-        avio_wb16(pb, 0);        // empty
+-        size = 32;
++        if (!disc)
++            avio_wb16(pb, 0);    // empty
+     }
+     return size;
+ }
+ 
+-static int mov_write_int8_metadata(AVFormatContext *s, AVIOContext *pb,
+-                                   const char *name, const char *tag,
+-                                   int len)
++/* An integer atom, len bytes wide as iTunes writes it, wider if the value
++ * does not fit. */
++static int mov_write_int_metadata(AVFormatContext *s, AVIOContext *pb,
++                                  const char *name, const char *tag,
++                                  int len)
+ {
+     AVDictionaryEntry *t = NULL;
+-    uint32_t num;
+-    int size = 24 + len;
++    uint64_t num;
++    int size;
+     char *end;
+-    unsigned long long parsed;
+-
+-    if (len != 1 && len != 4)
+-        return -1;
+ 
+     if (!(t = av_dict_get(s->metadata, tag, NULL, 0)))
+         return 0;
+     /* Leave out what is not a number ("S02"), rather than writing 0. */
+-    parsed = strtoull(t->value, &end, 10);
+-    if (end == t->value || *end || parsed > (len == 4 ? UINT32_MAX : UINT8_MAX))
++    errno = 0;
++    num = strtoull(t->value, &end, 10);
++    if (end == t->value || *end || errno || strchr(t->value, '-'))
+         return 0;
+-    num = parsed;
++    while (len < 8 && num >> (8 * len))
++        len *= 2;
++    size = 24 + len;
+ 
+     avio_wb32(pb, size);
+     ffio_wfourcc(pb, name);
+@@ -4742,12 +4725,32 @@ static int mov_write_int8_metadata(AVFormatContext *s, AVIOContext *pb,
+     ffio_wfourcc(pb, "data");
+     avio_wb32(pb, 0x15);
+     avio_wb32(pb, 0);
+-    if (len==4) avio_wb32(pb, num);
+-    else        avio_w8 (pb, num);
++    for (int i = len - 1; i >= 0; i--)
++        avio_w8(pb, num >> (8 * i));
+ 
+     return size;
+ }
+ 
++/* The atoms of ff_mov_itunes_atoms, from the keys spelled as mov.c names them. */
++static void mov_write_itunes_atoms(AVIOContext *pb, AVFormatContext *s)
++{
++    for (const MOVItunesAtom *a = ff_mov_itunes_atoms; a->tag; a++) {
++        /* "tmpo" has always been taken in any case. */
++        int flags = a->tag == MKTAG('t','m','p','o') ? 0 : AV_DICT_MATCH_CASE;
++        const AVDictionaryEntry *t = av_dict_get(s->metadata, a->key, NULL, flags);
++        char name[5] = { 0 };
++
++        if (!t)
++            continue;
++        AV_WL32(name, a->tag);
++        if (a->width) {
++            mov_write_int_metadata(s, pb, name, a->key, a->width);
++        } else {
++            mov_write_string_metadata(s, pb, name, a->key, 1);
++        }
++    }
++}
++
+ static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
+ {
+     MOVMuxContext *mov = s->priv_data;
+@@ -4809,20 +4812,18 @@ static int mov_tag_not_freeform(AVFormatContext *s, const AVDictionaryEntry *t)
+         "major_brand", "minor_version", "compatible_brands", "encoder",
+         "creation_time", "timecode", "duration", "iTunSMPB", "cdec",
+     };
+-    /* What mov.c reads from an atom of its own that is not written here. As a
+-     * freeform atom, players would not find it: leave it out, for the caller
+-     * to see that it is missing. */
++    /* What mov.c reads from an atom that is not written here. As a freeform
++     * atom, players would not find it: leave it out, for the caller to see
++     * that it is missing. */
+     static const char *const unwritten[] = {
+-        "account_id", "account_type", "category", "chapter", "director",
+-        "disclaimer", "edit_date", "episode_uid", "firmware", "host_computer",
+-        "make", "model", "name", "original_artist", "original_format",
+-        "original_source", "performers", "playback_requirements", "podcast",
+-        "premiere_version", "producer", "purchase_date", "quicktime_version",
+-        "rating", "sort_album", "sort_album_artist", "sort_artist",
+-        "sort_composer", "sort_name", "sort_show", "subtitle", "URL",
+-        "warning", "xmp",
++        "firmware", "name", "premiere_version", "quicktime_version", "xmp",
+     };
+ 
++    /* Written by mov_write_itunes_atoms(). */
++    for (const MOVItunesAtom *a = ff_mov_itunes_atoms; a->tag; a++)
++        if (mov_tag_in(s, t, &a->key, 1, strncmp))
++            return 1;
++
+     /* A reverse-DNS name is a QuickTime "mdta" key, such as
+      * com.apple.quicktime.location.ISO6709: the same applies. */
+     return av_strstart(t->key, "com.", NULL) ||
+@@ -4903,16 +4904,16 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
+     mov_write_string_metadata(s, pb, "tven",    "episode_id",1);
+     mov_write_string_metadata(s, pb, "tvnn",    "network"  , 1);
+     mov_write_string_metadata(s, pb, "keyw",    "keywords"  , 1);
+-    mov_write_int8_metadata  (s, pb, "tves",    "episode_sort",4);
+-    mov_write_int8_metadata  (s, pb, "tvsn",    "season_number",4);
+-    mov_write_int8_metadata  (s, pb, "stik",    "media_type",1);
+-    mov_write_int8_metadata  (s, pb, "hdvd",    "hd_video",  1);
+-    mov_write_int8_metadata  (s, pb, "pgap",    "gapless_playback",1);
+-    mov_write_int8_metadata  (s, pb, "cpil",    "compilation", 1);
++    mov_write_int_metadata   (s, pb, "tves",    "episode_sort",4);
++    mov_write_int_metadata   (s, pb, "tvsn",    "season_number",4);
++    mov_write_int_metadata   (s, pb, "stik",    "media_type",1);
++    mov_write_int_metadata   (s, pb, "hdvd",    "hd_video",  1);
++    mov_write_int_metadata   (s, pb, "pgap",    "gapless_playback",1);
++    mov_write_int_metadata   (s, pb, "cpil",    "compilation", 1);
+     mov_write_covr(pb, s);
+     mov_write_trkn_tag(pb, mov, s, 0); // track number
+     mov_write_trkn_tag(pb, mov, s, 1); // disc number
+-    mov_write_tmpo_tag(pb, s);
++    mov_write_itunes_atoms(pb, s);
+     if (mov->mode & (MODE_MP4 | MODE_IPOD))
+         mov_write_freeform_tags(pb, s);
+     return update_size(pb, pos);
+-- 
+2.43.0
+

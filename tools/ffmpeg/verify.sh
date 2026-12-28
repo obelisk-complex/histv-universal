@@ -10,8 +10,8 @@
 # dovi_pipeline.rs, hdr10plus_pipeline.rs, probe.rs).
 #
 # HISTV_VERIFY_PINNED=1 leaves out what the sources here add but the pinned
-# release does not have yet (patches, libaribcaption, libzvbi, nv-codec-headers
-# 13). For the jobs that check the download; drop it at the repin.
+# release does not have yet (section 6). For the jobs that check the download;
+# drop it at the repin.
 #
 # Exits 0 when everything passes. Otherwise prints one "FAIL: ..." line per
 # missing item and a summary line, and exits 1.
@@ -122,7 +122,7 @@ need decoders h264 hevc libdav1d vp9 vp8 mpeg2video mpeg1video mpeg4 msmpeg4 \
   aac ac3 eac3 mp3 mp2 alac flac opus vorbis truehd dca wmav2 cook \
   pcm_s16le pcm_s24le \
   subrip ass ssa mov_text pgssub dvdsub
-[ -n "$PINNED" ] || need decoders libaribcaption libzvbi_teletextdec
+need decoders libaribcaption libzvbi_teletextdec
 need demuxers matroska mov avi mpegts asf flv ogg rm mpeg gif apng webp_pipe \
   image2 yuv4mpegpipe rawvideo hevc h264 lavfi aac ac3 mp3 wav srt ass
 need muxers mp4 mov matroska hevc rawvideo null adts
@@ -163,7 +163,7 @@ for enc in libx265 libsvtav1; do
 done
 
 # NVENC H.264 10-bit is compiled in only with nv-codec-headers 13.0 or newer.
-if [ "$PLATFORM" != macos ] && [ -z "$PINNED" ]; then
+if [ "$PLATFORM" != macos ]; then
   if "$FF" -hide_banner -h encoder=h264_nvenc 2>/dev/null | tr -d '\r' | grep -q '^ *high10 '; then
     ok
   else
@@ -204,8 +204,7 @@ want_config="--disable-autodetect --disable-iconv --enable-gpl --enable-version3
   --enable-static --enable-ffprobe --enable-indev=lavfi --enable-runtime-cpudetect
   --enable-zlib --enable-libx264 --enable-libx265 --enable-libsvtav1
   --enable-libdav1d --enable-libzimg --enable-libopus --enable-libvorbis
-  --enable-libmp3lame"
-[ -n "$PINNED" ] || want_config="$want_config --enable-libaribcaption --enable-libzvbi"
+  --enable-libmp3lame --enable-libaribcaption --enable-libzvbi"
 case "$PLATFORM" in
   linux) want_config="$want_config --enable-vaapi --enable-libdrm --enable-ffnvcodec
     --enable-cuda --enable-cuvid --enable-nvdec --enable-nvenc --enable-amf
@@ -407,8 +406,6 @@ else
   bad "ffprobe -show_streams -show_format -print_format json"
 fi
 
-if [ -z "$PINNED" ]; then
-
 # --- 5. What tools/ffmpeg/patches/, libaribcaption and libzvbi add ------------------
 
 # Season and episode numbers above 255, custom tags beside cover art.
@@ -591,6 +588,166 @@ ttx_ts() {
 ttx_ts >ttx.ts
 if run "teletext to srt" "$FF" $Q -txt_page subtitle -txt_format text -i ttx.ts -map 0:s:0 -c:s srt ttx.srt; then
   if grep -q 'HISTV teletext' ttx.srt; then ok; else bad "teletext page text not decoded"; fi
+fi
+
+if [ -z "$PINNED" ]; then
+
+# --- 6. The rest of the iTunes atoms ----------------------------------------
+
+# be32 <number>: four big-endian bytes.
+be32() {
+  printf "$(printf '\\x%02x\\x%02x\\x%02x\\x%02x' \
+    $(($1 >> 24 & 255)) $(($1 >> 16 & 255)) $(($1 >> 8 & 255)) $(($1 & 255)))"
+}
+# item <fourcc> <data type> <payload>: an ilst item as iTunes writes it. The
+# fourcc and the payload are printf formats.
+item() {
+  len=$(printf "$3" | wc -c)
+  be32 $((len + 24))
+  printf "$1"
+  be32 $((len + 16))
+  printf data
+  be32 "$2"
+  be32 0
+  printf "$3"
+}
+# add_items <mp4> <items>: append to the ilst, which ends an ffmpeg file written
+# without faststart.
+add_items() {
+  perl -0777 -e '
+    my ($file, $items) = @ARGV;
+    local $/;
+    open my $in, "<:raw", $file or die; my $data = <$in>;
+    open my $add, "<:raw", $items or die; my $new = <$add>;
+    for my $name (qw(moov udta meta ilst)) {
+      my $at = rindex($data, $name) - 4;
+      die "no $name" if $at < 0;
+      substr($data, $at, 4) = pack("N", unpack("N", substr($data, $at, 4)) + length $new);
+    }
+    open my $out, ">:raw", $file or die; print $out $data, $new;
+  ' "$1" "$2"
+}
+hex() { od -An -v -tx1 "$@" | tr -d ' \n'; }
+
+# "key|fourcc|data type|payload|value read back"
+atom_cases() {
+  for c in sort_name:sonm sort_artist:soar sort_album:soal sort_album_artist:soaa \
+    sort_composer:soco sort_show:sosn category:catg account_id:apID purchase_date:purd \
+    store_description:sdes owner:ownr 'xid:xid ' product_id:prID release_date:rldt \
+    rating_percent:rate 'work:\xa9wrk' 'movement_name:\xa9mvn' 'narrator:\xa9nrt' \
+    'publisher:\xa9pub' 'conductor:\xa9con' 'soloist:\xa9sol' 'arranger:\xa9arg' \
+    'art_director:\xa9ard' 'sound_engineer:\xa9sne' 'executive_producer:\xa9xpd' \
+    'song_description:\xa9des' 'acknowledgement:\xa9cak' 'equalizer:\xa9equ' \
+    'liner_notes:\xa9lnt' 'phonogram_rights:\xa9phg' 'thanks:\xa9thx' 'lyricist:\xa9aut' \
+    'encoded_by:\xa9enc' 'director:\xa9dir' 'subtitle:\xa9st3' 'original_artist:\xa9ope' \
+    'producer:\xa9prd' 'performers:\xa9prf' 'make:\xa9mak' 'model:\xa9mod' \
+    'original_source:\xa9src' 'original_format:\xa9fmt' 'playback_requirements:\xa9req' \
+    'disclaimer:\xa9dis' 'host_computer:\xa9hst' 'warning:\xa9wrn' 'URL:\xa9url' \
+    'edit_date:\xa9ed1' 'chapter:\xa9chp'; do
+    printf '%s|%s|1|v-%s|v-%s\n' "${c%%:*}" "${c#*:}" "${c%%:*}" "${c%%:*}"
+  done
+  cat <<'CASES'
+podcast_url|purl|1|http://example.org/\xc3\xa9|http://example.org/é
+episode_uid|egid|1|guid-1|guid-1
+account_type|akID|21|\x01|1
+rating|rtng|21|\x04|4
+podcast|pcst|21|\x01|1
+itunes_u|itnu|21|\x01|1
+show_movement|shwm|21|\x01|1
+movement|\xa9mvi|21|\x01\x2c|300
+movement_count|\xa9mvc|21|\x01\x90|400
+tmpo|tmpo|21|\x01\x2c|300
+itunes_catalog_id|cnID|21|\xfe\xdc\xba\x98|4275878552
+itunes_artist_id|atID|21|\x01\x02\x03\x04|16909060
+itunes_genre_id|geID|21|\x00\x00\x10\x00|4096
+itunes_storefront_id|sfID|21|\x00\x02\x30\x5f|143455
+itunes_composer_id|cmID|21|\x00\x00\x01\x00|256
+itunes_album_id|plID|21|\x00\x00\x00\x01\x00\x00\x00\x02|4294967298
+CASES
+}
+
+if run "mp4 to add atoms to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film itunes.mp4; then
+  atom_cases >cases.txt
+  : >items.bin
+  while IFS='|' read -r key fourcc type payload value; do
+    item "$fourcc" "$type" "$payload" >>items.bin
+  done <cases.txt
+  # Freeform atoms named like a key stay freeform, beside the atom or alone.
+  freeform() { # <name> <value>
+    be32 $((8 + 28 + 12 + ${#1} + 16 + ${#2}))
+    printf -- '----'
+    be32 28; printf 'mean'; be32 0; printf 'com.apple.iTunes'
+    be32 $((12 + ${#1})); printf 'name'; be32 0; printf '%s' "$1"
+    be32 $((16 + ${#2})); printf 'data'; be32 1; be32 0; printf '%s' "$2"
+  }
+  freeform CONDUCTOR other >ff1.bin
+  freeform isrc abc >ff2.bin
+  freeform sort_name alone >ff3.bin
+  cat ff1.bin ff2.bin ff3.bin >>items.bin
+  # ... and one that comes before the atom whose key it differs from in case.
+  freeform NARRATOR first >ff4.bin
+  cat ff4.bin items.bin >ordered.bin && mv ordered.bin items.bin
+  add_items itunes.mp4 items.bin
+  "$FP" -v error -show_entries format_tags -of default=nw=1 itunes.mp4 2>/dev/null | tr -d '\r' >itunes.txt
+  while IFS='|' read -r key fourcc type payload value; do
+    if grep -qxF "TAG:$key=$value" itunes.txt; then ok; else bad "atom not read as $key=$value"; fi
+  done <cases.txt
+  if run "remux of iTunes atoms" "$FF" $Q -i itunes.mp4 -map 0 -c copy itunes2.mp4; then
+    hex itunes2.mp4 >out.hex
+    while IFS='|' read -r key fourcc type payload value; do
+      if grep -qF "$(item "$fourcc" "$type" "$payload" | hex)" out.hex; then
+        ok
+      else
+        bad "$key atom not written back byte for byte"
+      fi
+    done <cases.txt
+    for f in ff1 ff2 ff3 ff4; do
+      if grep -qF "$(hex $f.bin)" out.hex; then ok; else bad "freeform atom $f not written back"; fi
+    done
+  fi
+fi
+
+# purl and egid under type 0, as AtomicParsley writes them, are UTF-8 too.
+if run "mp4 to add type 0 text to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film zero.mp4; then
+  { item purl 0 'http://example.org/\xc3\xa9'; item egid 0 '\xc3\xa9'; } >items.bin
+  add_items zero.mp4 items.bin
+  "$FP" -v error -show_entries format_tags -of default=nw=1 zero.mp4 2>/dev/null | tr -d '\r' >zero.txt
+  for want in podcast_url=http://example.org/é episode_uid=é; do
+    if grep -qxF "TAG:$want" zero.txt; then ok; else bad "type 0 text not read: $want"; fi
+  done
+fi
+
+# Integers are read whole at any width, and written at the width iTunes uses.
+if run "mp4 to add wide integers to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film wide.mp4; then
+  { item stik 21 '\x00\x00\x00\x0a'; item cpil 21 '\x00\x01'; item tmpo 21 '\x00\x01\x00\x00'
+    item tvsn 21 '\x00\x00\x00\x00\x00\x00\x07\xe4'; } >items.bin
+  add_items wide.mp4 items.bin
+  "$FP" -v error -show_entries format_tags -of default=nw=1 wide.mp4 2>/dev/null | tr -d '\r' >wide.txt
+  for want in media_type=10 compilation=1 tmpo=65536 season_number=2020; do
+    if grep -qxF "TAG:$want" wide.txt; then ok; else bad "wide integer not read: $want"; fi
+  done
+  if run "remux of wide integers" "$FF" $Q -i wide.mp4 -map 0 -c copy wide2.mp4; then
+    hex wide2.mp4 >out.hex
+    for want in "$(item stik 21 '\x0a' | hex)" "$(item cpil 21 '\x01' | hex)" \
+      "$(item tmpo 21 '\x00\x01\x00\x00' | hex)" "$(item tvsn 21 '\x00\x00\x07\xe4' | hex)"; do
+      if grep -qF "$want" out.hex; then ok; else bad "integer atom not written: $want"; fi
+    done
+  fi
+fi
+
+# disk is six bytes of data, trkn eight; a total without a number is kept.
+if run "mp4 track and disc totals" "$FF" $Q -i h264.mp4 -c copy \
+  -metadata track=0/12 -metadata disc=1/2 totals.mp4; then
+  hex totals.mp4 >out.hex
+  for want in "$(item trkn 0 '\x00\x00\x00\x00\x00\x0c\x00\x00' | hex)" \
+    "$(item disk 0 '\x00\x00\x00\x01\x00\x02' | hex)"; do
+    if grep -qF "$want" out.hex; then ok; else bad "track or disc atom not written: $want"; fi
+  done
+fi
+
+# A value that is not a number is left out of an integer atom.
+if run "mp4 with non-numeric rating" "$FF" $Q -i h264.mp4 -c copy -metadata rating=PG pg.mp4; then
+  if LC_ALL=C grep -aqE 'rtng|PG' pg.mp4; then bad "non-numeric rating written"; else ok; fi
 fi
 
 fi # HISTV_VERIFY_PINNED
