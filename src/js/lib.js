@@ -157,7 +157,46 @@ function statusLabel(status) {
   return status || 'Pending';
 }
 
+// The questions to ask before a batch: what a conversion would lose that the
+// user can choose about. `saved` holds 'ask' or a remembered choice.
+function choiceDialogs(found, saved) {
+  const dialogs = [];
+  const colour = found.colourFiles || 0;
+  if (colour > 0 && saved.fullColour === 'ask') {
+    dialogs.push({
+      key: 'fullColour',
+      title: colour === 1 ? '1 file has full colour detail' : `${colour} files have full colour detail`,
+      body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
+      options: [
+        { value: 'preserve', label: 'Preserve colour (CPU)',
+          why: 'Preserves all colour data. Takes longer than GPU.' },
+        { value: 'fast', label: 'Encode fast (GPU)',
+          why: 'Fast encoding, loses 75% of colour data.' },
+      ],
+    });
+  }
+  const interlaced = found.interlacedFiles || 0;
+  if (interlaced > 0 && saved.interlaced === 'ask') {
+    const codec = found.interlacedCodec;
+    const one = interlaced === 1;
+    dialogs.push({
+      key: 'interlaced',
+      title: one ? '1 file is interlaced' : `${interlaced} files are interlaced`,
+      body: `Each frame combines two pictures from different moments. ${codec} on this computer drops the label that tells players to separate them.`,
+      options: [
+        { value: 'h264', label: 'Use H.264',
+          why: 'Stays interlaced, larger file. Motion unaffected.' },
+        { value: 'keep-codec', label: `Use ${codec} anyway`,
+          why: 'Smaller file, but moving edges can show comb-shaped lines.' },
+        { value: 'skip', label: one ? 'Skip this file' : 'Skip these files', why: '' },
+      ],
+    });
+  }
+  return dialogs;
+}
+
 module.exports = {
+  choiceDialogs,
   formatBytes,
   formatDuration,
   formatEta,

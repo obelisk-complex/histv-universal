@@ -233,6 +233,25 @@
               <span class="tooltip-text">Skip local staging and read/write directly over the network. Fast on a wired LAN, slow or unreliable over Wi-Fi or WAN.</span>
             </div>
 
+            <div class="form-row">
+              <label for="sel-full-colour">Full colour files</label>
+              <select id="sel-full-colour">
+                <option value="ask">Ask</option>
+                <option value="preserve">Preserve colour (CPU)</option>
+                <option value="fast">Encode fast (GPU)</option>
+              </select>
+            </div>
+
+            <div class="form-row">
+              <label for="sel-interlaced">Interlaced files</label>
+              <select id="sel-interlaced">
+                <option value="ask">Ask</option>
+                <option value="h264">Use H.264</option>
+                <option value="keep-codec">Use HEVC or AV1 anyway</option>
+                <option value="skip">Skip these files</option>
+              </select>
+            </div>
+
             <div class="section-header dx-label dx-section-label"><span class="doublet-only">Advanced / </span>Performance</div>
 
             <div class="form-row hidden" id="row-gpu">
@@ -450,6 +469,24 @@
           <button class="btn btn-primary" id="pf-download">Download tools</button>
           <button class="btn" id="pf-continue">Encode anyway</button>
           <button class="btn" id="pf-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ Modal: Choose what a conversion keeps ═══ -->
+    <div class="modal-overlay" id="modal-choice" role="dialog" aria-modal="true" aria-labelledby="modal-choice-title" aria-describedby="choice-body">
+      <div class="modal-box">
+        <div class="modal-title" id="modal-choice-title"></div>
+        <div class="modal-body">
+          <p id="choice-body"></p>
+          <div id="choice-options"></div>
+          <label class="inline-check" for="choice-remember">
+            <input type="checkbox" id="choice-remember" />
+            Don't show again
+          </label>
+        </div>
+        <div class="modal-buttons">
+          <button class="btn" id="choice-cancel">Cancel</button>
         </div>
       </div>
     </div>

@@ -184,17 +184,17 @@ pub struct CliArgs {
     #[arg(long = "deep-repair")]
     pub deep_repair: bool,
 
-    /// Full colour (4:4:4) source on a graphics card encoder. "preserve" keeps
-    /// all colour detail by encoding on the processor, which takes longer.
-    /// "fast" uses the card and loses three quarters of the colour detail.
+    /// Full colour (4:4:4) source with a GPU encoder chosen. "preserve" encodes
+    /// on the CPU: preserves all colour data, takes longer than the GPU. "fast"
+    /// encodes on the GPU: fast, loses 75% of the colour data.
     #[arg(long = "full-colour", default_value = "preserve", value_name = "CHOICE",
           value_parser = ["preserve", "fast"])]
     pub full_colour: String,
 
-    /// Interlaced source headed for HEVC or AV1, which lose the interlaced
-    /// label. "h264" stays labelled and needs more space. "keep-codec" gives
-    /// smaller files, where moving edges can show comb-shaped lines. "skip"
-    /// leaves the file unconverted and unchanged.
+    /// Interlaced source headed for HEVC or AV1, which drop the interlaced
+    /// label. "h264": stays interlaced, larger file. "keep-codec": smaller
+    /// file, but moving edges can show comb-shaped lines. "skip": the file is
+    /// not converted.
     #[arg(long = "interlaced", default_value = "h264", value_name = "CHOICE",
           value_parser = ["h264", "keep-codec", "skip"])]
     pub interlaced: String,

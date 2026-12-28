@@ -494,6 +494,8 @@ tr.status-cancelled .status-icon, tr.status-metadatalost .status-icon, tr.status
 .modal-title { font-size: 16px; font-weight: 700; margin-bottom: var(--s3); color: var(--text); }
 .modal-body { overflow-wrap: anywhere; font-size: 13px; color: var(--text-muted); line-height: 1.55; margin-bottom: var(--s4); }
 .modal-buttons { display: flex; gap: var(--s2); justify-content: flex-end; flex-wrap: wrap; }
+.choice-option { margin: var(--s3) 0; }
+.choice-option p { margin-top: var(--s1); }
 .preflight-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: var(--s1); }
 .preflight-table thead tr { border-bottom: 1px solid var(--glass-border); }
 .preflight-table th { text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); padding: 5px 6px; }

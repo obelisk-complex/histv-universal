@@ -93,6 +93,8 @@
     const contextMenu     = $('#context-menu');
 	const encoderSummary  = $('#encoder-summary');
     const chkPreserveAv1  = $('#chk-preserve-av1');
+    const selFullColour   = $('#sel-full-colour');
+    const selInterlaced   = $('#sel-interlaced');
     const chkCompat       = $('#chk-compat');
     const progressBarContainer = $('#progress-bar-container');
     const batchProgressBarContainer = $('#batch-progress-bar-container');
@@ -219,6 +221,8 @@
         chkPrecision.checked = cfg.precisionMode || false;
 		chkPreserveAv1.checked = cfg.preserveAv1 || false;
         chkCompat.checked = cfg.compatibilityMode || false;
+        selFullColour.value = cfg.fullColour || 'ask';
+        selInterlaced.value = cfg.interlaced || 'ask';
         // Enforce mutual exclusion on load (compat wins if both are saved)
         if (chkCompat.checked) {
           chkPreserveAv1.checked = false;
@@ -287,6 +291,8 @@
               precisionMode: chkPrecision.checked,
 			  compatibilityMode: chkCompat.checked,
               preserveAv1: chkPreserveAv1.checked,
+              fullColour: selFullColour.value,
+              interlaced: selInterlaced.value,
               threads: parseInt(numThreads.value, 10) || 0,
               lowPriority: chkLowPriority.checked,
               gpuDevice,
@@ -789,6 +795,10 @@
       const onWhite = 1.05 / (L + 0.05);
       const onBlack = (L + 0.05) / 0.05;
       return onWhite >= onBlack ? '#ffffff' : '#000000';
+    }
+
+    for (const el of [selFullColour, selInterlaced]) {
+      el.addEventListener('change', scheduleConfigSave);
     }
 
     selTheme.addEventListener('change', () => {
@@ -2804,6 +2814,13 @@
         }
       }
 
+      // A batch carried on keeps the answers it started with: nobody may be
+      // at the screen to ask.
+      if (!continuing) {
+        batchChoices = {};
+        if (!await askChoices()) return false;
+      }
+
       // Check for unknown/empty codecs in pending items
       const knownCodecs = ['h264', 'hevc', 'h265', 'av1', 'mpeg2video', 'mpeg4', 'vc1',
         'vp8', 'vp9', 'prores', 'theora', 'gif', 'apng', 'mjpeg', 'webp',
@@ -2833,6 +2850,106 @@
       return true;
     }
 
+    // Mirrors choiceDialogs in lib.js, which carries the unit tests.
+    // The questions to ask before a batch: what a conversion would lose that the
+    // user can choose about. `saved` holds 'ask' or a remembered choice.
+    function choiceDialogs(found, saved) {
+      const dialogs = [];
+      const colour = found.colourFiles || 0;
+      if (colour > 0 && saved.fullColour === 'ask') {
+        dialogs.push({
+          key: 'fullColour',
+          title: colour === 1 ? '1 file has full colour detail' : `${colour} files have full colour detail`,
+          body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
+          options: [
+            { value: 'preserve', label: 'Preserve colour (CPU)',
+              why: 'Preserves all colour data. Takes longer than GPU.' },
+            { value: 'fast', label: 'Encode fast (GPU)',
+              why: 'Fast encoding, loses 75% of colour data.' },
+          ],
+        });
+      }
+      const interlaced = found.interlacedFiles || 0;
+      if (interlaced > 0 && saved.interlaced === 'ask') {
+        const codec = found.interlacedCodec;
+        const one = interlaced === 1;
+        dialogs.push({
+          key: 'interlaced',
+          title: one ? '1 file is interlaced' : `${interlaced} files are interlaced`,
+          body: `Each frame combines two pictures from different moments. ${codec} on this computer drops the label that tells players to separate them.`,
+          options: [
+            { value: 'h264', label: 'Use H.264',
+              why: 'Stays interlaced, larger file. Motion unaffected.' },
+            { value: 'keep-codec', label: `Use ${codec} anyway`,
+              why: 'Smaller file, but moving edges can show comb-shaped lines.' },
+            { value: 'skip', label: one ? 'Skip this file' : 'Skip these files', why: '' },
+          ],
+        });
+      }
+      return dialogs;
+    }
+
+    // What was chosen for this batch only.
+    let batchChoices = {};
+
+    function showChoiceDialog(dialog) {
+      return new Promise((resolve) => {
+        const modal = $('#modal-choice');
+        const remember = $('#choice-remember');
+        const close = (value) => {
+          releaseFocusTrap(modal);
+          modal.classList.remove('visible');
+          resolve(value && { value, remember: remember.checked });
+        };
+        $('#modal-choice-title').textContent = dialog.title;
+        $('#choice-body').textContent = dialog.body;
+        remember.checked = false;
+        $('#choice-options').replaceChildren(...dialog.options.map((option, n) => {
+          const row = document.createElement('div');
+          row.className = 'choice-option';
+          const button = document.createElement('button');
+          button.className = n === 0 ? 'btn btn-primary' : 'btn';
+          button.textContent = option.label;
+          button.onclick = () => close(option.value);
+          row.append(button);
+          if (option.why) {
+            const why = document.createElement('p');
+            why.id = `choice-why-${n}`;
+            why.textContent = option.why;
+            button.setAttribute('aria-describedby', why.id);
+            row.append(why);
+          }
+          return row;
+        }));
+        $('#choice-cancel').onclick = () => close(null);
+        modal.classList.add('visible');
+        trapFocusInModal(modal);
+      });
+    }
+
+    // False when the user backs out of the batch.
+    async function askChoices() {
+      let found;
+      try {
+        found = await invoke('encode_questions', { settings: batchSettings() });
+      } catch (e) {
+        // The backend keeps everything it can when nothing is chosen.
+        console.error('Encode questions error:', e);
+        return true;
+      }
+      const saved = { fullColour: selFullColour.value, interlaced: selInterlaced.value };
+      for (const dialog of choiceDialogs(found || {}, saved)) {
+        const answer = await showChoiceDialog(dialog);
+        if (!answer) return false;
+        batchChoices[dialog.key] = answer.value;
+        if (answer.remember) {
+          (dialog.key === 'fullColour' ? selFullColour : selInterlaced).value = answer.value;
+          scheduleConfigSave();
+        }
+      }
+      return true;
+    }
+
     function batchSettings() {
       return {
         outputFolder: txtOutputFolder.value,
@@ -2857,6 +2974,8 @@
         postAction: selPostAction.value,
         postCountdown: parseInt(numCountdown.value, 10) || 0,
         forceLocal: chkForceLocal.checked,
+        fullColour: batchChoices.fullColour || selFullColour.value,
+        interlaced: batchChoices.interlaced || selInterlaced.value,
       };
     }
 
@@ -3030,6 +3149,9 @@
             break;
           case 'modal-ffmpeg-missing':
             $('#ffmpeg-dl-no').click();
+            break;
+          case 'modal-choice':
+            $('#choice-cancel').click();
             break;
           case 'modal-unknown-codec':
             $('#uc-cancel').click();

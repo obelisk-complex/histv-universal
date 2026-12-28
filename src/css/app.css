@@ -425,6 +425,8 @@ tr.status-cancelled .status-badge, tr.status-metadatalost .status-badge, tr.stat
 .modal-body { overflow-wrap: anywhere; color: var(--dx-text-muted); line-height: var(--dx-leading-body); margin-bottom: var(--dx-space-5); }
 .modal-body strong { color: var(--dx-text); font-family: var(--dx-font-mono); }
 .modal-buttons { display: flex; gap: var(--dx-space-2); justify-content: flex-end; flex-wrap: wrap; }
+.choice-option { margin: var(--dx-space-3) 0; }
+.choice-option p { margin-top: var(--dx-space-1); }
 .preflight-table { width: 100%; border-collapse: collapse; margin-top: var(--dx-space-1); }
 .preflight-table thead tr { border-bottom: var(--dx-hairline) solid var(--dx-line-strong); }
 .preflight-table th { text-align: left; font: 500 var(--dx-text-xs) / 1.4 var(--dx-font-mono); text-transform: uppercase; letter-spacing: var(--dx-tracking-label); color: var(--dx-text); padding: var(--dx-space-2); }

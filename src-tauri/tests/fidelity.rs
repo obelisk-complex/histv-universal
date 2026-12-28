@@ -322,11 +322,7 @@ fn full_colour_is_kept_on_the_processor_by_default() {
         let (out, log) = c.converts(&src, &["-e", encoder, "-c", codec], "mkv");
         assert_eq!(probed(&out, "pix_fmt"), "yuv444p", "{log}");
         assert_eq!(probed(&out, "codec_name"), codec, "{log}");
-        assert_eq!(
-            log.contains("on the processor"),
-            encoder != "libx265",
-            "{log}"
-        );
+        assert_eq!(log.contains("on the CPU"), encoder != "libx265", "{log}");
     }
 }
 
@@ -337,7 +333,7 @@ fn full_colour_av1_cannot_keep_leaves_the_original() {
     }
     let Some(c) = case() else { return };
     let src = full_colour_source(&c);
-    c.keeps(&src, &["-e", "libsvtav1"], "colour detail");
+    c.keeps(&src, &["-e", "libsvtav1"], "colour data");
 }
 
 fn interlaced_source(c: &Case) -> PathBuf {

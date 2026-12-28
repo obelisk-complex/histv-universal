@@ -648,3 +648,57 @@ describe('Graphics card choice', () => {
     assert.equal(select.disabled, true);
   });
 });
+
+describe('Choosing what a conversion keeps', () => {
+  const found = { colourFiles: 2, interlacedFiles: 0, interlacedCodec: '' };
+  const asking = (questions = found) => {
+    const app = loadApp({ replies: { encode_questions: () => Promise.resolve(questions) } });
+    app.$('#sel-full-colour').value = 'ask';
+    app.$('#sel-interlaced').value = 'ask';
+    let buttons = [];
+    app.$('#choice-options').replaceChildren = (...rows) => { buttons = rows.map(r => r.children[0]); };
+    app.doc.createElement = () => {
+      const el = app.$(`#made-${Math.random()}`);
+      el.append = (...c) => el.children.push(...c);
+      return el;
+    };
+    return { app, choose: async n => { buttons[n].onclick(); await app.settle(); } };
+  };
+  const open = app => app.$('#modal-choice').classList.contains('visible');
+
+  it('asks before starting and sends the answer with the batch', async () => {
+    const { app, choose } = asking();
+    await app.click('#btn-start');
+    assert.equal(open(app), true);
+    assert.equal(app.startCalls().length, 0);
+    await choose(1);
+    assert.equal(open(app), false);
+    assert.equal(app.startCalls()[0].args.settings.fullColour, 'fast');
+    assert.equal(app.$('#sel-full-colour').value, 'ask');
+  });
+
+  it('remembers the choice when told not to show it again', async () => {
+    const { app, choose } = asking();
+    await app.click('#btn-start');
+    app.$('#choice-remember').checked = true;
+    await choose(0);
+    assert.equal(app.$('#sel-full-colour').value, 'preserve');
+  });
+
+  it('starts nothing when cancelled', async () => {
+    const { app } = asking();
+    await app.click('#btn-start');
+    app.$('#choice-cancel').onclick();
+    await app.settle();
+    assert.equal(open(app), false);
+    assert.equal(app.startCalls().length, 0);
+  });
+
+  it('never asks when a running batch is carried on', async () => {
+    const { app } = asking();
+    await app.run('startBatch(true, true)');
+    await app.settle();
+    assert.equal(open(app), false);
+    assert.equal(app.startCalls().length, 1);
+  });
+});
