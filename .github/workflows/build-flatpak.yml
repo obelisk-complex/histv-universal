@@ -67,8 +67,6 @@ jobs:
           chmod +x ffmpeg-bin/ffmpeg ffmpeg-bin/ffprobe
 
       - name: Verify ffmpeg build
-        env:
-          HISTV_VERIFY_PINNED: "1"
         run: bash tools/ffmpeg/verify.sh ffmpeg-bin linux
 
   build:

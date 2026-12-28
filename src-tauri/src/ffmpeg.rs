@@ -267,15 +267,15 @@ pub fn exe_dir() -> Option<PathBuf> {
 #[cfg(feature = "downloader")]
 #[allow(dead_code)] // each platform uses only its own pin
 mod histv_release {
-    pub const TAG: &str = "ffmpeg-n8.1.3-histv.2";
+    pub const TAG: &str = "ffmpeg-n8.1.4-histv.1";
     pub const SHA256_LINUX_X64: &str =
-        "3b6e92edbd1944f4816d1de31e507b82beaf6358692f32651ef08b228c34407a";
+        "c6ad6f39bc8f56d954029cad0d2e06ad3b59554f66522bee68f796b700c74de8";
     pub const SHA256_WINDOWS_X64: &str =
-        "32f0ef2378efb7db546cd76e9b7d32de3175b6df0af0b84fe1ac713a477edb94";
+        "b572f65dbc868b4f9978a394cb45731241dc82bc355fc380039aaaa0640bc8ae";
     pub const SHA256_MACOS_ARM64: &str =
-        "6e8d74820cefbbc3b997cb972b13f1dbca9b60da013b2e80a899d249c7e9f80e";
+        "dc3697ec16479edddb7220df20d2d5c2f01c996805c6921a4acf213c0c97d6a7";
     pub const SHA256_MACOS_X64: &str =
-        "50052f6f189bb75c8f592d6eb207ba47b8071d1229fdeed96a0672dceac83be4";
+        "059db73f768aaa8ee80390e893cfb8dd4e0a7e0f8a5058fd6b877360d6315d43";
 }
 
 /// One place to fetch an ffmpeg archive from, with an optional pinned digest.
@@ -1316,7 +1316,7 @@ mod download_tests {
         for candidate in &list {
             assert!(candidate.url.starts_with(
                 "https://github.com/obelisk-complex/histv-universal/releases/download/\
-                 ffmpeg-n8.1.3-histv.2/histv-ffmpeg-"
+                 ffmpeg-n8.1.4-histv.1/histv-ffmpeg-"
             ));
             assert!(candidate.sha256.is_some());
         }
@@ -1716,7 +1716,7 @@ mod download_tests {
                 .unwrap();
             let version = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success(), "{version}");
-            assert!(version.contains("n8.1.3"), "{version}");
+            assert!(version.contains("n8.1.4"), "{version}");
         }
 
         #[tokio::test]
