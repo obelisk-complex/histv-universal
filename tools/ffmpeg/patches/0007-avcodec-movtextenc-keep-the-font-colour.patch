@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: obelisk-complex <265670482+obelisk-complex@users.noreply.github.com>
-Date: Mon, 28 Dec 2026 07:35:09 -0700
+Date: Mon, 28 Dec 2026 08:49:55 -0700
 Subject: [PATCH] avcodec/movtextenc: keep the font colour
 
 "\c" is the primary colour, as "\1c" is, and was ignored: SRT font colours
@@ -8,12 +8,15 @@ were written as white. "\c" with no value goes back to the style's colour.
 
 A new style record started from the defaults, so a tag closing inside another
 lost the outer one's colour or face. Carry them on.
+
+A "\fs", "\fn" or "\1a" with no value, as a closed font tag makes, goes back
+to the style's, not to nothing. "\r" to an unknown style still resets.
 ---
- libavcodec/movtextenc.c | 20 +++++++-------------
- 1 file changed, 7 insertions(+), 13 deletions(-)
+ libavcodec/movtextenc.c | 54 ++++++++++++++++++++++++++++-------------
+ 1 file changed, 37 insertions(+), 17 deletions(-)
 
 diff --git a/libavcodec/movtextenc.c b/libavcodec/movtextenc.c
-index 589540e..aadee88 100644
+index 589540e..9fa1f73 100644
 --- a/libavcodec/movtextenc.c
 +++ b/libavcodec/movtextenc.c
 @@ -372,7 +372,6 @@ static int mov_text_style_start(MovTextContext *s)
@@ -54,7 +57,52 @@ index 589540e..aadee88 100644
          mov_text_color_set(s, color);
      } else if (color_id == 2) {    //secondary color changes
          if (!(s->box_flags & HCLR_BOX))
-@@ -557,7 +549,9 @@ static void mov_text_ass_style_set(MovTextContext *s, ASSStyle *style)
+@@ -479,6 +471,9 @@ static void mov_text_alpha_cb(void *priv, int alpha, int alpha_id)
+ {
+     MovTextContext *s = priv;
+ 
++    if (alpha_id <= 1 && alpha < 0 && s->ass_dialog_style)
++        // "\1a" with no value goes back to the alpha of the style
++        alpha = (uint32_t)s->ass_dialog_style->primary_color >> 24;
+     alpha = 255 - alpha;
+     if (alpha_id == 1) // primary alpha changes
+         mov_text_alpha_set(s, alpha);
+@@ -523,7 +518,12 @@ static void mov_text_font_name_set(MovTextContext *s, const char *name)
+ 
+ static void mov_text_font_name_cb(void *priv, const char *name)
+ {
+-    mov_text_font_name_set((MovTextContext*)priv, name);
++    MovTextContext *s = priv;
++
++    // "\fn" with no value goes back to the font of the style
++    if (!name && s->ass_dialog_style)
++        name = s->ass_dialog_style->font_name;
++    mov_text_font_name_set(s, name);
+ }
+ 
+ static void mov_text_font_size_set(MovTextContext *s, int size)
+@@ -539,7 +539,19 @@ static void mov_text_font_size_set(MovTextContext *s, int size)
+ 
+ static void mov_text_font_size_cb(void *priv, int size)
+ {
+-    mov_text_font_size_set((MovTextContext*)priv, size);
++    MovTextContext *s = priv;
++
++    // "\fs" with no value goes back to the size of the style
++    if (size < 0) {
++        if (s->ass_dialog_style)
++            size = s->ass_dialog_style->font_size;
++        else if (mov_text_style_start(s)) {
++            s->style_attributes_temp.style_fontsize = s->d.style_fontsize;
++            return;
++        } else
++            return;
++    }
++    mov_text_font_size_set(s, size);
+ }
+ 
+ static void mov_text_end_cb(void *priv)
+@@ -557,16 +569,21 @@ static void mov_text_ass_style_set(MovTextContext *s, ASSStyle *style)
          style_flags = (!!style->bold      * STYLE_FLAG_BOLD)   |
                        (!!style->italic    * STYLE_FLAG_ITALIC) |
                        (!!style->underline * STYLE_FLAG_UNDERLINE);
@@ -65,6 +113,30 @@ index 589540e..aadee88 100644
          color = BGR_TO_RGB(style->primary_color & 0xffffff) << 8;
          mov_text_color_set(s, color);
          alpha = 255 - ((uint32_t)style->primary_color >> 24);
+         mov_text_alpha_set(s, alpha);
+         mov_text_font_size_set(s, style->font_size);
+         mov_text_font_name_set(s, style->font_name);
+-    } else {
++    } else if (mov_text_style_start(s)) {
+         // End current style record, go back to defaults
+-        mov_text_style_start(s);
++        uint16_t start = s->style_attributes_temp.style_start;
++
++        s->style_attributes_temp = s->d;
++        s->style_attributes_temp.style_start = start;
+     }
+ }
+ 
+@@ -587,6 +604,9 @@ static void mov_text_cancel_overrides_cb(void *priv, const char *style_name)
+         style = s->ass_dialog_style;
+     else
+         style= ff_ass_style_get(s->ass_ctx, style_name);
++    // "\r" to a style the script does not have resets to the line's own
++    if (!style)
++        style = s->ass_dialog_style;
+ 
+     mov_text_ass_style_set(s, style);
+ }
 -- 
 2.43.0
 

@@ -11,19 +11,24 @@ read under its key and written back as the same atom.
 
 Integers were read from their first byte only, and egid, which holds text, was
 read as one. Read integers whole, and write them at the width iTunes uses,
-wider if the value needs it. purl and egid are read as UTF-8 under type 0 too.
+wider if the value needs it. Type 0 text in an ilst is read as UTF-8 where it is
+valid as such.
 
 (c)aut and (c)enc in an ilst are no longer read over the artist and the
 encoder. A freeform atom whose name is one of the new keys, or already holds
 another value, is named "----:com.apple.iTunes:name", so that it is written
 back as it was. Keep a track or disc total that has no number, and write disk
 six bytes long, as iTunes does.
+
+A freeform atom is kept when a number or track atom follows it under the same
+name in another case, and a "----:com.apple.iTunes:name" key that Matroska put
+in capitals is written back under com.apple.iTunes.
 ---
- libavformat/isom.h      |  10 ++++
- libavformat/isom_tags.c |  69 +++++++++++++++++++++++
- libavformat/mov.c       | 107 +++++++++++++++++++++++++++---------
- libavformat/movenc.c    | 119 ++++++++++++++++++++--------------------
- 4 files changed, 219 insertions(+), 86 deletions(-)
+ libavformat/isom.h      |  10 +++
+ libavformat/isom_tags.c |  69 +++++++++++++++++++
+ libavformat/mov.c       | 149 ++++++++++++++++++++++++++++++++--------
+ libavformat/movenc.c    | 132 +++++++++++++++++++----------------
+ 4 files changed, 272 insertions(+), 88 deletions(-)
 
 diff --git a/libavformat/isom.h b/libavformat/isom.h
 index c7264de..f92cab2 100644
@@ -124,7 +129,7 @@ index 1cd655b..19c6a98 100644
 +    { 0 },
 +};
 diff --git a/libavformat/mov.c b/libavformat/mov.c
-index fe91b7f..2ad060a 100644
+index fe91b7f..e5ee76b 100644
 --- a/libavformat/mov.c
 +++ b/libavformat/mov.c
 @@ -108,26 +108,21 @@ static int mov_metadata_track_or_disc_number(MOVContext *c, AVIOContext *pb,
@@ -164,10 +169,35 @@ index fe91b7f..2ad060a 100644
  
      return 0;
  }
-@@ -349,6 +344,22 @@ static int mov_metadata_hmmt(MOVContext *c, AVIOContext *pb, unsigned len)
+@@ -349,6 +344,47 @@ static int mov_metadata_hmmt(MOVContext *c, AVIOContext *pb, unsigned len)
      return 0;
  }
  
++/* Whether the next size bytes are valid UTF-8; the position is kept. */
++static int mov_peek_utf8(AVIOContext *pb, unsigned size)
++{
++    int64_t pos;
++    uint8_t *buf;
++    const uint8_t *p, *end;
++    int ret, valid = 1;
++
++    if ((ret = ffio_ensure_seekback(pb, size)) < 0)
++        return ret;
++    pos = avio_tell(pb);
++    if (!(buf = av_malloc(size + 1)))
++        return AVERROR(ENOMEM);
++    ret = avio_read(pb, buf, size);
++    for (p = buf, end = buf + FFMAX(ret, 0); valid && p < end;) {
++        int32_t code;
++        if (av_utf8_decode(&code, &p, end, 0) < 0)
++            valid = 0;
++    }
++    av_free(buf);
++    if (avio_seek(pb, pos, SEEK_SET) < 0)
++        return AVERROR_INVALIDDATA;
++    return valid;
++}
++
 +/* A freeform atom read earlier under a name differing from key only in case
 + * would be replaced by it: give it its long name, as mov_read_custom() would
 + * have done had it come later. */
@@ -187,7 +217,7 @@ index fe91b7f..2ad060a 100644
  static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
  {
      char tmp_key[AV_FOURCC_MAX_STRING_SIZE] = {0};
-@@ -375,22 +386,21 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -375,22 +411,21 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
          if (c->export_xmp) { key = "xmp"; raw = 1; } break;
      case MKTAG( 'a','A','R','T'): key = "album_artist";    break;
      case MKTAG( 'a','k','I','D'): key = "account_type";
@@ -214,7 +244,7 @@ index fe91b7f..2ad060a 100644
      case MKTAG( 'H','M','M','T'):
          return mov_metadata_hmmt(c, pb, atom.size);
      case MKTAG( 'k','e','y','w'): key = "keywords";  break;
-@@ -401,12 +411,12 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -401,12 +436,12 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      case MKTAG( 'm','o','d','l'): key = "model"; break;
      case MKTAG( 'n','a','m','e'): key = "name"; break;
      case MKTAG( 'p','c','s','t'): key = "podcast";
@@ -230,7 +260,7 @@ index fe91b7f..2ad060a 100644
      case MKTAG( 's','o','a','a'): key = "sort_album_artist"; break;
      case MKTAG( 's','o','a','l'): key = "sort_album";   break;
      case MKTAG( 's','o','a','r'): key = "sort_artist";  break;
-@@ -414,16 +424,16 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -414,16 +449,16 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      case MKTAG( 's','o','n','m'): key = "sort_name";    break;
      case MKTAG( 's','o','s','n'): key = "sort_show";    break;
      case MKTAG( 's','t','i','k'): key = "media_type";
@@ -250,7 +280,7 @@ index fe91b7f..2ad060a 100644
      case MKTAG(0xa9,'A','R','T'): key = "artist";    break;
      case MKTAG(0xa9,'P','R','D'): key = "producer";  break;
      case MKTAG(0xa9,'a','l','b'): key = "album";     break;
-@@ -460,6 +470,18 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -460,6 +495,18 @@ static int mov_read_udta_string(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      case MKTAG(0xa9,'w','r','t'): key = "composer";  break;
      case MKTAG(0xa9,'x','y','z'): key = "location";  break;
      }
@@ -269,22 +299,47 @@ index fe91b7f..2ad060a 100644
  retry:
      if (c->itunes_metadata && atom.size > 8) {
          int data_size = avio_rb32(pb);
-@@ -516,6 +538,14 @@ retry:
+@@ -516,6 +563,20 @@ retry:
      if (atom.size < 0 || str_size >= INT_MAX/2)
          return AVERROR_INVALIDDATA;
  
 +    /* A number stored as text is read as text. */
 +    if (parse == mov_metadata_integer && data_type == 1)
 +        parse = NULL;
-+    /* iTunes writes these two as type 0, and they are UTF-8. */
-+    if (c->itunes_metadata && data_type == 0 &&
-+        (atom.type == MKTAG('p','u','r','l') || atom.type == MKTAG('e','g','i','d')))
-+        data_type = 1;
++    /* An ilst has no MacRoman language code: type 0 text there is taken as
++     * UTF-8 if it is valid as such. */
++    if (c->itunes_metadata && data_type == 0 && !parse && atom.size >= 0 &&
++        str_size < INT_MAX/2) {
++        int utf8 = mov_peek_utf8(pb, str_size);
++        if (utf8 < 0)
++            return utf8;
++        if (utf8)
++            data_type = 1;
++    }
 +
      // Allocates enough space if data_type is a int32 or float32 number, otherwise
      // worst-case requirement for output string in case of utf8 coded input
      num = (data_type >= 21 && data_type <= 23);
-@@ -586,6 +616,13 @@ retry:
+@@ -524,9 +585,16 @@ retry:
+     if (!str)
+         return AVERROR(ENOMEM);
+ 
+-    if (parse)
++    if (parse) {
++        if (c->itunes_metadata) {
++            int ret = mov_keep_freeform_tag(metadata, key);
++            if (ret < 0) {
++                av_free(str);
++                return ret;
++            }
++        }
+         parse(c, pb, str_size, key);
+-    else {
++    } else {
+         if (!raw && (data_type == 3 || (data_type == 0 && (langcode < 0x400 || langcode == 0x7fff)))) { // MAC Encoded
+             mov_read_mac_string(c, pb, str_size, str, str_size_alloc);
+         } else if (data_type == 21) { // BE signed integer, variable size
+@@ -586,6 +654,13 @@ retry:
              str[str_size] = 0;
          }
          c->fc->event_flags |= AVFMT_EVENT_FLAG_METADATA_UPDATED;
@@ -298,7 +353,7 @@ index fe91b7f..2ad060a 100644
          av_dict_set(metadata, key, str, 0);
          if (*language && strcmp(language, "und")) {
              snprintf(key2, sizeof(key2), "%s-%s", key, language);
-@@ -5443,6 +5480,21 @@ static int mov_read_keys(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -5443,6 +5518,21 @@ static int mov_read_keys(MOVContext *c, AVIOContext *pb, MOVAtom atom)
      return 0;
  }
  
@@ -320,7 +375,7 @@ index fe91b7f..2ad060a 100644
  static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
  {
      int64_t end = av_sat_add64(avio_tell(pb), atom.size);
-@@ -5516,7 +5568,8 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
+@@ -5516,7 +5606,8 @@ static int mov_read_custom(MOVContext *c, AVIOContext *pb, MOVAtom atom)
               * type that is not text, cannot be written back at all. */
              int text = type == 1 && end - avio_tell(pb) <= 12;
  
@@ -331,7 +386,7 @@ index fe91b7f..2ad060a 100644
                  if (!full) {
                      ret = AVERROR(ENOMEM);
 diff --git a/libavformat/movenc.c b/libavformat/movenc.c
-index d15e1d3..119433e 100644
+index d15e1d3..2e287be 100644
 --- a/libavformat/movenc.c
 +++ b/libavformat/movenc.c
 @@ -4618,24 +4618,6 @@ static int mov_write_string_metadata(AVFormatContext *s, AVIOContext *pb,
@@ -359,7 +414,7 @@ index d15e1d3..119433e 100644
  /* 3GPP TS 26.244 */
  static int mov_write_loci_tag(AVFormatContext *s, AVIOContext *pb)
  {
-@@ -4695,46 +4677,47 @@ static int mov_write_trkn_tag(AVIOContext *pb, MOVMuxContext *mov,
+@@ -4695,46 +4677,49 @@ static int mov_write_trkn_tag(AVIOContext *pb, MOVMuxContext *mov,
                                         disc ? "disc" : "track",
                                         NULL, 0);
      int size = 0, track = t ? atoi(t->value) : 0;
@@ -419,7 +474,9 @@ index d15e1d3..119433e 100644
 -    if (end == t->value || *end || parsed > (len == 4 ? UINT32_MAX : UINT8_MAX))
 +    errno = 0;
 +    num = strtoull(t->value, &end, 10);
-+    if (end == t->value || *end || errno || strchr(t->value, '-'))
++    /* "tmpo" has always taken the number a value starts with ("120.5"). */
++    if (end == t->value || (*end && strcmp(tag, "tmpo")) || errno ||
++        strchr(t->value, '-'))
          return 0;
 -    num = parsed;
 +    while (len < 8 && num >> (8 * len))
@@ -428,7 +485,7 @@ index d15e1d3..119433e 100644
  
      avio_wb32(pb, size);
      ffio_wfourcc(pb, name);
-@@ -4742,12 +4725,32 @@ static int mov_write_int8_metadata(AVFormatContext *s, AVIOContext *pb,
+@@ -4742,12 +4727,32 @@ static int mov_write_int8_metadata(AVFormatContext *s, AVIOContext *pb,
      ffio_wfourcc(pb, "data");
      avio_wb32(pb, 0x15);
      avio_wb32(pb, 0);
@@ -463,7 +520,7 @@ index d15e1d3..119433e 100644
  static int mov_write_covr(AVIOContext *pb, AVFormatContext *s)
  {
      MOVMuxContext *mov = s->priv_data;
-@@ -4809,20 +4812,18 @@ static int mov_tag_not_freeform(AVFormatContext *s, const AVDictionaryEntry *t)
+@@ -4809,20 +4814,18 @@ static int mov_tag_not_freeform(AVFormatContext *s, const AVDictionaryEntry *t)
          "major_brand", "minor_version", "compatible_brands", "encoder",
          "creation_time", "timecode", "duration", "iTunSMPB", "cdec",
      };
@@ -493,7 +550,25 @@ index d15e1d3..119433e 100644
      /* A reverse-DNS name is a QuickTime "mdta" key, such as
       * com.apple.quicktime.location.ISO6709: the same applies. */
      return av_strstart(t->key, "com.", NULL) ||
-@@ -4903,16 +4904,16 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
+@@ -4860,6 +4863,17 @@ static void mov_write_freeform_tags(AVIOContext *pb, AVFormatContext *s)
+                 continue;
+             mean = own_mean;
+             name = colon + 1;
++            /* Matroska puts tag names in capitals. Restore the mean, and the
++             * name where it was one of the atom keys. */
++            if (!av_strcasecmp(mean, "com.apple.iTunes")) {
++                if (strcmp(mean, "com.apple.iTunes") &&
++                    !av_dict_get(s->metadata, name, NULL, 0)) {
++                    for (const MOVItunesAtom *a = ff_mov_itunes_atoms; a->tag; a++)
++                        if (!av_strcasecmp(name, a->key))
++                            name = a->key;
++                }
++                mean = "com.apple.iTunes";
++            }
+         } else if (av_strstart(t->key, "----", NULL)) {
+             continue;
+         }
+@@ -4903,16 +4917,16 @@ static int mov_write_ilst_tag(AVIOContext *pb, MOVMuxContext *mov,
      mov_write_string_metadata(s, pb, "tven",    "episode_id",1);
      mov_write_string_metadata(s, pb, "tvnn",    "network"  , 1);
      mov_write_string_metadata(s, pb, "keyw",    "keywords"  , 1);

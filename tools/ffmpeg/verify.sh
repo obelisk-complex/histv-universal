@@ -628,6 +628,14 @@ add_items() {
   ' "$1" "$2"
 }
 hex() { od -An -v -tx1 "$@" | tr -d ' \n'; }
+# freeform <name> <value>: a "----" item under com.apple.iTunes, UTF-8 text.
+freeform() { # <name> <value>
+  be32 $((8 + 28 + 12 + ${#1} + 16 + ${#2}))
+  printf -- '----'
+  be32 28; printf 'mean'; be32 0; printf 'com.apple.iTunes'
+  be32 $((12 + ${#1})); printf 'name'; be32 0; printf '%s' "$1"
+  be32 $((16 + ${#2})); printf 'data'; be32 1; be32 0; printf '%s' "$2"
+}
 
 # "key|fourcc|data type|payload|value read back"
 atom_cases() {
@@ -673,13 +681,6 @@ if run "mp4 to add atoms to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film i
     item "$fourcc" "$type" "$payload" >>items.bin
   done <cases.txt
   # Freeform atoms named like a key stay freeform, beside the atom or alone.
-  freeform() { # <name> <value>
-    be32 $((8 + 28 + 12 + ${#1} + 16 + ${#2}))
-    printf -- '----'
-    be32 28; printf 'mean'; be32 0; printf 'com.apple.iTunes'
-    be32 $((12 + ${#1})); printf 'name'; be32 0; printf '%s' "$1"
-    be32 $((16 + ${#2})); printf 'data'; be32 1; be32 0; printf '%s' "$2"
-  }
   freeform CONDUCTOR other >ff1.bin
   freeform isrc abc >ff2.bin
   freeform sort_name alone >ff3.bin
@@ -750,24 +751,36 @@ if run "mp4 with non-numeric rating" "$FF" $Q -i h264.mp4 -c copy -metadata rati
   if LC_ALL=C grep -aqE 'rtng|PG' pg.mp4; then bad "non-numeric rating written"; else ok; fi
 fi
 
-# Closed captions survive an AV1 encode. The source is one H.264 picture, five
-# times over, each behind an ATSC A/53 SEI holding two caption pairs.
-a53_sei() {
-  printf '\x00\x00\x00\x01\x06\x04\x11\xb5\x00\x31GA94\x03\x42\xff\xfc\x94\x2c\xfc\x94\x2c\xff\x80'
+# Closed captions survive an AV1 encode, each on its own frame. The source is
+# one H.264 picture, nine times over, each behind an ATSC A/53 SEI holding a
+# caption pair of its own.
+a53_sei() { # <n>: 1 to 9
+  printf '\x00\x00\x00\x01\x06\x04\x0e\xb5\x00\x31GA94\x03\x41\xff\xfc\x20'
+  printf "\\x2$1"
+  printf '\xff\x80'
 }
 # captioned <file>: the number of frames the decoder attaches captions to.
 captioned() {
   "$FP" -v error -select_streams v:0 -show_frames -show_entries frame_side_data=side_data_type "$1" 2>/dev/null |
     grep -c 'Closed Captions'
 }
+# cc_pairs <file>: the caption bytes of all frames, in display order.
+cc_pairs() {
+  "$FF" $Q -f lavfi -i "movie=$1[out0+subcc]" -map 0:s -c copy -f data - 2>/dev/null | hex
+}
 if run "one-picture raw h264" "$FF" $Q -f lavfi -i "$SRC_V" -frames:v 1 -c:v libx264 -preset ultrafast \
   -pix_fmt yuv420p -f h264 one.h264; then
-  for i in 1 2 3 4 5; do a53_sei; cat one.h264; done >captions.h264
-  if [ "$(captioned captions.h264)" = 5 ]; then ok; else bad "caption source not read"; fi
+  for i in 1 2 3 4 5 6 7 8 9; do a53_sei $i; cat one.h264; done >captions.h264
+  if [ "$(captioned captions.h264)" = 9 ]; then ok; else bad "caption source not read"; fi
   if run "libsvtav1 encode of captions" "$FF" $Q -i captions.h264 -c:v libsvtav1 -preset 12 -crf 40 captions.mkv; then
     n=$(captioned captions.mkv)
-    if [ "$n" = 5 ]; then ok; else bad "captions on $n of 5 AV1 frames"; fi
-    if hex captions.mkv | grep -q 'b5003147413934034200fc942cfc942cff'; then ok; else bad "AV1 caption bytes changed"; fi
+    if [ "$n" = 9 ]; then ok; else bad "captions on $n of 9 AV1 frames"; fi
+    want=$(cc_pairs captions.h264)
+    case $want in
+      *fc2021*fc2029*) ok ;;
+      *) bad "caption source pairs not extracted" ;;
+    esac
+    if [ "$(cc_pairs captions.mkv)" = "$want" ]; then ok; else bad "AV1 captions changed or reordered"; fi
   fi
   if run "libsvtav1 encode without captions" "$FF" $Q -i captions.h264 -c:v libsvtav1 -preset 12 -crf 40 \
     -a53cc 0 nocaptions.mkv; then
@@ -788,6 +801,78 @@ if run "coloured srt to mov_text" "$FF" $Q -i colour.srt -c:s mov_text colour.mp
     000000020001'02..'0000ffff 000200040001'02..'ffffffff; do
     if grep -q "$want" colour.hex; then ok; else bad "mov_text style record missing: $want"; fi
   done
+fi
+
+# A closed tag, or a reset, goes back to the style: never to size 0, and never
+# keeping what came before. Each file is one cue; "styl" counts its records.
+printf '%s\r\n' 1 '00:00:00,000 --> 00:00:00,200' '<font size="30">ab</font>cd <b>e</b>f' '' >size.srt
+ass_cue() { # <text>: a one-cue script in a plain style of size 16
+  printf '%s\n' '[Script Info]' 'ScriptType: v4.00+' '' '[V4+ Styles]' \
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding' \
+    'Style: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1' \
+    '' '[Events]' 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+  printf 'Dialogue: 0,0:00:00.00,0:00:00.20,Default,,0,0,0,,%s\n' "$1"
+}
+ass_cue '{\fs40}ab{\fs}cd {\b1}e{\b0}f' >fs.ass
+ass_cue '{\i1\c&H0000FF&}ab{\rNope}cd' >reset.ass
+# styles <label> <file> <record count> <record>...
+styles() {
+  label=$1 src=$2 count=$3
+  shift 3
+  run "$label to mov_text" "$FF" $Q -i "$src" -c:s mov_text styles.mp4 || return
+  hex styles.mp4 >styles.hex
+  if grep -q "7374796c000$count" styles.hex; then ok; else bad "$label: not $count style records"; fi
+  for want; do
+    if grep -q "$want" styles.hex; then ok; else bad "$label: style record missing: $want"; fi
+  done
+}
+styles "font size then plain" size.srt 2 00000002000100'1e'ffffffff 00050006000101'10'ffffffff
+styles "\\fs with no value" fs.ass 2 00000002000100'28'ffffffff 00050006000101'10'ffffffff
+styles "\\r to an unknown style" reset.ass 1 00000002000102'10'ff0000ff
+
+# A freeform atom named like a key is still com.apple.iTunes after a trip
+# through Matroska, which puts tag names in capitals.
+if run "mp4 to add freeform atoms to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film names.mp4; then
+  { freeform publisher Acme; freeform director Jane; freeform subtitle Sub; } >items.bin
+  add_items names.mp4 items.bin
+  if run "freeform atoms into mkv" "$FF" $Q -i names.mp4 -map 0 -c copy names.mkv &&
+    run "freeform atoms back into mp4" "$FF" $Q -i names.mkv -map 0 -c copy names2.mp4; then
+    hex names2.mp4 >out.hex
+    for f in "publisher Acme" "director Jane" "subtitle Sub"; do
+      freeform $f >ff.bin
+      if grep -qF "$(hex ff.bin)" out.hex; then ok; else bad "freeform atom changed by mkv: $f"; fi
+    done
+  fi
+fi
+
+# Type 0 text in an ilst is UTF-8 where it can be; MacRoman only where not.
+if run "mp4 to add type 0 titles to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film plain.mp4; then
+  { item '\xa9wrk' 0 'Caf\xc3\xa9'; item '\xa9mvn' 0 'Caf\x8e'; } >items.bin
+  add_items plain.mp4 items.bin
+  "$FP" -v error -show_entries format_tags -of default=nw=1 plain.mp4 2>/dev/null | tr -d '\r' >plain.txt
+  for want in work=Café movement_name=Café; do
+    if grep -qxF "TAG:$want" plain.txt; then ok; else bad "type 0 text not read: $want"; fi
+  done
+fi
+
+# A beats-per-minute value with a fraction keeps its whole number.
+if run "mp4 with fractional tmpo" "$FF" $Q -i h264.mp4 -c copy -metadata tmpo=120.5 bpm.mp4; then
+  if hex bpm.mp4 | grep -qF "$(item tmpo 21 '\x00\x78' | hex)"; then ok; else bad "tmpo=120.5 not written as 120"; fi
+fi
+
+# A freeform atom is not lost to a number or track atom read after it under a
+# name differing only in case.
+if run "mp4 to add rating atoms to" "$FF" $Q -i h264.mp4 -c copy -metadata title=Film rated.mp4; then
+  { freeform RATING PG-13; freeform TRACK x; item rtng 21 '\x04'
+    item trkn 0 '\x00\x00\x00\x01\x00\x02\x00\x00'; } >items.bin
+  add_items rated.mp4 items.bin
+  if run "remux of rating atoms" "$FF" $Q -i rated.mp4 -map 0 -c copy rated2.mp4; then
+    hex rated2.mp4 >out.hex
+    for f in "RATING PG-13" "TRACK x"; do
+      freeform $f >ff.bin
+      if grep -qF "$(hex ff.bin)" out.hex; then ok; else bad "freeform atom lost: $f"; fi
+    done
+  fi
 fi
 
 fi # HISTV_VERIFY_PINNED
