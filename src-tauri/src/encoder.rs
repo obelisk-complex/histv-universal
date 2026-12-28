@@ -4433,11 +4433,29 @@ async fn encode_single_file(
         // The size the encoder is handed: odd sides are padded to even.
         let (width, height) = ((width + 1) & !1, (height + 1) & !1);
         if !encoder_writes_size_on(&resolved.encoder_name, card.as_ref(), width, height).await {
-            sink.log(&format!(
-                "  {} cannot write {width}x{height} exactly - using libsvtav1",
-                resolved.encoder_name
-            ));
-            resolved.encoder_name = software_fallback("av1").to_string();
+            // `--fallback no`: a forced encoder is not swapped for another.
+            // A copy needs no encoder, so it goes ahead.
+            if resolved.encoder_name == settings.video_encoder && batch_control.software_refused() {
+                if !matches!(decision, EncodeDecision::Copy) {
+                    let msg = format!(
+                        "  ERROR: {item_file_name}: Not converted: {} cannot write \
+                         {width}x{height} exactly, and --fallback no does not allow a software \
+                         encoder",
+                        resolved.encoder_name
+                    );
+                    sink.log(&msg);
+                    write_log(log_writer, &msg);
+                    queue[idx].status = QueueItemStatus::Failed;
+                    sink.queue_item_updated(idx, "Failed");
+                    return EncodeFileResult::Failed;
+                }
+            } else {
+                sink.log(&format!(
+                    "  {} cannot write {width}x{height} exactly - using libsvtav1",
+                    resolved.encoder_name
+                ));
+                resolved.encoder_name = software_fallback("av1").to_string();
+            }
         }
     }
 
