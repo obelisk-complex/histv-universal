@@ -179,7 +179,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--dry-run` | | Show the plan without encoding anything. With `--repair-tags` or `--deep-repair`, list what would be repaired without writing |
 | `--repair-tags` | | Fix stale MKV stream statistics tags on the input files, then exit. No encoding. |
 | `--deep-repair` | | Like `--repair-tags` but scans every packet for exact byte and frame counts. Slower, more accurate. |
-| `--fallback <POLICY>` | `ask` | If GPU encoding fails: `ask`, `yes` (auto-retry with software), `no`. With a forced hardware encoder (`--encoder`), `no` also fails a file it cannot take, instead of using software: one below the card's minimum size, 10-bit on an 8-bit encoder, an AV1 size it cannot write exactly, or Dolby Vision that would go to libx265. |
+| `--fallback <POLICY>` | `ask` | If GPU encoding fails: `ask`, `yes` (auto-retry with software), `no`. With a forced hardware encoder (`--encoder`), `no` also fails a file it cannot take, instead of using another encoder: one below the card's minimum size, 10-bit on an 8-bit encoder, an AV1 size it cannot write exactly, or Dolby Vision that needs a different encoder. |
 | `--remote <POLICY>` | `auto` | Network files: `auto` (copy locally if needed), `always`, `never` |
 | `--local-tmp <DIR>` | system temp | Where to put local copies of network files |
 | `--disk-limit <PCT>` | `off` | Pause when disk usage hits this % (50-99). Turns on `--delete-source`. |
