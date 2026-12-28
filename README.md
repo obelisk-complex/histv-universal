@@ -1,10 +1,10 @@
 # Honey, I Shrunk The Vids
 
+A cross-platform batch video encoder that shrinks video files to a target bitrate. Set the bitrate, add files and press Start; settings for each file are chosen for you.
+
 [![Quillx](https://raw.githubusercontent.com/qainsights/quillx/main/badges/quillx-4.svg)](https://github.com/qainsights/quillx) Architecture, integration decisions, and review are mine. Claude generated the implementation under close direction. Output reviewed line by line (but that doesn't mean I caught everything).
 
 > **Branch status.** This is `3.0.0-dev`, the long-lived integration branch for HISTV 3.0. `main` stays on the stable 2.x line. 3.0 is promoted to `main` only as an official release, after extensive testing on Linux and at least some testing on Windows and macOS. Stable builds are on the [Releases page](https://github.com/obelisk-complex/histv-universal/releases); this branch is built from source (see "Building from source" under Download). The Doublet and Classic style switch has been checked in headless Chromium only; checks on the real WebKitGTK and WebView2 engines are part of the pre-3.0 testing.
-
-A cross-platform batch video encoder that shrinks video files to a target bitrate. Set the bitrate, add files and press Start; settings for each file are chosen for you.
 
 It comes as a desktop app and as a command-line tool for servers ([CLI-README.md](CLI-README.md), man page [`man/histv-cli.1`](man/histv-cli.1)), with the same encoding engine. The CLI works with Sonarr and Radarr as a Custom Script ([guide](Sonarr-Radarr-Integration.md)). Portable binaries are on the [Releases page](https://github.com/obelisk-complex/histv-universal/releases).
 
@@ -24,7 +24,7 @@ Each file is the desktop app with ffmpeg included, so there is nothing else to i
 | macOS, Apple Silicon | [`histv-macos-arm64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-arm64-full.dmg) |
 | macOS, Intel | [`histv-macos-x64-full.dmg`](https://github.com/obelisk-complex/histv-universal/releases/latest/download/histv-macos-x64-full.dmg) |
 
-Unzip on Windows, `chmod +x` the AppImage, or open the DMG and drag the app to Applications. The ffmpeg builds need macOS 11 or later, or Linux with glibc 2.35 or later. Command line builds and builds without ffmpeg are listed under [Download](#download).
+Unzip on Windows, `chmod +x` the AppImage, or open the DMG and drag the app to Applications. The ffmpeg builds need macOS 11 or later, or Linux with glibc 2.35 or later. Command-line builds and builds without ffmpeg are listed under [Download](#download).
 
 ---
 
