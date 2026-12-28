@@ -222,6 +222,20 @@ case "$last" in *.mkv|*.mp4|*.hevc) printf encoded > "$last" ;; esac
             ("h264_nvenc", 8, NVENC, true),
             ("av1_nvenc", 8, &["av1_nvenc", "hevc_nvenc"], true),
             ("hevc_nvenc", 8, NVENC, false),
+            ("hevc_nvenc", 5, NVENC, false),
+            ("av1_nvenc", 10, &["av1_nvenc"], true),
+        ],
+    )
+    .await;
+
+    // Without an MP4Box that packages Dolby Vision there is no route to
+    // replace the encoder, so it is kept.
+    mp4box(&bin, "1.0");
+    check(
+        &root.join("no-mp4box"),
+        &[
+            ("hevc_nvenc", 5, NVENC, false),
+            ("av1_nvenc", 10, &["av1_nvenc"], false),
         ],
     )
     .await;
