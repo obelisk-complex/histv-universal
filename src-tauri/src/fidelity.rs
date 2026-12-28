@@ -42,7 +42,7 @@ fn has_alpha_plane(pix_fmt: &str) -> bool {
 
 /// ffprobe reads only the headers and the first pictures for these; one that
 /// takes longer is stuck.
-const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// An `Err` says nothing about the file: it must never read as "has none".
 async fn probe(path: &Path, args: &[&str]) -> Result<String, String> {
@@ -125,6 +125,18 @@ async fn see_through(
     })
     .await?;
     Ok(found)
+}
+
+/// Whether the source is transparent somewhere. False when it cannot be read.
+pub(crate) async fn transparency_source(
+    source: &Path,
+    pix_fmt: &str,
+    control: &dyn BatchControl,
+) -> bool {
+    let webm = probe(source, &["-show_entries", "stream_tags=alpha_mode"]).await;
+    webm.is_ok_and(|p| p.contains("alpha_mode=1"))
+        || (has_alpha_plane(pix_fmt)
+            && matches!(see_through(source, pix_fmt, true, control).await, Ok(true)))
 }
 
 /// Why the output may not stand for a source with transparency.
@@ -253,6 +265,14 @@ pub struct Questions {
     pub interlaced_files: usize,
     /// "HEVC", "AV1" or "HEVC or AV1".
     pub interlaced_codec: String,
+    /// Files whose original is at stake and would lose something.
+    pub losses: Vec<FileLosses>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FileLosses {
+    pub name: String,
+    pub losses: Vec<&'static str>,
 }
 
 pub async fn questions(
@@ -262,6 +282,18 @@ pub async fn questions(
 ) -> Questions {
     let mut found = Questions::default();
     let mut codecs = std::collections::BTreeSet::new();
+    for item in queue {
+        let pending = matches!(item.status, crate::queue::QueueItemStatus::Pending);
+        if pending && crate::losses::originals_at_stake(settings) {
+            let lost = crate::losses::predict(item, settings, encoders).await;
+            if !lost.is_empty() {
+                found.losses.push(FileLosses {
+                    name: item.file_name.clone(),
+                    losses: lost.iter().map(|l| l.name()).collect(),
+                });
+            }
+        }
+    }
     for item in queue {
         let probe = &item.probe;
         if !matches!(item.status, crate::queue::QueueItemStatus::Pending)

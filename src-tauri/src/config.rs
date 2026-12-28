@@ -56,6 +56,8 @@ pub struct AppConfig {
     /// "ask", "h264", "keep-codec" or "skip".
     #[serde(default = "ask")]
     pub interlaced: String,
+    #[serde(default = "ask")]
+    pub data_loss: String,
 }
 
 fn ask() -> String {
@@ -98,6 +100,7 @@ impl Default for AppConfig {
             gpu_device: String::new(),
             full_colour: ask(),
             interlaced: ask(),
+            data_loss: ask(),
         }
     }
 }

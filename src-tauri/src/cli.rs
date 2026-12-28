@@ -199,6 +199,13 @@ pub struct CliArgs {
           value_parser = ["h264", "keep-codec", "skip"])]
     pub interlaced: String,
 
+    /// Replacing or deleting an original that would lose extra data, such as
+    /// subtitle styling or track names. "keep" writes a new file and keeps the
+    /// original; "convert" goes ahead; "skip" leaves the file alone.
+    #[arg(long = "data-loss", default_value = "keep", value_name = "CHOICE",
+          value_parser = ["convert", "keep", "skip"])]
+    pub data_loss: String,
+
     /// HW encoder failure policy
     #[arg(long = "fallback", default_value = "ask", value_name = "POLICY")]
     pub fallback: FallbackPolicy,
@@ -433,6 +440,8 @@ pub struct JobFile {
     pub full_colour: Option<String>,
     #[serde(default)]
     pub interlaced: Option<String>,
+    #[serde(default)]
+    pub data_loss: Option<String>,
 }
 
 /// Load a job file from disk.
@@ -443,6 +452,7 @@ pub fn load_job_file(path: &std::path::Path) -> Result<JobFile, String> {
         .map_err(|e| format!("Invalid job file '{}': {e}", path.display()))?;
     for (key, value, allowed) in [
         ("fullColour", &job.full_colour, &["preserve", "fast"][..]),
+        ("dataLoss", &job.data_loss, &["convert", "keep", "skip"][..]),
         (
             "interlaced",
             &job.interlaced,
@@ -507,6 +517,7 @@ pub fn export_job_file(args: &CliArgs, path: &std::path::Path) -> Result<(), Str
         preserve_av1: Some(args.preserve_av1),
         full_colour: Some(args.full_colour.clone()),
         interlaced: Some(args.interlaced.clone()),
+        data_loss: Some(args.data_loss.clone()),
     };
 
     let json = serde_json::to_string_pretty(&job)

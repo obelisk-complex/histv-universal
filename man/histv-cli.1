@@ -228,6 +228,16 @@ smaller file, but moving edges can show comb-shaped lines.
 the file is not converted.
 .SS Audio
 .TP
+.BR \-\-data\-loss " \fIchoice\fR"
+With replace or delete source, what to do with a file that would lose extra
+data such as subtitle styling or track names.
+.B keep
+(default) writes a new file and keeps the original,
+.B convert
+goes ahead and loses it,
+.B skip
+leaves the file alone.
+.TP
 .BR \-a ", " \-\-audio " \fIcodec\fR"
 .BR auto " (default), " copy ", " ac3 ", " eac3 " or " aac .
 With
@@ -448,6 +458,7 @@ diskLimit, diskResume	string	\-\-disk\-limit, \-\-disk\-resume
 saveLog	boolean	\-\-save\-log
 threads	number	\-\-threads
 fullColour, interlaced	string	\-\-full\-colour, \-\-interlaced
+dataLoss	string	\-\-data\-loss
 lowPriority	boolean	\-\-low\-priority
 precisionMode	boolean	\-\-precision
 compat	boolean	\-\-compat

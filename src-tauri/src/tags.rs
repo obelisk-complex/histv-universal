@@ -501,6 +501,34 @@ pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
     Ok(())
 }
 
+impl Tags {
+    /// What is still asked of an output once `accepted` is given up.
+    pub(crate) fn accepting(&self, accepted: &crate::losses::Losses) -> Tags {
+        use crate::losses::Loss;
+        let mut tags = self.clone();
+        if accepted.contains(&Loss::PictureSubtitles) {
+            tags.tracks
+                .retain(|t| !crate::completeness::BITMAP_SUBTITLES.contains(&t.codec.as_str()));
+        }
+        if accepted.contains(&Loss::ForcedMarks) {
+            for track in &mut tags.tracks {
+                track.flags.retain(|f| *f != "forced");
+            }
+        }
+        if accepted.contains(&Loss::Tags) {
+            tags.file.clear();
+            for track in &mut tags.tracks {
+                track.title.clear();
+                track.handler.clear();
+                track.language.clear();
+                track.flags.clear();
+                track.custom.clear();
+            }
+        }
+        tags
+    }
+}
+
 /// Arguments that keep, in what ffmpeg writes from a file with `tags`, what it
 /// would otherwise drop. They go ahead of the output's name.
 pub fn carry_args(tags: &Tags, to_mp4: bool) -> Vec<String> {

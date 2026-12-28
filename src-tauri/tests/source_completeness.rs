@@ -181,6 +181,7 @@ fn settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
+        data_loss: "ask".into(),
         local_tmp: None,
         video_encoder: "libx264".to_string(),
         codec_family: "h264".to_string(),

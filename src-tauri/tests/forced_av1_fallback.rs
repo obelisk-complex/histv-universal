@@ -144,6 +144,7 @@ case "$w" in [0-9]*) printf '{"frames":[{"width":%s,"height":%s}],"streams":[{}]
             force_local: false,
             full_colour: String::new(),
             interlaced: String::new(),
+            data_loss: "ask".into(),
             local_tmp: None,
             video_encoder: "av1_nvenc".into(),
             codec_family: "av1".into(),

@@ -816,3 +816,31 @@ describe('choiceDialogs', () => {
     assert.deepEqual(choiceDialogs({ colourFiles: 0, interlacedFiles: 0 }, saved), []);
   });
 });
+
+describe('choiceDialogs for files that would lose data', () => {
+  const saved = { fullColour: 'ask', interlaced: 'ask', dataLoss: 'ask' };
+  const file = (name, ...losses) => ({ name, losses });
+
+  it('names each file and what it loses', () => {
+    const found = { losses: [file('a.mkv', 'subtitle styling'), file('b.mkv', 'Dolby Vision', 'HDR10+')] };
+    const [dialog] = choiceDialogs(found, saved);
+    assert.deepEqual(dialog, {
+      key: 'dataLoss',
+      title: '2 files will lose data',
+      body: 'a.mkv: subtitle styling\nb.mkv: Dolby Vision, HDR10+',
+      options: [
+        { value: 'convert', label: 'Convert anyway',
+          why: 'Listed data is lost. Your setting for originals applies.' },
+        { value: 'keep', label: 'Keep originals',
+          why: 'Converts to new files. Originals stay.' },
+        { value: 'skip', label: 'Skip these files' },
+      ],
+    });
+  });
+
+  it('says one file in the singular, and nothing once a choice is saved', () => {
+    const found = { losses: [file('a.mkv', 'transparency')] };
+    assert.equal(choiceDialogs(found, saved)[0].title, '1 file will lose data');
+    assert.deepEqual(choiceDialogs(found, { ...saved, dataLoss: 'keep' }), []);
+  });
+});

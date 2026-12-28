@@ -124,6 +124,7 @@ fn reencode(source: &Path, name: &str, filter: &str) -> PathBuf {
 
 async fn checked(source: &Path, output: &Path) -> Result<(), String> {
     let check = Check {
+        accepted: Default::default(),
         source,
         output,
         threads: 0,
@@ -302,6 +303,7 @@ async fn replace_file(
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
+        data_loss: "ask".into(),
         local_tmp: None,
         video_encoder: encoder.into(),
         codec_family: "auto".into(),

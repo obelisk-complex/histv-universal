@@ -216,6 +216,7 @@ impl EventSink for CapturingSink {
 /// Default `BatchSettings` suitable for most unit tests.
 pub fn default_settings() -> BatchSettings {
     BatchSettings {
+        data_loss: "ask".into(),
         output_folder: "output".to_string(),
         output_mode: "folder".to_string(),
         threshold: 4.0,

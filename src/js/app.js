@@ -95,6 +95,7 @@
     const chkPreserveAv1  = $('#chk-preserve-av1');
     const selFullColour   = $('#sel-full-colour');
     const selInterlaced   = $('#sel-interlaced');
+    const selDataLoss     = $('#sel-data-loss');
     const chkCompat       = $('#chk-compat');
     const progressBarContainer = $('#progress-bar-container');
     const batchProgressBarContainer = $('#batch-progress-bar-container');
@@ -223,6 +224,7 @@
         chkCompat.checked = cfg.compatibilityMode || false;
         selFullColour.value = cfg.fullColour || 'ask';
         selInterlaced.value = cfg.interlaced || 'ask';
+        selDataLoss.value = cfg.dataLoss || 'ask';
         // Enforce mutual exclusion on load (compat wins if both are saved)
         if (chkCompat.checked) {
           chkPreserveAv1.checked = false;
@@ -293,6 +295,7 @@
               preserveAv1: chkPreserveAv1.checked,
               fullColour: selFullColour.value,
               interlaced: selInterlaced.value,
+              dataLoss: selDataLoss.value,
               threads: parseInt(numThreads.value, 10) || 0,
               lowPriority: chkLowPriority.checked,
               gpuDevice,
@@ -797,7 +800,7 @@
       return onWhite >= onBlack ? '#ffffff' : '#000000';
     }
 
-    for (const el of [selFullColour, selInterlaced]) {
+    for (const el of [selFullColour, selInterlaced, selDataLoss]) {
       el.addEventListener('change', scheduleConfigSave);
     }
 
@@ -2886,6 +2889,21 @@
           ],
         });
       }
+      const lossy = found.losses || [];
+      if (lossy.length > 0 && saved.dataLoss === 'ask') {
+        dialogs.push({
+          key: 'dataLoss',
+          title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
+          body: lossy.map(f => `${f.name}: ${f.losses.join(', ')}`).join('\n'),
+          options: [
+            { value: 'convert', label: 'Convert anyway',
+              why: 'Listed data is lost. Your setting for originals applies.' },
+            { value: 'keep', label: 'Keep originals',
+              why: 'Converts to new files. Originals stay.' },
+            { value: 'skip', label: 'Skip these files' },
+          ],
+        });
+      }
       return dialogs;
     }
 
@@ -2937,13 +2955,18 @@
         console.error('Encode questions error:', e);
         return true;
       }
-      const saved = { fullColour: selFullColour.value, interlaced: selInterlaced.value };
+      const selects = { fullColour: selFullColour, interlaced: selInterlaced, dataLoss: selDataLoss };
+      const saved = {
+        fullColour: selFullColour.value,
+        interlaced: selInterlaced.value,
+        dataLoss: selDataLoss.value,
+      };
       for (const dialog of choiceDialogs(found || {}, saved)) {
         const answer = await showChoiceDialog(dialog);
         if (!answer) return false;
         batchChoices[dialog.key] = answer.value;
         if (answer.remember) {
-          (dialog.key === 'fullColour' ? selFullColour : selInterlaced).value = answer.value;
+          selects[dialog.key].value = answer.value;
           scheduleConfigSave();
         }
       }
@@ -2976,6 +2999,7 @@
         forceLocal: chkForceLocal.checked,
         fullColour: batchChoices.fullColour || selFullColour.value,
         interlaced: batchChoices.interlaced || selInterlaced.value,
+        dataLoss: batchChoices.dataLoss || selDataLoss.value,
       };
     }
 

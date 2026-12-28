@@ -192,6 +192,21 @@ function choiceDialogs(found, saved) {
       ],
     });
   }
+  const lossy = found.losses || [];
+  if (lossy.length > 0 && saved.dataLoss === 'ask') {
+    dialogs.push({
+      key: 'dataLoss',
+      title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
+      body: lossy.map(f => `${f.name}: ${f.losses.join(', ')}`).join('\n'),
+      options: [
+        { value: 'convert', label: 'Convert anyway',
+          why: 'Listed data is lost. Your setting for originals applies.' },
+        { value: 'keep', label: 'Keep originals',
+          why: 'Converts to new files. Originals stay.' },
+        { value: 'skip', label: 'Skip these files' },
+      ],
+    });
+  }
   return dialogs;
 }
 

@@ -677,6 +677,15 @@ describe('Choosing what a conversion keeps', () => {
     assert.equal(app.$('#sel-full-colour').value, 'ask');
   });
 
+  it('asks about files that would lose data and sends the answer', async () => {
+    const { app, choose } = asking({ losses: [{ name: 'a.mkv', losses: ['transparency'] }] });
+    app.$('#sel-data-loss').value = 'ask';
+    await app.click('#btn-start');
+    assert.equal(app.$('#choice-body').textContent, 'a.mkv: transparency');
+    await choose(1);
+    assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
+  });
+
   it('remembers the choice when told not to show it again', async () => {
     const { app, choose } = asking();
     await app.click('#btn-start');
