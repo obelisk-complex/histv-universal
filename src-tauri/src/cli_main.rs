@@ -457,9 +457,11 @@ fn compute_decisions(
                 &rc,
                 args.peak_multiplier,
             );
-            if args.compat
-                && !histv_lib::probe::is_compat_video(std::path::Path::new(&item.full_path))
-            {
+            // As in a real run, a tonemap or compatibility mode cannot copy.
+            let tonemaps = item.probe.is_hdr && (args.no_hdr || args.compat);
+            let not_compat = args.compat
+                && !histv_lib::probe::is_compat_video(std::path::Path::new(&item.full_path));
+            if tonemaps || not_compat {
                 encoder::encode_instead_of_copy(decision, &rc)
             } else {
                 decision
@@ -1551,6 +1553,15 @@ mod tests {
             item.probe.dovi_profile = Some(profile);
             assert_eq!(hdr_type_label(&item), expected);
         }
+    }
+
+    /// A tonemap cannot be applied to a copy, so the plan must not say Copy.
+    #[test]
+    fn dry_run_re_encodes_hdr_to_sdr() {
+        let args = cli::CliArgs::parse_from(["histv-cli", "--dry-run", "--no-hdr", "a.mkv"]);
+        let item = make_hdr_item("a.mkv", "hevc", 1.0, 60.0);
+        let decisions = compute_decisions(&[&item], &args, &[]);
+        assert!(!matches!(decisions[0], EncodeDecision::Copy));
     }
 
     #[test]

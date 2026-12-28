@@ -659,3 +659,22 @@ fn cancel_stops_a_running_dynamic_metadata_tool() {
         assert!(!running, "{name}: the tool outlived the cancel");
     }
 }
+
+/// An output whose Dolby Vision record cannot be looked for may still carry it.
+#[test]
+fn replace_keeps_the_source_when_the_dolby_vision_record_cannot_be_removed() {
+    let mut j = job("STUBSRC-dvrec", Meta::Dovi, "replace", "libx264");
+    j.settings.data_loss = "convert".into();
+    j.settings.output_container = "mkv".into();
+    // SDR output, so the record is one to drop.
+    j.settings.pix_fmt = "yuv420p".into();
+    assert_eq!(j.run(false), (0, 1), "{:#?}", j.sink.logs.lock().unwrap());
+    j.assert_source_intact();
+    assert_eq!(j.item.status, QueueItemStatus::Failed);
+    let left: Vec<PathBuf> = std::fs::read_dir(j.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_file())
+        .collect();
+    assert_eq!(left, vec![j.source.clone()]);
+}

@@ -4091,9 +4091,13 @@ async fn encode_single_file(
     // returns, the guard still removes the file if the app closes.
     if drops_dovi && ext == "mkv" {
         if let Err(e) = crate::mkv_tags::drop_dovi_record(&temp_output_file) {
-            sink.log(&format!(
-                "  WARNING: Could not remove the Dolby Vision record: {e}"
-            ));
+            let msg = format!("  ERROR: Could not remove the Dolby Vision record: {e}");
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            let _ = std::fs::remove_file(&temp_output_file);
+            queue[idx].status = QueueItemStatus::Failed;
+            sink.queue_item_updated(idx, "Failed");
+            return EncodeFileResult::Failed;
         }
     }
 
