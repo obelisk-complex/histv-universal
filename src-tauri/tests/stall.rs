@@ -9,6 +9,9 @@ use histv_lib::queue::{add_paths_to_queue, QueueItem, QueueItemStatus};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// Replace mode asks ffprobe about the source, so it has to be a video.
+const SOURCE: &[u8] = include_bytes!("fixtures/intra_only.h265");
+
 /// An ffmpeg has been started.
 static SPAWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -139,7 +142,7 @@ async fn a_stuck_encode_is_killed_and_the_original_is_kept() {
     std::env::set_var("HISTV_STALL_SECS", "2");
 
     let source = media.join("a.mkv");
-    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&source, SOURCE).unwrap();
     let mut queue = Vec::new();
     add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
     queue[0].probe.video_codec = "h264".into();
@@ -159,7 +162,7 @@ async fn a_stuck_encode_is_killed_and_the_original_is_kept() {
     assert!(started.elapsed().as_secs() < 30, "{log}");
     assert_eq!(queue[0].status, QueueItemStatus::Failed, "{log}");
     assert!(log.contains("made no progress"), "{log}");
-    assert_eq!(std::fs::read(&source).unwrap(), b"source", "{log}");
+    assert_eq!(std::fs::read(&source).unwrap(), SOURCE, "{log}");
 
     // An encode that is paused for longer than the limit is left to finish.
     std::fs::write(
@@ -218,7 +221,7 @@ async fn busy_encode() {
     std::env::set_var("HISTV_STALL_SECS", "2");
 
     let source = media.join("a.mkv");
-    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&source, SOURCE).unwrap();
     let mut queue = Vec::new();
     add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
     queue[0].probe.video_codec = "h264".into();
