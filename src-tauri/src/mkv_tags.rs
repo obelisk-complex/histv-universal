@@ -440,7 +440,11 @@ pub fn dovi_record(path: &Path) -> Option<(u8, u8)> {
 /// the source's record all the same.
 pub fn drop_dovi_record(path: &Path) -> std::io::Result<()> {
     let mut file = std::fs::File::options().read(true).write(true).open(path)?;
-    for (start, end) in dovi_record_spans(&mut file).unwrap_or_default() {
+    let spans = dovi_record_spans(&mut file).ok_or_else(|| {
+        let why = "the track list cannot be read";
+        std::io::Error::new(std::io::ErrorKind::InvalidData, why)
+    })?;
+    for (start, end) in spans {
         // A Void element of the same length: its id, then a size as wide as
         // the length leaves room for.
         let width = (end - start - 1).min(8);
@@ -465,7 +469,9 @@ fn dovi_record_spans(file: &mut std::fs::File) -> Option<Vec<(u64, u64)>> {
     let tracks = find_child(file, ID_TRACKS, len).ok()??;
     let tracks_end = file.stream_position().ok()?.checked_add(tracks.data_size)?;
     let mut spans = Vec::new();
+    let mut entries = 0;
     while let Some(entry) = find_child(file, ID_TRACK_ENTRY, tracks_end).ok()? {
+        entries += 1;
         let entry_end = file.stream_position().ok()?.checked_add(entry.data_size)?;
         while file.stream_position().ok()? < entry_end {
             let start = file.stream_position().ok()?;
@@ -474,7 +480,10 @@ fn dovi_record_spans(file: &mut std::fs::File) -> Option<Vec<(u64, u64)>> {
             let end = data.checked_add(child.data_size)?;
             if child.id == ID_BLOCK_ADDITION_MAPPING {
                 let kind = find_child(file, ID_BLOCK_ADD_ID_TYPE, end).ok()?;
-                let kind = kind.and_then(|k| read_uint(file, k.data_size).ok());
+                let kind = match kind {
+                    Some(k) => Some(read_uint(file, k.data_size).ok()?),
+                    None => None,
+                };
                 if matches!(kind, Some(0x6476_6343 | 0x6476_7643)) {
                     spans.push((start, end));
                 }
@@ -482,7 +491,8 @@ fn dovi_record_spans(file: &mut std::fs::File) -> Option<Vec<(u64, u64)>> {
             file.seek(SeekFrom::Start(end)).ok()?;
         }
     }
-    Some(spans)
+    // A walk that stops short may have missed a record.
+    (entries > 0 && file.stream_position().ok()? == tracks_end).then_some(spans)
 }
 
 /// The record among a track entry's block addition mappings.
@@ -1290,5 +1300,13 @@ mod dovi_record_tests {
         }
         std::fs::write(&path, b"not a Matroska file").unwrap();
         assert_eq!(dovi_record(&path), None);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_looked_for_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mkv");
+        std::fs::write(&path, b"not Matroska").unwrap();
+        assert!(drop_dovi_record(&path).is_err());
     }
 }
