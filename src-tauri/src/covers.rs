@@ -155,7 +155,10 @@ pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> 
     args.extend(["-c", "copy"].map(OsString::from));
     args.append(&mut settings);
     if !mkv {
-        let tags = crate::tags::read(output).await?;
+        let mut tags = crate::tags::read(output).await?;
+        // The output has no cover until this pass writes it, and
+        // "use_metadata_tags" would write none.
+        tags.cover = true;
         args.extend(
             crate::tags::carry_args(&tags, true)
                 .into_iter()
