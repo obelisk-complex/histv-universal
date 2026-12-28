@@ -99,6 +99,12 @@
   </content_rating>
 
   <releases>
+    <release version="2.6.3" date="2026-12-27">
+      <url>https://github.com/obelisk-complex/histv-universal/releases/tag/v2.6.3</url>
+      <description>
+        <p>Finds graphics card encoders that the old detection test missed, and fixes the MP4Box download on Windows and macOS.</p>
+      </description>
+    </release>
     <release version="2.6.2" date="2026-12-26">
       <description>
         <p>Replace mode now asks before it removes originals, listing the files. Cancel starts nothing. "Don't ask again" stops the question.</p>
