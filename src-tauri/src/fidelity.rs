@@ -2,7 +2,6 @@
 //! transparency and 3D or spherical layout.
 
 use std::path::Path;
-use std::process::Stdio;
 
 use crate::encoder::BatchSettings;
 use crate::events::BatchControl;
