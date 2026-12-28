@@ -1,8 +1,8 @@
 # Honey, I Shrunk The Vids
 
-A cross-platform batch video encoder that shrinks video files to a target bitrate. Set the bitrate, add files and press Start; settings for each file are chosen for you.
-
 [![Quillx](https://raw.githubusercontent.com/qainsights/quillx/main/badges/quillx-4.svg)](https://github.com/qainsights/quillx) Architecture, integration decisions, and review are mine. Claude generated the implementation under close direction. Output reviewed line by line (but that doesn't mean I caught everything).
+
+A cross-platform batch video encoder that shrinks video files to a target bitrate. Set the bitrate, add files and press Start; settings for each file are chosen for you.
 
 > **Branch status.** This is `3.0.0-dev`, the long-lived integration branch for HISTV 3.0. `main` stays on the stable 2.x line. 3.0 is promoted to `main` only as an official release, after extensive testing on Linux and at least some testing on Windows and macOS. Stable builds are on the [Releases page](https://github.com/obelisk-complex/histv-universal/releases); this branch is built from source (see "Building from source" under Download). The Doublet and Classic style switch has been checked in headless Chromium only; checks on the real WebKitGTK and WebView2 engines are part of the pre-3.0 testing.
 
