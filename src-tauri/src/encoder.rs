@@ -2595,6 +2595,14 @@ async fn encode_single_file(
         .unwrap_or_default();
     let mut resolved =
         resolve_file_settings(&item_video_codec, &source_ext, settings, detected_encoders);
+    // `--fallback no`: a forced encoder is not swapped for another. Why it
+    // cannot take this file is kept, and stops it if it has to be encoded.
+    let stays =
+        |encoder: &str| encoder == settings.video_encoder && batch_control.software_refused();
+    let mut unable = None;
+    let forced_hardware = settings.video_encoder != "auto"
+        && !settings.video_encoder.starts_with("lib")
+        && batch_control.software_refused();
     // DV Tier 1 requires HEVC output — the RPU inject pipeline only works with
     // HEVC bitstreams. If the source has an H.264 base layer (DV Profile 8
     // with HDR10 compat), force the codec family to HEVC and re-resolve the
@@ -2628,23 +2636,28 @@ async fn encode_single_file(
             );
         } else {
             let sw = software_fallback("hevc").to_string();
-            sink.log(&format!(
-                "  Dolby Vision: VAAPI 10-bit encoding unreliable - falling back to {} (set HISTV_ALLOW_VAAPI_DV=1 to test VAAPI DV)",
-                sw,
-            ));
+            if !forced_hardware {
+                sink.log(&format!(
+                    "  Dolby Vision: VAAPI 10-bit encoding unreliable - falling back to {} (set HISTV_ALLOW_VAAPI_DV=1 to test VAAPI DV)",
+                    sw,
+                ));
+            }
             resolved.encoder_name = sw;
         }
+    }
+    if forced_hardware && resolved.encoder_name.starts_with("lib") && is_dovi_tier1 {
+        let name = &settings.video_encoder;
+        unable = Some(if is_vaapi_encoder(name) {
+            format!("VAAPI 10-bit encoding is unreliable for Dolby Vision, so {name} is not used")
+        } else {
+            format!("{name} cannot encode Dolby Vision here")
+        });
     }
     let item_pix_fmt = queue[idx].probe.pix_fmt.clone();
     // More than 8 bits per sample is kept, except in compatibility mode.
     let keeps_depth = !settings.compatibility_mode
         && !is_image_source
         && crate::probe::is_high_bit_depth(&item_pix_fmt);
-    // `--fallback no`: a forced encoder is not swapped for another. Why it
-    // cannot take this file is kept, and stops it if it has to be encoded.
-    let stays =
-        |encoder: &str| encoder == settings.video_encoder && batch_control.software_refused();
-    let mut unable = None;
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
         if stays(&resolved.encoder_name) {
             unable = Some(format!(
