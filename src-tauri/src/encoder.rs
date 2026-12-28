@@ -4444,6 +4444,11 @@ async fn encode_single_file(
     } else {
         match crate::fidelity::fields(std::path::Path::new(&item_full_path)).await {
             Ok(fields) => fields,
+            // The original stays whatever happens, so encode and say so.
+            Err(why) if settings.output_mode != "replace" && !settings.delete_source => {
+                sink.log(&format!("  WARNING: {why}. Treated as progressive"));
+                None
+            }
             Err(why) => {
                 refuse_copy(idx, queue, &why, log_writer, write_log, sink);
                 return EncodeFileResult::Failed;

@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
+/// Replace mode asks ffprobe about the source, so it has to be a video.
+const SOURCE: &[u8] = include_bytes!("fixtures/intra_only.h265");
+
 struct Sink;
 
 impl EventSink for Sink {
@@ -100,7 +103,7 @@ exec sleep 60
     histv_lib::ffmpeg::init(Some(&bin), None, &Sink);
 
     let source = media.join("STUBSRC.mkv");
-    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&source, SOURCE).unwrap();
     let mut queue = Vec::new();
     add_paths_to_queue(&mut queue, &[source.to_string_lossy().into_owned()]);
     queue[0].probe.video_codec = "h264".into();

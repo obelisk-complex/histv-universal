@@ -78,6 +78,7 @@ exit 1
             r#"#!/bin/sh
 case "$*" in
   *frame=width,height*STUBSRC*) echo '{{"frames":[{{"width":2,"height":2}}]}}' ;;
+  *stream=field_order*STUBSRC*|*stream_tags=alpha_mode*STUBSRC*|*stream_side_data=side_data_type*STUBSRC*) exit 0 ;;
   *format=format_name,duration*STUBSRC*)
     echo 'stream|index=0|codec_type=video'
     echo 'packet|stream_index=0|pts_time=0|duration_time=1'
