@@ -406,6 +406,13 @@ pub async fn inject_and_package(
 
     hevc_utils::check_remux(encoded_path, final_mp4_path).await?;
 
+    // Where this fails, the completeness check names what is missing.
+    if let Err(e) = restore_metadata(final_mp4_path, encoded_path, &kept).await {
+        sink.log(&format!(
+            "  DV: could not put back the tags and chapters: {e}"
+        ));
+    }
+
     sink.log(&format!(
         "  DV: Packaged as {} (profile {})",
         final_mp4_path.display(),
@@ -418,6 +425,56 @@ pub async fn inject_and_package(
         order_unverified,
         message: format!("Dolby Vision preserved ({})", dv_profile_str),
     })
+}
+
+/// MP4Box writes few tags and no chapters. A stream copy puts back what the
+/// encode holds: the video from the package, everything else and
+/// its metadata from the encode.
+async fn restore_metadata(
+    packaged: &Path,
+    encoded: &Path,
+    kept: &crate::tags::Tags,
+) -> Result<(), String> {
+    let restored = crate::output_install::scratch_path(packaged, "mp4");
+    let mut cmd = ffbin::ffmpeg_command();
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(packaged)
+        .arg("-i")
+        .arg(encoded)
+        .args(["-map", "0:v", "-map", "1:a?", "-map", "1:s?", "-c", "copy"])
+        .args(["-map_metadata", "1", "-map_chapters", "1"]);
+    // Naming one track's source stops ffmpeg copying the rest unasked.
+    for kind in ['v', 'a', 's'] {
+        for n in 0..kept.of(kind).count() {
+            cmd.arg(format!("-map_metadata:s:{kind}:{n}"))
+                .arg(format!("1:s:{kind}:{n}"));
+        }
+    }
+    let flags = kept.of('v').next().map(|t| t.flags.join("+"));
+    if let Some(flags) = flags.filter(|f| !f.is_empty()) {
+        cmd.args(["-disposition:v:0", &flags]);
+    }
+    cmd.args(crate::tags::carry_args(kept, true))
+        .args(["-strict", "unofficial", "-movflags", "+faststart"])
+        .arg(&restored)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let result = match crate::suspend::helper_output(&mut cmd).await {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+    // The record is what makes it Dolby Vision: without it the package stays.
+    let record = crate::probe::dovi_record_of(packaged).await;
+    let result = match result {
+        Ok(()) if crate::probe::dovi_record_of(&restored).await != record => {
+            Err("the copy lost the Dolby Vision record".to_string())
+        }
+        Ok(()) => std::fs::rename(&restored, packaged).map_err(|e| e.to_string()),
+        failed => failed,
+    };
+    let _ = std::fs::remove_file(&restored);
+    result
 }
 
 /// What MP4Box is to import of the non-video streams in ffprobe

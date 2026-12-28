@@ -3835,9 +3835,8 @@ async fn handle_post_encode(
                 write_log(log_writer, &msg);
             }
         }
-        // MP4 moves a late first chapter to zero. Not Dolby Vision output, for
-        // the same reason: there the check below keeps the original.
-        if ext == "mp4" && !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+        // MP4 moves a late first chapter to zero.
+        if ext == "mp4" && !is_image_source {
             if let Err(e) = crate::chapters::fill_start(
                 std::path::Path::new(item_full_path),
                 temp_output_file,

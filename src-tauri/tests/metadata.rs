@@ -414,18 +414,58 @@ fn a_dolby_vision_encode_keeps_a_date_and_the_like() {
     c.converts(&src, ENCODE, "mp4");
 }
 
-/// It has no place for a custom tag, so the original stays.
+/// MP4Box writes few tags and no chapters; a second pass puts back the rest.
 #[test]
-fn a_dolby_vision_file_with_a_custom_tag_is_kept() {
+fn a_dolby_vision_encode_keeps_what_mp4box_cannot_write() {
     let Some(c) = case() else { return };
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
-    let src = tagged(c.dir.path(), &fixture, "film.mp4", IMDB, 1);
-    // ffmpeg 4.4 cannot make the fixture: it loses the Dolby Vision record,
-    // and the file then takes the ordinary route, which holds the tag.
+    let metadata = c.dir.path().join("tags.txt");
+    std::fs::write(
+        &metadata,
+        format!(
+            "{TAGS}IMDB=tt0133093\nkeywords=k\nlocation=+51.5-000.1/\nseason_number=2020\n\
+             [CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=900\ntitle=One\n"
+        ),
+    )
+    .unwrap();
+    let src = c.dir.path().join("film.mkv");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-i", text(&fixture), "-f", "lavfi", "-i", "sine=d=1",
+        "-f", "ffmetadata", "-i", text(&metadata), "-map", "0:v:0", "-map", "1",
+        "-map_metadata", "2", "-map_chapters", "2", "-c:v", "copy", "-c:a", "aac",
+        "-disposition:a:0", "comment",
+        text(&src),
+    ]);
     if !has_mp4box() || !has_dovi_record(&src) {
         return;
     }
-    c.keeps(&src, ENCODE);
+    c.converts(&src, ENCODE, "mp4");
+    let out = src.with_extension("mp4");
+    assert!(has_dovi_record(&out));
+    let probed = run(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-show_chapters",
+            "-of",
+            "flat",
+            text(&out),
+        ],
+    );
+    for wanted in [
+        "tt0133093",
+        "keywords",
+        "location",
+        "2020",
+        "disposition.comment=1",
+        "title=\"One\"",
+    ] {
+        assert!(probed.contains(wanted), "{wanted}: {probed}");
+    }
 }
 
 const RECORDED: &str = "creation_time=2024-05-06T07:08:09.000000Z\n";
