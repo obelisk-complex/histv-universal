@@ -1961,6 +1961,20 @@ pub(crate) fn gpu_args(encoder: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The render node and `-gpu` arguments that run `encoder` on `card`
+/// (`None`: the one detection passed on).
+pub(crate) fn card_args(encoder: &str, card: Option<&gpu::Slot>) -> (Option<String>, Vec<String>) {
+    match card {
+        Some(card) => (
+            card.node.clone(),
+            card.gpu
+                .map(|n| vec!["-gpu".into(), n.to_string()])
+                .unwrap_or_default(),
+        ),
+        None => (render_node_for(encoder), gpu_args(encoder)),
+    }
+}
+
 /// Test `encoder` on `slots`, and remember the one it is to use.
 async fn detect_on(
     ffmpeg: impl Fn() -> tokio::process::Command,
@@ -5139,6 +5153,7 @@ async fn encode_single_file(
             &item_full_path,
             &output_str,
             &video_args,
+            card.as_ref(),
             settings.threads,
             settings.low_priority,
             sink,
@@ -7360,15 +7375,7 @@ fn mkv_dovi_tag_args(output_path: &str, dovi_hevc_copy: bool) -> Vec<String> {
 /// to avoid duplicating the invocation pattern.
 fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
     let encoder = parts.video_args.get(1).copied().unwrap_or_default();
-    let (render_node, gpu) = match parts.card {
-        Some(card) => (
-            card.node.clone(),
-            card.gpu
-                .map(|n| vec!["-gpu".into(), n.to_string()])
-                .unwrap_or_default(),
-        ),
-        None => (render_node_for(encoder), gpu_args(encoder)),
-    };
+    let (render_node, gpu) = card_args(encoder, parts.card);
     let mut args = assemble_ffmpeg_args_for(parts, render_node.as_deref(), TargetOs::current());
     insert_before_output(&mut args, &gpu);
     args

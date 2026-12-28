@@ -459,6 +459,47 @@ pub(crate) fn webp_encoder_args(a: &WebpEncodeArgs<'_>) -> Vec<String> {
     args
 }
 
+/// `webp_encoder_args` for the encoder named in `video_args`, on `card`
+/// (`None`: the one detection passed on).
+fn pipeline_encoder_args(
+    video_args: &[String],
+    card: Option<&crate::gpu::Slot>,
+    threads: u32,
+    (width, height): (u32, u32),
+    output_path: &str,
+) -> Vec<String> {
+    let encoder = video_args
+        .windows(2)
+        .find(|w| w[0] == "-c:v")
+        .map(|w| w[1].as_str())
+        .unwrap_or("");
+    let (render_node, gpu) = crate::encoder::card_args(encoder, card);
+    let hw = crate::encoder::hw_device_args(
+        encoder,
+        "yuv420p",
+        false,
+        render_node.as_deref(),
+        crate::encoder::TargetOs::current(),
+    );
+    let size_fix = crate::encoder::hevc_vaapi_size_fix(
+        encoder,
+        width,
+        height,
+        crate::encoder::ffmpeg_caps().hevc_metadata_size,
+    );
+    let video_args = [video_args, &gpu].concat();
+    webp_encoder_args(&WebpEncodeArgs {
+        video_args: &video_args,
+        threads,
+        width,
+        height,
+        fps: BASE_FPS,
+        output_path,
+        hw: &hw,
+        size_fix: size_fix.as_ref(),
+    })
+}
+
 /// Base framerate for the output. Individual frame durations are
 /// honoured by writing each frame multiple times proportional to its
 /// duration (frame duplication). 50fps = 20ms per tick, which is the
@@ -508,10 +549,12 @@ fn webp_decoder_args(width: u32, height: u32) -> Vec<String> {
 ///    stdin and writes the output file.
 ///
 /// Progress is reported per-frame via `sink.file_progress`.
+#[allow(clippy::too_many_arguments)]
 pub async fn transcode_animated_webp(
     input_path: &str,
     output_path: &str,
     video_args: &[String],
+    card: Option<&crate::gpu::Slot>,
     threads: u32,
     low_priority: bool,
     sink: &dyn EventSink,
@@ -551,35 +594,8 @@ pub async fn transcode_animated_webp(
     let (padded_w, padded_h) = padded_canvas(&info);
 
     // ── Spawn the output encoder ──
-    let encoder = video_args
-        .windows(2)
-        .find(|w| w[0] == "-c:v")
-        .map(|w| w[1].as_str())
-        .unwrap_or("");
-    let hw = crate::encoder::hw_device_args(
-        encoder,
-        "yuv420p",
-        false,
-        crate::encoder::render_node_for(encoder).as_deref(),
-        crate::encoder::TargetOs::current(),
-    );
-    let size_fix = crate::encoder::hevc_vaapi_size_fix(
-        encoder,
-        padded_w,
-        padded_h,
-        crate::encoder::ffmpeg_caps().hevc_metadata_size,
-    );
-    let video_args = [video_args, &crate::encoder::gpu_args(encoder)].concat();
-    let enc_args = webp_encoder_args(&WebpEncodeArgs {
-        video_args: &video_args,
-        threads,
-        width: padded_w,
-        height: padded_h,
-        fps: BASE_FPS,
-        output_path,
-        hw: &hw,
-        size_fix: size_fix.as_ref(),
-    });
+    let enc_args =
+        pipeline_encoder_args(video_args, card, threads, (padded_w, padded_h), output_path);
 
     let mut enc_cmd = crate::ffmpeg::ffmpeg_command();
     enc_cmd.args(&enc_args);
@@ -1094,6 +1110,34 @@ mod tests {
         assert!(a
             .windows(2)
             .any(|w| w[0] == "-bsf:v" && w[1] == "hevc_metadata=crop_right=62:crop_bottom=14"));
+    }
+
+    /// A narrow WebP can be chosen a card other than the one detection passed.
+    #[test]
+    fn the_webp_encoder_runs_on_the_card_chosen_for_the_file() {
+        let args = |encoder: &str, slot: &crate::gpu::Slot| {
+            pipeline_encoder_args(
+                &["-c:v".to_string(), encoder.to_string()],
+                Some(slot),
+                0,
+                (320, 240),
+                "out.mkv",
+            )
+            .join(" ")
+        };
+        let nvenc = crate::gpu::Slot {
+            gpu: Some(1),
+            ..Default::default()
+        };
+        assert!(args("h264_nvenc", &nvenc).contains("-gpu 1"));
+        if cfg!(target_os = "linux") {
+            let second = crate::gpu::Slot {
+                node: Some("/dev/dri/renderD129".to_string()),
+                ..Default::default()
+            };
+            let vaapi = args("h264_vaapi", &second);
+            assert!(vaapi.contains("/dev/dri/renderD129"), "{vaapi}");
+        }
     }
 
     #[test]
