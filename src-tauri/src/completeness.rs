@@ -153,7 +153,11 @@ pub async fn verify(
     if tags.mp4 {
         crate::atoms::survive(check.source, check.output)?;
     }
-    same_picture_size(check, &source, control).await?;
+    let animation = source
+        .kind("video")
+        .next()
+        .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "mjpeg" | "webp"));
+    same_picture_size(check.source, check.output, animation, control).await?;
     same_picture_changes(check, &source, control, sink).await?;
     same_channel_changes(check, &source, &output, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;
@@ -887,8 +891,9 @@ async fn within_unpaused<T>(
 /// `Err` unless the output's picture is the size of the source's. A quarter
 /// turn may have been made into pixels, and animations are padded to even.
 async fn same_picture_size(
-    check: &Check<'_>,
-    source: &Scan,
+    source: &Path,
+    output: &Path,
+    animation: bool,
     control: &dyn BatchControl,
 ) -> Result<(), String> {
     let unreadable = || "the check could not run: no picture could be decoded".to_string();
@@ -897,15 +902,11 @@ async fn same_picture_size(
         let found = read.await.ok_or_else(unreadable)??;
         found.first().copied().ok_or_else(unreadable)
     };
-    let (w, h) = first(check.source).await?;
-    let (ow, oh) = first(check.output).await?;
-    let turned = crate::probe::read_layout(check.source)
+    let (w, h) = first(source).await?;
+    let (ow, oh) = first(output).await?;
+    let turned = crate::probe::read_layout(source)
         .await
         .is_some_and(|layout| layout.orientation.swaps_axes());
-    let animation = source
-        .kind("video")
-        .next()
-        .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "mjpeg" | "webp"));
     let fits = |w: u32, h: u32| {
         (ow, oh) == (w, h)
             || animation && (ow, oh) == (w.next_multiple_of(2), h.next_multiple_of(2))
@@ -917,6 +918,19 @@ async fn same_picture_size(
             "the output's picture is {ow}x{oh} and the original's is {w}x{h}"
         ))
     }
+}
+
+/// Why the output's picture is the wrong size, for an output that leaves its
+/// source in place. A picture that cannot be read says nothing here.
+pub(crate) async fn wrong_picture_size(
+    source: &Path,
+    output: &Path,
+    animation: bool,
+    control: &dyn BatchControl,
+) -> Option<String> {
+    let why = same_picture_size(source, output, animation, control).await;
+    why.err()
+        .filter(|why| why.starts_with("the output's picture"))
 }
 
 fn compare(source: &Scan, output: &Scan, compat: bool) -> Result<(), String> {

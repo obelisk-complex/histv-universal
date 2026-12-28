@@ -2310,6 +2310,19 @@ async fn handle_post_encode(
                 .await
                 .err()
             }
+        } else if webp.is_none() {
+            // Nothing is at stake for the original, but a picture of the
+            // wrong size is still not a finished file.
+            crate::completeness::wrong_picture_size(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                matches!(
+                    queue[idx].probe.video_codec.as_str(),
+                    "gif" | "apng" | "mjpeg" | "webp"
+                ),
+                batch_control,
+            )
+            .await
         } else {
             None
         };
@@ -2738,7 +2751,13 @@ async fn encode_single_file(
     let fields = if copied || is_image_source {
         None
     } else {
-        crate::fidelity::fields(std::path::Path::new(&item_full_path)).await
+        match crate::fidelity::fields(std::path::Path::new(&item_full_path)).await {
+            Ok(fields) => fields,
+            Err(why) => {
+                refuse_copy(idx, queue, &why, log_writer, write_log, sink);
+                return EncodeFileResult::Failed;
+            }
+        }
     };
     let interlaced = fields.is_some();
     // Only libx264 is known to keep interlacing.
@@ -2843,6 +2862,29 @@ async fn encode_single_file(
     } else {
         (file_pix_fmt, tonemap_filter)
     };
+
+    // libx264 codes interlaced 4:2:0 two line pairs at a time. 4:2:2 has no
+    // such limit, so a source with that much colour can still be converted.
+    let mut file_pix_fmt = file_pix_fmt;
+    if interlaced
+        && resolved.encoder_name == "libx264"
+        && !shown_size(&queue[idx].probe).1.is_multiple_of(4)
+        && !crate::fidelity::full_colour(file_pix_fmt)
+    {
+        let rich = item_pix_fmt.contains("422") || crate::fidelity::full_colour(&item_pix_fmt);
+        if rich && !settings.compatibility_mode && tonemap_filter.is_none() {
+            sink.log("  Interlaced: keeping 4:2:2 colour, as this height does not divide by 4");
+            file_pix_fmt = if file_pix_fmt == "p010le" {
+                "yuv422p10le"
+            } else {
+                "yuv422p"
+            };
+        } else {
+            let why = "interlaced 4:2:0 H.264 needs a height divisible by 4";
+            refuse_copy(idx, queue, why, log_writer, write_log, sink);
+            return EncodeFileResult::Failed;
+        }
+    }
 
     let orientation = queue[idx].probe.orientation;
     let mut file_encoder = resolved.encoder_name.clone();
@@ -3572,7 +3614,11 @@ async fn encode_single_file(
         // hevc_vaapi: the driver can code a padded picture. See
         // `hevc_vaapi_size_fix`.
         let size_fix = if vaapi_hevc && !is_image_source {
-            let (w, h) = shown_size(&queue[idx].probe);
+            let (mut w, mut h) = shown_size(&queue[idx].probe);
+            // The fix is for the size the card is given, after `pad_even`.
+            if item_video_codec == "mjpeg" {
+                (w, h) = (w.next_multiple_of(2), h.next_multiple_of(2));
+            }
             hevc_vaapi_size_fix(w, h, bsf_has_size)
         } else {
             None
