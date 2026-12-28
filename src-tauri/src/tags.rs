@@ -521,7 +521,7 @@ impl Tags {
                 track.title.clear();
                 track.handler.clear();
                 track.language.clear();
-                track.flags.clear();
+                track.flags.retain(|f| *f == "forced");
                 track.custom.clear();
             }
         }
@@ -796,5 +796,15 @@ mod tests {
     fn mp4box_is_given_whole_seasons_and_episodes() {
         let source = tags(r#"{"format":{"tags":{"season_number":"2020","episode_sort":"256"}}}"#);
         assert_eq!(mp4box_tags(&source), "season=2020\nepisode=256\n");
+    }
+
+    #[test]
+    fn accepting_tag_loss_still_asks_for_the_forced_mark() {
+        let had = parse(
+            br#"{"streams":[{"codec_type":"subtitle","codec_name":"subrip",
+                "disposition":{"forced":1,"default":1}}]}"#,
+        );
+        let wanted = had.accepting(&crate::losses::Losses::from([crate::losses::Loss::Tags]));
+        assert_eq!(wanted.tracks[0].flags, ["forced"]);
     }
 }
