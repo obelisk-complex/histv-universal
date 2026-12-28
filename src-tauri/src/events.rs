@@ -208,6 +208,11 @@ pub trait BatchControl: Send + Sync {
     /// Prompt the user about falling back to software encoding.
     /// Returns "yes" | "no".
     fn fallback_prompt(&self, filename: &str) -> String;
+    /// True when a software encoder is not to replace a chosen one
+    /// (`--fallback no`). Asks nothing.
+    fn software_refused(&self) -> bool {
+        false
+    }
 }
 
 /// Holds log lines emitted before the frontend has attached its listener.

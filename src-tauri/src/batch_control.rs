@@ -132,6 +132,10 @@ impl BatchControl for CliBatchControl {
         self.fallback_offered.store(true, Ordering::SeqCst);
     }
 
+    fn software_refused(&self) -> bool {
+        matches!(self.fallback_policy, FallbackPolicy::No)
+    }
+
     fn fallback_prompt(&self, filename: &str) -> String {
         // Check policy first
         match self.fallback_policy {
@@ -277,6 +281,14 @@ mod tests {
         assert!(!ctrl.overwrite_always());
         ctrl.set_overwrite_always();
         assert!(ctrl.overwrite_always());
+    }
+
+    #[test]
+    fn only_the_no_policy_refuses_a_software_encoder() {
+        let refused = |policy| make_ctrl(OverwritePolicy::Ask, policy).software_refused();
+        assert!(refused(FallbackPolicy::No));
+        assert!(!refused(FallbackPolicy::Yes));
+        assert!(!refused(FallbackPolicy::Ask));
     }
 
     // ── HW fallback offered flag ───────────────────────────────
