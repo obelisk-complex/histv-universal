@@ -57,10 +57,9 @@ async fn probe(path: &Path, args: &[&str]) -> String {
     }
 }
 
-/// How an interlaced source is to be handled: `None` for a progressive one.
-/// The inner value is the field order to mark the pictures with, where the
-/// file states it and the decoder does not.
-pub type Fields = Option<Option<&'static str>>;
+/// The field order of an interlaced source, "tff" or "bff": `None` for a
+/// progressive one. The decoder's word goes before the file's.
+pub type Fields = Option<&'static str>;
 
 pub async fn fields(path: &Path) -> Fields {
     let out = probe(
@@ -69,12 +68,13 @@ pub async fn fields(path: &Path) -> Fields {
             "-read_intervals",
             "%+#5",
             "-show_entries",
-            "stream=field_order:frame=interlaced_frame",
+            "stream=field_order:frame=interlaced_frame,top_field_first",
         ],
     )
     .await;
-    if out.contains("interlaced_frame=1") {
-        return Some(None);
+    if let Some(frame) = out.lines().find(|l| l.contains("interlaced_frame=1")) {
+        let top = frame.contains("top_field_first=1");
+        return Some(if top { "tff" } else { "bff" });
     }
     let stated = |orders: [&str; 2]| {
         orders
@@ -82,9 +82,9 @@ pub async fn fields(path: &Path) -> Fields {
             .any(|o| out.contains(&format!("field_order={o}")))
     };
     if stated(["tt", "tb"]) {
-        Some(Some("tff"))
+        Some("tff")
     } else if stated(["bb", "bt"]) {
-        Some(Some("bff"))
+        Some("bff")
     } else {
         None
     }
@@ -216,17 +216,25 @@ pub fn pad_even(args: &mut Vec<String>) {
 /// Changes the colour sampling of an interlaced picture one field at a time, so
 /// that neither field takes colour from the other. Goes ahead of any other
 /// filter, which would otherwise be handed an already mixed picture.
-fn keep_fields_apart(args: &mut Vec<String>, order: Option<&str>) {
+fn keep_fields_apart(args: &mut Vec<String>, order: &str) {
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| i + 1);
     let pix_fmt = after("-pix_fmt").and_then(|i| args.get(i)).cloned();
     let filter = after("-vf");
-    // The tonemap chain works above the output's depth, and a CPU filter
-    // cannot read pictures already on the card.
-    if filter.is_some_and(|i| args[i].contains("zscale") || args[i].contains("scale_vaapi")) {
+    // A CPU filter cannot read pictures already on the card.
+    if filter.is_some_and(|i| args[i].contains("scale_vaapi")) {
         return;
     }
-    let mut first = order.map_or_else(String::new, |o| format!("setfield={o},"));
-    first.push_str("scale=interl=1");
+    // The tonemap chain converts colour several times over, so each field
+    // goes through it as a picture of its own.
+    if let Some(i) = filter.filter(|&i| args[i].contains("zscale")) {
+        let first = if order == "bff" { "bottom" } else { "top" };
+        args[i] = format!(
+            "setfield={order},separatefields,{},weave=first_field={first}",
+            args[i]
+        );
+        return;
+    }
+    let mut first = format!("setfield={order},scale=interl=1");
     // Without it, the scaler converts to what the next filter asks for.
     if let Some(pix_fmt) = &pix_fmt {
         first.push_str(&format!(",format={pix_fmt}"));
@@ -341,8 +349,8 @@ mod tests {
         let mut args: Vec<String> = ["-vf", "format=nv12,hwupload", "out.mkv"]
             .map(String::from)
             .into();
-        keep_args(&mut args, Some(None));
-        assert_eq!(args[1], "scale=interl=1,format=nv12,hwupload");
+        keep_args(&mut args, Some("tff"));
+        assert_eq!(args[1], "setfield=tff,scale=interl=1,format=nv12,hwupload");
     }
 
     #[tokio::test]

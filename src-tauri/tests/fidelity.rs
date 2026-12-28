@@ -516,3 +516,42 @@ fn odd_sized_motion_jpeg_converts() {
     let (out, log) = c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
     assert_eq!(probed(&out, "width"), "322", "{log}");
 }
+
+/// Tonemapping upsamples the colour, which must happen within each field too.
+#[test]
+fn interlaced_hdr_is_tonemapped_one_field_at_a_time() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.mkv");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "nullsrc=s=320x240:r=25:d=1", "-vf",
+        "format=yuv420p10le,geq=lum='300+random(1)*200':cb='if(mod(Y,2),640,400)':\
+         cr='if(mod(Y,2),440,640)',setfield=tff,\
+         setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+        "-c:v", "ffv1",
+    ], &src);
+    let had = field_colour(&src);
+    assert!((had[0] - had[1]).abs() > 200.0, "{had:?}");
+    let flags = [
+        "-e",
+        "libx264",
+        "-c",
+        "h264",
+        "--no-hdr",
+        "--container",
+        "mkv",
+        "-b",
+        "4",
+    ];
+    let (out, log) = c.converts(&src, &flags, "mkv");
+    assert!(log.contains("tonemap"), "{log}");
+    assert_eq!(
+        frames_with(&out, "interlaced_frame=1|top_field_first=1"),
+        25,
+        "{log}"
+    );
+    let has = field_colour(&out);
+    // Ten-bit values; scaled as one picture the fields end up 70 apart.
+    assert_eq!(probed(&out, "pix_fmt"), "yuv420p10le", "{log}");
+    assert!((has[0] - has[1]).abs() > 200.0, "{has:?}: {log}");
+}
