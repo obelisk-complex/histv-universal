@@ -454,6 +454,59 @@ if run "mp4 with other freeform atoms" "$FF" $Q -i h264.mp4 -c copy \
   fi
 fi
 
+# Keys that come from atoms the muxer does not write must not turn into freeform
+# atoms. perl renames the atoms of an ffmpeg file, so that real ones go in; then
+# every such key, set by name, beside one custom tag.
+set -- "title sonm" "artist soar" "album soal" "album_artist soaa" "composer soco" \
+  "show sosn" "grouping catg" "compilation rtng" "gapless_playback pcst" \
+  "hd_video egid" "media_type akID" "lyrics apID" "description purd" \
+  "copyright manu" "synopsis modl" "episode_id name" "comment \xa9dir" \
+  "genre \xa9st3" "network \xa9prd" "keywords \xa9ope" "date \xa9mak"
+tags=()
+renames=""
+for pair; do
+  key=${pair% *}
+  tags+=(-metadata "$key=1")
+  case $key in
+    title) from='\xa9nam' ;; artist) from='\xa9ART' ;; album) from='\xa9alb' ;;
+    album_artist) from=aART ;; composer) from='\xa9wrt' ;; show) from=tvsh ;;
+    grouping) from='\xa9grp' ;; compilation) from=cpil ;; gapless_playback) from=pgap ;;
+    hd_video) from=hdvd ;; media_type) from=stik ;; lyrics) from='\xa9lyr' ;;
+    description) from=desc ;; copyright) from=cprt ;; synopsis) from=ldes ;;
+    episode_id) from=tven ;; comment) from='\xa9cmt' ;; genre) from='\xa9gen' ;;
+    network) from=tvnn ;; keywords) from=keyw ;; date) from='\xa9day' ;;
+  esac
+  renames="$renames s/$from(....data)/${pair#* }\$1/s;"
+done
+# freeform_count <file>: one "mean" atom holds com.apple.iTunes per freeform atom.
+freeform_count() { LC_ALL=C grep -a -o 'com\.apple\.iTunes' "$1" | wc -l | tr -d ' '; }
+if run "mp4 to rename atoms in" "$FF" $Q -i h264.mp4 -c copy "${tags[@]}" named.mp4; then
+  perl -0777 -pi -e "$renames" named.mp4
+  "$FP" -v error -show_entries format_tags -of default=nw=1 named.mp4 2>/dev/null | tr -d '\r' >named.txt
+  for key in sort_name sort_artist sort_album sort_album_artist sort_composer sort_show \
+    category rating podcast episode_uid account_type account_id purchase_date make model \
+    name director subtitle producer original_artist; do
+    if grep -q "^TAG:$key=" named.txt; then ok; else bad "atom not read as $key"; fi
+  done
+  if run "remux of named atoms" "$FF" $Q -i named.mp4 -map 0 -c copy named2.mp4; then
+    n=$(freeform_count named2.mp4)
+    if [ "$n" = 0 ]; then ok; else bad "$n named atoms rewritten as freeform"; fi
+  fi
+fi
+tags=(-metadata "My Key=kept")
+for key in account_id account_type category chapter director disclaimer edit_date \
+  episode_uid firmware host_computer make model name original_artist original_format \
+  original_source performers playback_requirements podcast premiere_version producer \
+  purchase_date quicktime_version rating sort_album sort_album_artist sort_artist \
+  sort_composer sort_name sort_show subtitle URL warning xmp director-eng \
+  com.apple.quicktime.location.ISO6709; do
+  tags+=(-metadata "$key=1")
+done
+if run "mp4 with keys of unwritten atoms" "$FF" $Q -i h264.mp4 -c copy "${tags[@]}" unwritten.mp4; then
+  n=$(freeform_count unwritten.mp4)
+  if [ "$n" = 1 ]; then ok; else bad "keys of unwritten atoms: $n freeform atoms, expected 1"; fi
+fi
+
 # A season or episode that is not a number is left out, not written as 0.
 if run "mp4 with non-numeric season" "$FF" $Q -i h264.mp4 -c copy \
   -metadata season_number=S02 -metadata episode_sort=E05 words.mp4; then
