@@ -983,6 +983,22 @@ fn same_picture(had: (u32, u32), has: (u32, u32)) -> Result<(), String> {
     ))
 }
 
+/// Why the output's picture is the wrong size, for an output that leaves its
+/// source in place. A picture that cannot be read says nothing here.
+pub(crate) async fn wrong_picture_size(
+    source: &Path,
+    output: &Path,
+    control: &dyn BatchControl,
+) -> Option<String> {
+    let read = |path| {
+        let decoded = crate::suspend::scope(control, crate::probe::decoded_picture(path, 0));
+        within_unpaused(FIRST_PICTURE_LIMIT, control, decoded)
+    };
+    let had = read(source).await.flatten()?;
+    let has = read(output).await.flatten()?;
+    same_picture(had, has).err()
+}
+
 /// Every packet and header of `path`, without decoding.
 async fn scan(
     path: &Path,

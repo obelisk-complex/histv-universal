@@ -51,8 +51,12 @@ impl Case {
     }
 
     fn replace(&self, src: &Path, flags: &[&str]) -> String {
+        self.run(src, &[&["--output-mode", "replace"][..], flags].concat())
+    }
+
+    fn run(&self, src: &Path, flags: &[&str]) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
-            .args(["--output-mode", "replace", "--overwrite", "yes"])
+            .args(["--overwrite", "yes"])
             .args(if flags.contains(&"-b") {
                 &[][..]
             } else {
@@ -554,4 +558,100 @@ fn interlaced_hdr_is_tonemapped_one_field_at_a_time() {
     // Ten-bit values; scaled as one picture the fields end up 70 apart.
     assert_eq!(probed(&out, "pix_fmt"), "yuv420p10le", "{log}");
     assert!((has[0] - has[1]).abs() > 200.0, "{has:?}: {log}");
+}
+
+/// Motion JPEG of 321x241.
+fn odd_motion_jpeg(src: &Path, pix_fmt: &str) {
+    let filter = format!("crop=321:241:0:0:exact=1,format={pix_fmt}");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "color=s=322x242:d=1,format=yuvj444p",
+        "-vf", &filter, "-c:v", "mjpeg",
+    ], src);
+}
+
+fn size(video: &Path) -> String {
+    format!("{}x{}", probed(video, "width"), probed(video, "height"))
+}
+
+/// The card's size fix must work from the size it is given to encode.
+#[test]
+fn odd_sized_motion_jpeg_keeps_its_size_on_vaapi() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.avi");
+    odd_motion_jpeg(&src, "yuvj420p");
+    let flags = [
+        "-e",
+        "hevc_vaapi",
+        "--fallback",
+        "no",
+        "--output-mode",
+        "folder",
+        "--container",
+        "mkv",
+    ];
+    let log = c.run(&src, &flags);
+    if log.contains("hevc_vaapi (HW) - not available") {
+        return eprintln!("skipped: no hevc_vaapi device");
+    }
+    assert!(log.contains("Done: 1, Failed: 0"), "{log}");
+    // The stream header can say one size while the pictures decode at another.
+    #[rustfmt::skip]
+    let decoded = run("ffprobe", &[
+        "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+        "-show_entries", "frame=width,height", "-of", "csv=p=0:s=x",
+        text(&c.home.path().join("output/film.mkv")),
+    ]);
+    assert_eq!(decoded.trim().trim_end_matches('x'), "322x242", "{log}");
+}
+
+#[test]
+fn odd_sized_full_colour_is_not_padded() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.avi");
+    odd_motion_jpeg(&src, "yuvj444p");
+    assert_eq!(size(&src), "321x241");
+    let (out, log) = c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
+    assert_eq!(size(&out), "321x241", "{log}");
+}
+
+/// NTSC SD: interlaced 4:2:0 H.264 cannot be 486 lines high.
+#[test]
+fn interlaced_486_lines_keep_422_or_the_original() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.mkv");
+    let make = |pix_fmt: &str, src: &Path| {
+        let filter = format!(
+            "format={pix_fmt},geq=lum='random(1)*255':cb='if(mod(Y,2),240,90)':\
+             cr='if(mod(Y,2),110,240)',setfield=tff"
+        );
+        #[rustfmt::skip]
+        ffmpeg(&[
+            "-f", "lavfi", "-i", "nullsrc=s=720x486:r=25:d=1", "-vf", &filter,
+            "-c:v", "ffv1",
+        ], src);
+    };
+    make("yuv422p", &src);
+    let flags = [
+        "-e",
+        "libx264",
+        "-c",
+        "h264",
+        "--container",
+        "mkv",
+        "-b",
+        "6",
+    ];
+    let had = field_colour(&src);
+    let (out, log) = c.converts(&src, &flags, "mkv");
+    assert_eq!(probed(&out, "pix_fmt"), "yuv422p", "{log}");
+    assert_eq!(size(&out), "720x486", "{log}");
+    for (had, has) in had.iter().zip(&field_colour(&out)) {
+        assert!((had - has).abs() < 8.0, "{had} became {has}: {log}");
+    }
+
+    let Some(c) = case() else { return };
+    let src = c.path("film.mkv");
+    make("yuv420p", &src);
+    c.keeps(&src, &flags, "divisible by 4");
 }

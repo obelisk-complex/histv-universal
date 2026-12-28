@@ -12,7 +12,7 @@ pub fn full_colour(pix_fmt: &str) -> bool {
     [
         "yuv444", "yuvj444", "yuva444", "gbr", "rgb", "bgr", "argb", "abgr", "0rgb", "0bgr",
         "x2rgb", "x2bgr", "nv24", "nv42", "p410", "p412", "p416", "xv30", "xv36", "vuy", "ayuv",
-        "xyz", "pal8", "bayer",
+        "xyz", "pal8", "bayer", "v30x", "uyva", "vyu444", "xv48",
     ]
     .iter()
     .any(|p| pix_fmt.starts_with(p))
@@ -44,24 +44,30 @@ fn has_alpha_plane(pix_fmt: &str) -> bool {
 /// takes longer is stuck.
 const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-async fn probe(path: &Path, args: &[&str]) -> String {
+/// An `Err` says nothing about the file: it must never read as "has none".
+async fn probe(path: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "V:0"])
         .args(args)
         .args(["-of", "compact"])
         .arg(path)
         .kill_on_drop(true);
-    match tokio::time::timeout(PROBE_LIMIT, cmd.output()).await {
-        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => String::new(),
-    }
+    let why = match tokio::time::timeout(PROBE_LIMIT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+        }
+        Ok(Ok(out)) => format!("ffprobe failed: {}", out.status),
+        Ok(Err(e)) => format!("ffprobe did not start: {e}"),
+        Err(_) => format!("ffprobe took over {} s", PROBE_LIMIT.as_secs()),
+    };
+    Err(format!("the video's details could not be read ({why})"))
 }
 
 /// The field order of an interlaced source, "tff" or "bff": `None` for a
 /// progressive one. The decoder's word goes before the file's.
 pub type Fields = Option<&'static str>;
 
-pub async fn fields(path: &Path) -> Fields {
+pub async fn fields(path: &Path) -> Result<Fields, String> {
     let out = probe(
         path,
         &[
@@ -71,23 +77,23 @@ pub async fn fields(path: &Path) -> Fields {
             "stream=field_order:frame=interlaced_frame,top_field_first",
         ],
     )
-    .await;
+    .await?;
     if let Some(frame) = out.lines().find(|l| l.contains("interlaced_frame=1")) {
         let top = frame.contains("top_field_first=1");
-        return Some(if top { "tff" } else { "bff" });
+        return Ok(Some(if top { "tff" } else { "bff" }));
     }
     let stated = |orders: [&str; 2]| {
         orders
             .iter()
             .any(|o| out.contains(&format!("field_order={o}")))
     };
-    if stated(["tt", "tb"]) {
+    Ok(if stated(["tt", "tb"]) {
         Some("tff")
     } else if stated(["bb", "bt"]) {
         Some("bff")
     } else {
         None
-    }
+    })
 }
 
 /// Whether any pixel of the video lets something behind it show.
@@ -133,7 +139,7 @@ pub async fn transparency_lost(
     let lost = || Err("the output loses the transparency".to_string());
     // ffmpeg's VP8 and VP9 decoders pass over a WebM alpha channel.
     let webm_alpha = probe(source, &["-show_entries", "stream_tags=alpha_mode"])
-        .await
+        .await?
         .contains("alpha_mode=1");
     if webm_alpha {
         return lost();
@@ -157,7 +163,7 @@ pub async fn layout_lost(source: &Path, output: &Path) -> Result<(), String> {
         source,
         &["-show_entries", "stream_side_data=side_data_type"],
     )
-    .await;
+    .await?;
     let mut has = None;
     for (kind, name) in [("Stereo 3D", "3D"), ("Spherical Mapping", "spherical")] {
         if had.contains(kind) {
@@ -167,7 +173,7 @@ pub async fn layout_lost(source: &Path, output: &Path) -> Result<(), String> {
                         output,
                         &["-show_entries", "stream_side_data=side_data_type"],
                     )
-                    .await,
+                    .await?,
                 );
             }
             if !has.as_deref().unwrap_or_default().contains(kind) {
@@ -199,18 +205,6 @@ pub fn keep_args(args: &mut Vec<String>, fields: Fields) {
     }
     let at = args.len().saturating_sub(1);
     args.splice(at..at, add.into_iter().map(String::from));
-}
-
-/// Makes odd sides even, as 4:2:0 needs, ahead of any upload to the card.
-pub fn pad_even(args: &mut Vec<String>) {
-    let pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
-    match args.iter().position(|a| a == "-vf") {
-        Some(i) => args[i + 1] = format!("{pad},{}", args[i + 1]),
-        None => {
-            let at = args.len().saturating_sub(1);
-            args.splice(at..at, ["-vf", pad].map(String::from));
-        }
-    }
 }
 
 /// Changes the colour sampling of an interlaced picture one field at a time, so
@@ -288,7 +282,7 @@ pub async fn questions(
             continue;
         }
         let codec = codec_of(&resolved);
-        if codec != "H.264" && fields(path).await.is_some() {
+        if codec != "H.264" && matches!(fields(path).await, Ok(Some(_))) {
             found.interlaced_files += 1;
             codecs.insert(codec);
         }
@@ -353,6 +347,35 @@ mod tests {
             .into();
         keep_args(&mut args, Some("tff"));
         assert_eq!(args[1], "setfield=tff,scale=interl=1,format=nv12,hwupload");
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_is_an_error_and_not_an_answer() {
+        let missing = Path::new("/nonexistent/film.mkv");
+        assert!(format!("{:?}", fields(missing).await).starts_with("Err"));
+        assert!(layout_lost(missing, missing).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_wrong_size_is_named_even_when_the_original_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = |name: &str, size: &str| {
+            let path = dir.path().join(name);
+            let made = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=s={size}:d=0.2"))
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(made.success());
+            path
+        };
+        let (source, output) = (clip("a.mkv", "320x240"), clip("b.mkv", "384x256"));
+        let control = crate::test_helpers::NoopBatchControl;
+        let wrong = crate::completeness::wrong_picture_size(&source, &output, &control);
+        assert!(wrong.await.unwrap().contains("384x256"));
+        let same = crate::completeness::wrong_picture_size(&source, &source, &control);
+        assert_eq!(same.await, None);
     }
 
     #[tokio::test]

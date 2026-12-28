@@ -3994,6 +3994,15 @@ async fn handle_post_encode(
                 .await
                 .err()
             }
+        } else if !is_animated_webp {
+            // Nothing is at stake for the original, but a picture of the
+            // wrong size is still not a finished file.
+            crate::completeness::wrong_picture_size(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
         } else {
             None
         };
@@ -4433,7 +4442,13 @@ async fn encode_single_file(
     let fields = if copied || is_image_source {
         None
     } else {
-        crate::fidelity::fields(std::path::Path::new(&item_full_path)).await
+        match crate::fidelity::fields(std::path::Path::new(&item_full_path)).await {
+            Ok(fields) => fields,
+            Err(why) => {
+                refuse_copy(idx, queue, &why, log_writer, write_log, sink);
+                return EncodeFileResult::Failed;
+            }
+        }
     };
     let interlaced = fields.is_some();
     // Only libx264 is known to keep interlacing.
@@ -4540,6 +4555,35 @@ async fn encode_single_file(
     } else {
         (file_pix_fmt, tonemap_filter)
     };
+
+    // libx264 codes interlaced 4:2:0 two line pairs at a time. 4:2:2 has no
+    // such limit, so a source with that much colour can still be converted.
+    let mut file_pix_fmt = file_pix_fmt;
+    if interlaced
+        && resolved.encoder_name == "libx264"
+        && !crate::probe::displayed_size(
+            item_video_width,
+            item_video_height,
+            queue[idx].probe.video_rotation,
+        )
+        .1
+        .is_multiple_of(4)
+        && !crate::fidelity::full_colour(file_pix_fmt)
+    {
+        let rich = item_pix_fmt.contains("422") || crate::fidelity::full_colour(&item_pix_fmt);
+        if rich && !settings.compatibility_mode && tonemap_filter.is_none() {
+            sink.log("  Interlaced: keeping 4:2:2 colour, as this height does not divide by 4");
+            file_pix_fmt = if file_pix_fmt == "p010le" {
+                "yuv422p10le"
+            } else {
+                "yuv422p"
+            };
+        } else {
+            let why = "interlaced 4:2:0 H.264 needs a height divisible by 4";
+            refuse_copy(idx, queue, why, log_writer, write_log, sink);
+            return EncodeFileResult::Failed;
+        }
+    }
 
     // Determine encoding strategy
     let decision = decide_encode_strategy(
@@ -5508,9 +5552,6 @@ async fn encode_single_file(
             subtitle_codecs: &queue[idx].probe.subtitle_codecs,
             card: card.as_ref(),
         });
-        if item_video_codec == "mjpeg" {
-            crate::fidelity::pad_even(&mut ffmpeg_args);
-        }
         crate::fidelity::keep_args(&mut ffmpeg_args, fields);
         insert_before_output(&mut ffmpeg_args, &tag_args);
 
@@ -5824,9 +5865,6 @@ async fn encode_single_file(
                     subtitle_codecs: &queue[idx].probe.subtitle_codecs,
                     card: None,
                 });
-                if item_video_codec == "mjpeg" {
-                    crate::fidelity::pad_even(&mut sw_args);
-                }
                 crate::fidelity::keep_args(&mut sw_args, fields);
                 insert_before_output(&mut sw_args, &tag_args);
 
@@ -7633,6 +7671,8 @@ fn assemble_ffmpeg_args_for(
             && vaapi_device_decode_ok(encoder_name.unwrap_or(""), parts.bsf_has_size),
     );
     let size_fix = parts.vaapi_hevc_size.and_then(|(w, h)| {
+        // For the size the card is given: odd sides are padded to even first.
+        let (w, h) = (w.next_multiple_of(2), h.next_multiple_of(2));
         hevc_vaapi_size_fix(encoder_name.unwrap_or(""), w, h, parts.bsf_has_size)
     });
     let hw_device_init = hw.pre_input;
@@ -7720,12 +7760,14 @@ fn assemble_ffmpeg_args_for(
         // scale_vaapi filter forces P010 surface format between decoder and
         // encoder (AMD VAAPI produces green frames without it). -pix_fmt must
         // not be set (the encoder auto-negotiates from the VAAPI surface).
-        // The software encoders take no odd side in 4:2:0.
+        // The software encoders and VAAPI take no odd side in 4:2:0.
         let odd = parts
             .vaapi_hevc_size
             .is_some_and(|(w, h)| w % 2 == 1 || h % 2 == 1);
-        let pad = (odd && encoder_name.is_some_and(|e| e.starts_with("lib")))
-            .then_some("pad=ceil(iw/2)*2:ceil(ih/2)*2");
+        let pad = (odd
+            && !crate::fidelity::full_colour(parts.pix_fmt)
+            && encoder_name.is_some_and(|e| e.starts_with("lib") || e.ends_with("_vaapi")))
+        .then_some("pad=ceil(iw/2)*2:ceil(ih/2)*2");
         let filters: Vec<&str> = [parts.tonemap_filter, pad, hw_upload_filter.as_deref()]
             .into_iter()
             .flatten()
