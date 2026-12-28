@@ -570,3 +570,50 @@ fn has_mp4box() -> bool {
     }
     found
 }
+
+/// The codec of the first video track.
+fn codec(video: &Path) -> String {
+    #[rustfmt::skip]
+    let out = run("ffprobe", &[
+        "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name",
+        "-of", "csv=p=0", text(video),
+    ]);
+    out.trim().trim_end_matches(',').to_string()
+}
+
+/// `--codec auto`, the default, keeps H.264 as H.264, and the plan names the
+/// encoder that does it.
+#[test]
+fn auto_codec_follows_each_file() {
+    let Some(c) = case() else { return };
+    let video = sdr(c.dir.path());
+    let src = c.dir.path().join("film.mkv");
+    run(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-y",
+            "-i",
+            text(&video),
+            "-c",
+            "copy",
+            text(&src),
+        ],
+    );
+    let log = cli(c.home.path(), "replace", &["-b", "0.001"], &src);
+    assert_eq!(codec(&src), "h264", "{log}");
+    let plan = log.lines().find(|l| l.contains("Encoding plan")).unwrap();
+    assert!(plan.contains("264") && !plan.contains("hevc"), "{plan}");
+}
+
+/// Compatibility mode is H.264 whatever `--codec` says.
+#[test]
+fn compatibility_mode_overrides_the_codec() {
+    let Some(c) = case() else { return };
+    let src = sdr(c.dir.path());
+    let out = c.dir.path().join("out");
+    let flags = ["--compat", "--codec", "hevc", "--output", text(&out)];
+    let log = cli(c.home.path(), "folder", &flags, &src);
+    assert_eq!(codec(&out.join("video.mp4")), "h264", "{log}");
+}

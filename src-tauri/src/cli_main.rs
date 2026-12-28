@@ -76,11 +76,6 @@ fn main() {
 
     // Resolve which video encoder to use
     let video_encoder = resolve_encoder(&args, &video_encoders);
-    let is_hw_encoder = video_encoders
-        .iter()
-        .find(|e| e.name == video_encoder)
-        .map(|e| e.is_hardware)
-        .unwrap_or(false);
 
     // ── File collection + probing ─────────────────────────────
     let mut queue_items = collect_and_probe_files(&args, &rt, &sink, is_tty);
@@ -109,8 +104,6 @@ fn main() {
         &queue_items,
         &args,
         &video_encoders,
-        &video_encoder,
-        is_hw_encoder,
         rt.block_on(encoder::vaapi_hdr10plus_refused(&video_encoder)),
         disk_info,
         is_tty,
@@ -123,14 +116,7 @@ fn main() {
     }
 
     // ── Batch execution ───────────────────────────────────────
-    let exit_code = run_batch(
-        &args,
-        &rt,
-        &mut queue_items,
-        &video_encoders,
-        &video_encoder,
-        &sink,
-    );
+    let exit_code = run_batch(&args, &rt, &mut queue_items, &video_encoders, &sink);
 
     std::process::exit(exit_code);
 }
@@ -379,6 +365,68 @@ fn run_repair_tags(
     }
 }
 
+/// The codec, encoder and container one file of the batch gets.
+fn file_settings(
+    item: &QueueItem,
+    args: &cli::CliArgs,
+    detected_encoders: &[EncoderInfo],
+) -> encoder::ResolvedFileSettings {
+    let source_ext = std::path::Path::new(&item.full_path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    encoder::resolve_file_settings(
+        &item.probe.video_codec,
+        &source_ext,
+        &encoder::BatchSettings {
+            compatibility_mode: args.compat,
+            preserve_av1: args.preserve_av1,
+            precision_mode: args.precision_mode,
+            output_folder: String::new(),
+            output_mode: String::new(),
+            threshold: args.bitrate,
+            qp_i: args.qp_i,
+            qp_p: args.qp_p,
+            crf_val: args.crf,
+            rate_control_mode: args.rc.to_string().to_uppercase(),
+            pix_fmt: String::new(),
+            delete_source: false,
+            save_log: false,
+            post_command: None,
+            peak_multiplier: args.peak_multiplier,
+            threads: 0,
+            low_priority: false,
+            force_local: false,
+            video_encoder: batch_video_encoder(args),
+            codec_family: args.codec.to_string(),
+            audio_encoder: args.audio.to_string(),
+            audio_cap: args.audio_cap,
+            output_container: args.container.to_string(),
+        },
+        detected_encoders,
+    )
+}
+
+/// The encoders the files get, for the plan's heading.
+fn encoder_label(
+    items: &[&QueueItem],
+    args: &cli::CliArgs,
+    detected_encoders: &[EncoderInfo],
+) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        let name = file_settings(item, args, detected_encoders).encoder_name;
+        let hardware = detected_encoders
+            .iter()
+            .any(|e| e.name == name && e.is_hardware);
+        let label = format!("{name} ({})", if hardware { "HW" } else { "SW" });
+        if !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    names.join(", ")
+}
+
 /// Compute encoding decisions for a set of pending queue items.
 /// Shared between `print_dry_run_plan` and `run_batch` (for live display init).
 fn compute_decisions(
@@ -390,40 +438,7 @@ fn compute_decisions(
     items
         .iter()
         .map(|item| {
-            let source_ext = std::path::Path::new(&item.full_path)
-                .extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            let resolved = encoder::resolve_file_settings(
-                &item.probe.video_codec,
-                &source_ext,
-                &encoder::BatchSettings {
-                    compatibility_mode: args.compat,
-                    preserve_av1: args.preserve_av1,
-                    precision_mode: args.precision_mode,
-                    output_folder: String::new(),
-                    output_mode: String::new(),
-                    threshold: args.bitrate,
-                    qp_i: args.qp_i,
-                    qp_p: args.qp_p,
-                    crf_val: args.crf,
-                    rate_control_mode: rate_control_mode.clone(),
-                    pix_fmt: String::new(),
-                    delete_source: false,
-                    save_log: false,
-                    post_command: None,
-                    peak_multiplier: args.peak_multiplier,
-                    threads: 0,
-                    low_priority: false,
-                    force_local: false,
-                    video_encoder: args.encoder.clone().unwrap_or_else(|| "auto".to_string()),
-                    codec_family: args.codec.to_string(),
-                    audio_encoder: args.audio.to_string(),
-                    audio_cap: args.audio_cap,
-                    output_container: args.container.to_string(),
-                },
-                detected_encoders,
-            );
+            let resolved = file_settings(item, args, detected_encoders);
             let rc = encoder::RateControlParams {
                 mode: &rate_control_mode,
                 qp_i: args.qp_i,
@@ -471,8 +486,6 @@ fn print_dry_run_plan(
     queue_items: &[QueueItem],
     args: &cli::CliArgs,
     detected_encoders: &[EncoderInfo],
-    video_encoder: &str,
-    is_hw_encoder: bool,
     vaapi_refused: bool,
     disk_info: Option<(u64, u64)>,
     is_tty: bool,
@@ -510,12 +523,7 @@ fn print_dry_run_plan(
     // ── Disk-space estimate ───────────────────────────────────
     let batch_estimate = histv_lib::disk_monitor::estimate_batch(&probed_items, &decisions);
 
-    // ── Encoder label ─────────────────────────────────────────
-    let encoder_label = if is_hw_encoder {
-        format!("{} (HW)", video_encoder)
-    } else {
-        format!("{} (SW)", video_encoder)
-    };
+    let encoder_label = encoder_label(&probed_items, args, detected_encoders);
 
     let codec_display = match args.codec {
         cli::CodecFamily::Hevc => "HEVC",
@@ -887,7 +895,6 @@ fn run_batch(
     rt: &tokio::runtime::Runtime,
     queue_items: &mut [QueueItem],
     detected_encoders: &[EncoderInfo],
-    video_encoder: &str,
     sink: &cli_sink::CliSink,
 ) -> i32 {
     // ── Pre-batch setup ───────────────────────────────────────
@@ -946,7 +953,7 @@ fn run_batch(
         qp_p: args.qp_p,
         crf_val: args.crf,
         rate_control_mode: args.rc.to_string().to_uppercase(),
-        video_encoder: video_encoder.to_string(),
+        video_encoder: batch_video_encoder(args),
         codec_family: args.codec.to_string(),
         audio_encoder: args.audio.to_string(),
         audio_cap: args.audio_cap,
@@ -1133,6 +1140,12 @@ fn resolve_encoder(args: &cli::CliArgs, video_encoders: &[EncoderInfo]) -> Strin
         .or_else(|| in_family().next())
         .map(|e| e.name.clone())
         .unwrap_or_else(|| encoder::software_fallback(target_family).to_string())
+}
+
+/// The `video_encoder` of the batch: the forced encoder, or "auto" so that
+/// each file gets the encoder of its own codec family, as in the GUI.
+fn batch_video_encoder(args: &cli::CliArgs) -> String {
+    args.encoder.clone().unwrap_or_else(|| "auto".to_string())
 }
 
 /// Merge job file settings into CLI args. CLI flags take precedence —

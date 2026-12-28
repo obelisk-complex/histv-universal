@@ -1116,12 +1116,12 @@ pub fn resolve_file_settings(
     settings: &BatchSettings,
     detected_encoders: &[EncoderInfo],
 ) -> ResolvedFileSettings {
-    // 1. Codec family — explicit --codec override takes priority, then
-    //    compatibility mode, then per-file detection from the source codec.
+    // 1. Codec family — compatibility mode (always H.264) takes priority,
+    //    then an explicit --codec override, then per-file detection.
     let codec_family = match settings.codec_family.as_str() {
+        _ if settings.compatibility_mode => "h264",
         "h264" => "h264",
         "hevc" => "hevc",
-        _ if settings.compatibility_mode => "h264",
         _ if source_video_codec == "h264" => "h264",
         _ if source_video_codec == "hevc" || source_video_codec == "h265" => "hevc",
         _ if settings.preserve_av1 && source_video_codec == "av1" => "av1",
