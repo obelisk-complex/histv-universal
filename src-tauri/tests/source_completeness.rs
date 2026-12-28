@@ -336,10 +336,10 @@ fn an_output_missing_a_track_does_not_replace_its_source() {
     if !setup() {
         return;
     }
-    // An MJPEG source is encoded like a picture, without its audio.
+    // A GIF track is encoded like a picture, without the audio beside it.
     let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("m.avi");
-    make(&src, VIDEO, &["-c:v", "mjpeg", "-c:a", "libmp3lame"]);
+    let src = dir.path().join("m.mkv");
+    make(&src, VIDEO, &["-c:v", "gif", "-c:a", "libmp3lame"]);
     let before = std::fs::read(&src).unwrap();
     let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
     assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
