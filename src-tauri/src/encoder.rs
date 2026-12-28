@@ -4357,8 +4357,10 @@ async fn encode_single_file(
         let name = &settings.video_encoder;
         unable = Some(if !name.starts_with(&*resolved.codec_family) {
             format!("Dolby Vision requires HEVC output, so {name} is not used")
-        } else if is_vaapi_encoder(name) {
+        } else if is_vaapi_encoder(name) && resolved.codec_family.as_str() == "hevc" {
             format!("VAAPI 10-bit encoding is unreliable for Dolby Vision, so {name} is not used")
+        } else if name.starts_with("hevc") {
+            format!("{name} cannot encode Dolby Vision without MP4Box")
         } else {
             format!("{name} cannot encode Dolby Vision here")
         });
