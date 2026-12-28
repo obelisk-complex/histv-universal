@@ -168,6 +168,7 @@ fn encode(src: &Path, audio: &str, container: &str, compat: bool) -> (Vec<(Strin
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         local_tmp: None,
         video_encoder: "libx264".into(),
         codec_family: "auto".into(),

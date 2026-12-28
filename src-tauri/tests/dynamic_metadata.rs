@@ -311,6 +311,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         local_tmp: None,
         video_encoder: encoder.to_string(),
         codec_family: family.to_string(),
@@ -581,7 +582,7 @@ fn delete_source_still_deletes_a_file_without_dynamic_metadata() {
 // ── Pre-flight ──────────────────────────────────────────────────
 
 #[test]
-fn preflight_says_replace_mode_will_not_convert() {
+fn preflight_says_you_choose_before_replacing() {
     let j = job("STUBSRC-pre", Meta::Hdr10Plus, "replace", "libx264");
     let mut warnings = vec![PreflightWarning {
         file_name: j.item.file_name.clone(),
@@ -602,8 +603,8 @@ fn preflight_says_replace_mode_will_not_convert() {
     assert_eq!(
         outcomes,
         [
-            "Static HDR10 only (x), not replaced if re-encoded",
-            "SDR conversion, not replaced if re-encoded"
+            "Static HDR10 only (x), you choose before it is replaced",
+            "SDR conversion, you choose before it is replaced"
         ]
     );
 }

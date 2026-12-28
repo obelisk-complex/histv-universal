@@ -304,6 +304,7 @@ async fn replace_file(
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         local_tmp: None,
         video_encoder: encoder.into(),
         codec_family: "auto".into(),

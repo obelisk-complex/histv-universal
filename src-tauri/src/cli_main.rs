@@ -404,6 +404,7 @@ fn decision_settings(args: &cli::CliArgs) -> encoder::BatchSettings {
         full_colour: args.full_colour.clone(),
         interlaced: args.interlaced.clone(),
         data_loss: args.data_loss.clone(),
+        listed_losses: None,
         precision_mode: args.precision_mode,
         output_folder: String::new(),
         output_mode: String::new(),
@@ -814,7 +815,7 @@ fn print_dry_run_plan(
         }
 
         let sdr = args.compat || args.no_hdr;
-        let losing = probed_items
+        let losing: Vec<_> = probed_items
             .iter()
             .zip(decisions.iter())
             .filter(|(_, d)| !matches!(d, EncodeDecision::Copy))
@@ -834,10 +835,23 @@ fn print_dry_run_plan(
                             .is_some());
                 dovi || hdr10p
             })
-            .count();
+            .collect();
         let replace = matches!(args.output_mode, cli::OutputMode::Replace);
-        if let Some(line) = kept_originals_line(losing, replace, args.delete_source) {
-            eprintln!("  {yellow}{}WARNING:{reset} {line}", bold);
+        let blocked = losing
+            .iter()
+            .filter(|(item, _)| {
+                item.probe.dovi_profile.is_some_and(|p| {
+                    !histv_lib::losses::dovi_base_stands(p, item.probe.dovi_bl_compat_id)
+                })
+            })
+            .count();
+        for (files, choice) in [
+            (blocked, ""),
+            (losing.len() - blocked, args.data_loss.as_str()),
+        ] {
+            if let Some(line) = kept_originals_line(files, replace, args.delete_source, choice) {
+                eprintln!("  {yellow}{}WARNING:{reset} {line}", bold);
+            }
         }
     }
 
@@ -1124,6 +1138,7 @@ fn run_batch(
         full_colour: args.full_colour.clone(),
         interlaced: args.interlaced.clone(),
         data_loss: args.data_loss.clone(),
+        listed_losses: None,
         force_local: false,
         local_tmp: args.local_tmp.clone(),
     };
@@ -1259,9 +1274,23 @@ fn run_batch(
 // ── Helper functions ───────────────────────────────────────────
 
 /// The dry-run line for files whose originals a re-encode would keep.
-fn kept_originals_line(files: usize, replace: bool, delete_source: bool) -> Option<String> {
+fn kept_originals_line(
+    files: usize,
+    replace: bool,
+    delete_source: bool,
+    choice: &str,
+) -> Option<String> {
+    let one = files == 1;
     let outcome = match (replace, delete_source, files) {
         (_, _, 0) | (false, false, _) => return None,
+        _ if choice == "convert" && replace && one => "--data-loss convert replaces it",
+        _ if choice == "convert" && replace => "--data-loss convert replaces them",
+        _ if choice == "convert" && one => "--data-loss convert deletes its original",
+        _ if choice == "convert" => "--data-loss convert deletes their originals",
+        _ if choice == "keep" && one => "--data-loss keep writes a new file and keeps the original",
+        _ if choice == "keep" => "--data-loss keep writes new files and keeps the originals",
+        _ if choice == "skip" && one => "--data-loss skip leaves it alone",
+        _ if choice == "skip" => "--data-loss skip leaves them alone",
         (true, _, 1) => "replace mode does not convert it",
         (true, _, _) => "replace mode does not convert them",
         (false, true, 1) => "--delete-source keeps its original",
@@ -2082,15 +2111,22 @@ mod tests {
     #[test]
     fn dry_run_says_which_originals_are_kept() {
         assert_eq!(
-            kept_originals_line(2, true, false).as_deref(),
+            kept_originals_line(2, true, false, "").as_deref(),
             Some("2 files would lose Dolby Vision or HDR10+ if re-encoded: replace mode does not convert them")
         );
         assert_eq!(
-            kept_originals_line(1, false, true).as_deref(),
+            kept_originals_line(1, false, true, "").as_deref(),
             Some("1 file would lose Dolby Vision or HDR10+ if re-encoded: --delete-source keeps its original")
         );
-        assert_eq!(kept_originals_line(2, false, false), None);
-        assert_eq!(kept_originals_line(0, true, true), None);
+        assert_eq!(kept_originals_line(2, false, false, ""), None);
+        assert_eq!(kept_originals_line(0, true, true, ""), None);
+        let line =
+            |replace, delete, choice| kept_originals_line(1, replace, delete, choice).unwrap();
+        assert!(line(true, false, "convert").ends_with("--data-loss convert replaces it"));
+        assert!(line(false, true, "convert").ends_with("--data-loss convert deletes its original"));
+        assert!(line(true, false, "keep")
+            .ends_with("--data-loss keep writes a new file and keeps the original"));
+        assert!(line(true, false, "skip").ends_with("--data-loss skip leaves it alone"));
     }
 
     // ── dovi_warning_lines ─────────────────────────────────────

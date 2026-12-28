@@ -531,7 +531,13 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
         .filter(|s| !(compat && is_font(s)));
     let had = wanted.count() + covers(source);
     let has = output.kind("attachment").count() + covers(output);
-    if has < had && !accepted.contains(&Loss::Attachments) {
+    // Accepting the loss of attached files gives up no cover image.
+    let lost = if accepted.contains(&Loss::Attachments) {
+        covers(output) < covers(source)
+    } else {
+        has < had
+    };
+    if lost {
         return Err(format!("the output has {has} of {had} attached files"));
     }
     for kind in ["video", "audio"] {
@@ -1430,5 +1436,18 @@ mod tests {
         assert!(compare(&source, &whole, false, &Losses::new()).is_err());
         let silent = scan(&["stream|index=0|codec_type=video"]);
         assert!(compare(&source, &silent, false, &accepted).is_err());
+    }
+
+    #[test]
+    fn accepting_the_loss_of_attached_files_keeps_the_cover() {
+        let source = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=attachment",
+            "stream|index=2|codec_type=video|disposition:attached_pic=1",
+        ]);
+        assert!(source.streams.iter().any(|s| s.cover_art));
+        let bare = scan(&["stream|index=0|codec_type=video"]);
+        let accepted = Losses::from([Loss::Attachments]);
+        assert!(compare(&source, &bare, false, &accepted).is_err());
     }
 }

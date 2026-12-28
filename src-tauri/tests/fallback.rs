@@ -132,6 +132,7 @@ printf encoded > "$last"
             full_colour: String::new(),
             interlaced: String::new(),
             data_loss: "ask".into(),
+            listed_losses: None,
             local_tmp: None,
             video_encoder: "h264_nvenc".into(),
             codec_family: "h264".into(),

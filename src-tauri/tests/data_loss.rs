@@ -22,16 +22,15 @@ fn ffmpeg(args: &[&str], out: &Path) {
 }
 
 fn replace(home: &Path, src: &Path, flags: &[&str]) -> String {
+    let bitrate: &[&str] = if flags.contains(&"-b") {
+        &[]
+    } else {
+        &["-b", "0.5"]
+    };
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
         .args(["--output-mode", "replace", "--overwrite", "yes"])
-        .args([
-            "--fallback",
-            "yes",
-            "--save-log",
-            "false",
-            "--bitrate",
-            "0.5",
-        ])
+        .args(["--fallback", "yes", "--save-log", "false"])
+        .args(bitrate)
         .args(flags)
         .arg(src)
         .env("HOME", home)
@@ -136,4 +135,94 @@ fn an_ordinary_file_is_not_said_to_lose_anything() {
     let out = replace(home.path(), &src, &["--data-loss", "skip"]);
     assert!(!out.contains("would lose"), "{out}");
     assert!(out.contains("Done: 1"), "{out}");
+}
+
+/// Profile 5 has no picture without its Dolby Vision layer.
+const P5: &[u8] = include_bytes!("fixtures/dv_p5.mkv");
+
+/// `P5` with its record saying 8.1, whose HDR10 base stands alone.
+fn p81() -> Vec<u8> {
+    let mut data = P5.to_vec();
+    let kind = data.windows(4).position(|w| w == b"dvcC").unwrap();
+    data[kind..kind + 4].copy_from_slice(b"dvvC");
+    let extra = kind
+        + data[kind..]
+            .windows(2)
+            .position(|w| w == [0x41, 0xed])
+            .unwrap();
+    // Element id, a size, two version bytes, then profile, level, flags, id.
+    let record = extra + 2 + data[extra + 2].leading_zeros() as usize + 1;
+    let at = record + 2;
+    let bits = u32::from_be_bytes([0, data[at], data[at + 1], data[at + 2]]);
+    let bits = (bits & 0x01_ff0f) | (8 << 17) | (1 << 4);
+    data[at..at + 3].copy_from_slice(&bits.to_be_bytes()[1..]);
+    data
+}
+
+fn dovi_profile(video: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-of", "csv=p=0"])
+        .args(["-show_entries", "stream_side_data=dv_profile"])
+        .arg(video)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn a_dolby_vision_file_with_no_base_picture_is_never_replaced() {
+    for flags in [["--no-hdr", "-b"], ["--compat", "-b"]] {
+        let Some((home, dir)) = case() else { return };
+        let src = dir.path().join("film.mkv");
+        std::fs::write(&src, P5).unwrap();
+        let [mode, b] = flags;
+        let out = replace(
+            home.path(),
+            &src,
+            &["--data-loss", "convert", mode, b, "0.05", "-e", "libx265"],
+        );
+        let kept = std::fs::read(&src).unwrap() == P5;
+        // Replaced only by an output that still is Dolby Vision.
+        let dolby = src.with_extension("mp4");
+        assert!(
+            kept || (dolby.is_file() && !dovi_profile(&dolby).is_empty()),
+            "{mode}: {out}"
+        );
+        assert!(out.contains("Done:"), "{out}");
+        assert!(!out.contains("loses Dolby Vision"), "{out}");
+    }
+}
+
+#[test]
+fn a_forced_re_encode_to_sdr_is_predicted() {
+    let Some((home, dir)) = case() else { return };
+    let src = dir.path().join("film.mkv");
+    std::fs::write(&src, p81()).unwrap();
+    // Below the bitrate, so only the tonemap makes this an encode.
+    let out = replace(home.path(), &src, &["--no-hdr", "-b", "50"]);
+    assert!(out.contains("would lose Dolby Vision"), "{out}");
+    assert!(out.contains("Failed: 0"), "{out}");
+    assert!(dir.path().join("output/film.mkv").is_file(), "{out}");
+    assert_eq!(std::fs::read(&src).unwrap(), p81(), "{out}");
+}
+
+#[test]
+fn an_accepted_dolby_vision_loss_leaves_no_record_behind() {
+    for container in ["mkv", "mp4"] {
+        let Some((home, dir)) = case() else { return };
+        let src = dir.path().join("film.mkv");
+        std::fs::write(&src, p81()).unwrap();
+        assert_eq!(dovi_profile(&src), "8");
+        let flags = [
+            "--data-loss",
+            "convert",
+            "--no-hdr",
+            "--container",
+            container,
+        ];
+        let out = replace(home.path(), &src, &flags);
+        let new = src.with_extension(container);
+        assert!(std::fs::read(&new).unwrap() != p81(), "{out}");
+        assert_eq!(dovi_profile(&new), "", "{container}: {out}");
+    }
 }

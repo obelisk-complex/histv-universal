@@ -666,6 +666,7 @@ fn run_clip(
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         local_tmp: None,
         video_encoder: encoder.into(),
         codec_family: "hevc".into(),
