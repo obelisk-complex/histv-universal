@@ -751,8 +751,8 @@ async fn test_encode(encoder_name: &str, size: &str) -> Option<tempfile::NamedTe
 enum CardChoice {
     /// On the card, on this render node if one was tried.
     Card(Option<String>),
-    /// No card takes this picture.
-    Software,
+    /// No card takes this picture, for this reason.
+    Software(String),
 }
 
 /// Which of `nodes` can encode a `size` picture of `pix_fmt` with `encoder`.
@@ -761,7 +761,6 @@ enum CardChoice {
 /// write 8 bits only), so those are tried here.
 async fn card_for_file(
     ffmpeg: impl Fn() -> tokio::process::Command,
-    sink: &dyn EventSink,
     encoder: &str,
     nodes: &[Option<String>],
     size: (u32, u32),
@@ -793,10 +792,9 @@ async fn card_for_file(
             .is_some()
         {
             let depth = if ten_bit { "10-bit " } else { "" };
-            sink.log(&format!(
-                "  {encoder} cannot encode this {w}x{h} {depth}picture: using software"
+            return CardChoice::Software(format!(
+                "{encoder} cannot encode this {w}x{h} {depth}picture"
             ));
-            return CardChoice::Software;
         }
     }
     CardChoice::Card(None)
@@ -1684,6 +1682,27 @@ fn mkv_dovi_tag_args(ext: &str, dovi_hevc_copy: bool) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+/// Fail a file that the forced encoder cannot take, for the reason `why`, as
+/// `--fallback no` allows no other encoder.
+fn refuse_software(
+    idx: usize,
+    queue: &mut [QueueItem],
+    why: &str,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) -> EncodeFileResult {
+    let msg = format!(
+        "  ERROR: {}: Not converted: {why}, and --fallback no does not allow a software encoder",
+        queue[idx].file_name
+    );
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::Failed;
+    sink.queue_item_updated(idx, "Failed");
+    EncodeFileResult::Failed
 }
 
 /// Result of encoding a single file, returned by `encode_single_file`.
@@ -2621,15 +2640,26 @@ async fn encode_single_file(
     let keeps_depth = !settings.compatibility_mode
         && !is_image_source
         && crate::probe::is_high_bit_depth(&item_pix_fmt);
+    // `--fallback no`: a forced encoder is not swapped for another. Why it
+    // cannot take this file is kept, and stops it if it has to be encoded.
+    let stays =
+        |encoder: &str| encoder == settings.video_encoder && batch_control.software_refused();
+    let mut unable = None;
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
-        sink.log("  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit");
-        resolved.encoder_name = software_fallback("h264").to_string();
+        if stays(&resolved.encoder_name) {
+            unable = Some(format!(
+                "{} writes 8-bit and this source is 10-bit",
+                resolved.encoder_name
+            ));
+        } else {
+            sink.log(
+                "  10-bit H.264 source: using libx264, as hardware H.264 encoders write 8-bit",
+            );
+            resolved.encoder_name = software_fallback("h264").to_string();
+        }
     }
     // AMD's AV1 encoder codes only some sizes exactly. One that was forced
     // without passing detection is assumed to be such a one.
-    // Under `--fallback no` a forced one is not swapped: the size it would pad
-    // is kept here, and the file fails if it has to be encoded.
-    let mut refused_size = None;
     if resolved.encoder_name == "av1_vaapi" {
         let pads = detected_encoders
             .iter()
@@ -2637,8 +2667,8 @@ async fn encode_single_file(
             .is_none_or(|e| e.pads_sizes);
         let (w, h) = shown_size(&queue[idx].probe);
         if pads && !(w.is_multiple_of(64) && h.is_multiple_of(16)) {
-            if settings.video_encoder == "av1_vaapi" && batch_control.software_refused() {
-                refused_size = Some((w, h));
+            if stays(&resolved.encoder_name) {
+                unable = Some(format!("av1_vaapi would pad this {w}x{h} picture"));
             } else {
                 sink.log(&format!(
                     "  av1_vaapi would pad this {w}x{h} picture: using libsvtav1"
@@ -2904,16 +2934,8 @@ async fn encode_single_file(
         decision
     };
 
-    if let Some((w, h)) = refused_size.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
-        let msg = format!(
-            "  ERROR: {item_file_name}: Not converted: av1_vaapi would pad this {w}x{h} picture, \
-             and --fallback no does not allow a software encoder"
-        );
-        sink.log(&msg);
-        write_log(log_writer, &msg);
-        queue[idx].status = QueueItemStatus::Failed;
-        sink.queue_item_updated(idx, "Failed");
-        return EncodeFileResult::Failed;
+    if let Some(why) = unable.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
+        return refuse_software(idx, queue, &why, log_writer, write_log, sink);
     }
 
     // A card that passed detection may still not take this file.
@@ -2923,7 +2945,6 @@ async fn encode_single_file(
         let nodes = nodes_to_try(&file_encoder);
         match card_for_file(
             ffbin::ffmpeg_command,
-            sink,
             &file_encoder,
             &nodes,
             size,
@@ -2932,7 +2953,11 @@ async fn encode_single_file(
         .await
         {
             CardChoice::Card(node) => render_node = node,
-            CardChoice::Software => {
+            CardChoice::Software(why) => {
+                if stays(&file_encoder) {
+                    return refuse_software(idx, queue, &why, log_writer, write_log, sink);
+                }
+                sink.log(&format!("  {why}: using software"));
                 file_encoder = sw_fallback.clone();
                 is_sw = true;
                 // What a VAAPI encoder could not keep, software can.
@@ -7568,9 +7593,12 @@ esac
             .iter()
             .map(|n| Some(format!("/dev/dri/{n}")))
             .collect();
-        let sink = RecordingSink::new();
-        let choice = card_for_file(stub, &sink, "hevc_vaapi", &nodes, size, pix_fmt).await;
-        (choice, sink.take_logs())
+        let choice = card_for_file(stub, "hevc_vaapi", &nodes, size, pix_fmt).await;
+        let logs = match &choice {
+            CardChoice::Software(reason) => vec![reason.clone()],
+            CardChoice::Card(_) => Vec::new(),
+        };
+        (choice, logs)
     }
 
     #[cfg(target_os = "linux")]
@@ -7583,7 +7611,7 @@ esac
     async fn a_picture_no_card_takes_is_encoded_in_software() {
         let nodes = ["renderD128", "renderD129"];
         let (choice, logs) = picks(&nodes, (320, 240), "yuv420p").await;
-        assert_eq!(choice, CardChoice::Software);
+        assert!(matches!(choice, CardChoice::Software(_)), "{choice:?}");
         assert_eq!(logs.len(), 1, "{logs:?}");
 
         let (choice, logs) = picks(&nodes, (640, 360), "yuv420p").await;
@@ -7598,7 +7626,7 @@ esac
         assert_eq!(choice, card("renderD129"));
 
         let (choice, logs) = picks(&["renderD128"], (1920, 1080), "p010le").await;
-        assert_eq!(choice, CardChoice::Software);
+        assert!(matches!(choice, CardChoice::Software(_)), "{choice:?}");
         assert_eq!(logs.len(), 1, "{logs:?}");
     }
 
