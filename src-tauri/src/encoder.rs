@@ -2152,7 +2152,7 @@ async fn time_encode(
 enum CardChoice {
     /// On the card, in this slot if one was tried.
     Card(Option<gpu::Slot>),
-    /// No card takes this picture; the line says so.
+    /// No card takes this picture, for this reason.
     Software(String),
 }
 
@@ -2195,7 +2195,7 @@ async fn card_for_file(
         {
             let depth = if ten_bit { "10-bit " } else { "" };
             return CardChoice::Software(format!(
-                "  {encoder} cannot encode this {w}x{h} {depth}picture: using software"
+                "{encoder} cannot encode this {w}x{h} {depth}picture"
             ));
         }
     }
@@ -3328,6 +3328,27 @@ fn ask_overwrite(batch_control: &dyn BatchControl, path: &str) -> OverwriteAnswe
     }
 }
 
+/// Fail a file that the forced encoder cannot take, for the reason `why`, as
+/// `--fallback no` allows no other encoder.
+fn refuse_software(
+    idx: usize,
+    queue: &mut [QueueItem],
+    why: &str,
+    log_writer: &mut Option<std::io::BufWriter<std::fs::File>>,
+    write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
+    sink: &dyn EventSink,
+) -> EncodeFileResult {
+    let msg = format!(
+        "  ERROR: {}: Not converted: {why}, and --fallback no does not allow a software encoder",
+        queue[idx].file_name
+    );
+    sink.log(&msg);
+    write_log(log_writer, &msg);
+    queue[idx].status = QueueItemStatus::Failed;
+    sink.queue_item_updated(idx, "Failed");
+    EncodeFileResult::Failed
+}
+
 /// Running totals for the batch summary.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct BatchCounts {
@@ -4326,9 +4347,21 @@ async fn encode_single_file(
     let keeps_depth = !settings.compatibility_mode
         && !is_image_source
         && crate::probe::is_high_bit_depth(&item_pix_fmt);
+    // `--fallback no`: a forced encoder is not swapped for another. Why it
+    // cannot take this file is kept, and stops it if it has to be encoded.
+    let stays =
+        |encoder: &str| encoder == settings.video_encoder && batch_control.software_refused();
+    let mut unable = None;
     if keeps_depth && resolved.encoder_name.starts_with("h264_") {
-        sink.log("  10-bit source: using libx264, as hardware H.264 encoders write 8-bit");
-        resolved.encoder_name = software_fallback("h264").to_string();
+        if stays(&resolved.encoder_name) {
+            unable = Some(format!(
+                "{} writes 8-bit and this source is 10-bit",
+                resolved.encoder_name
+            ));
+        } else {
+            sink.log("  10-bit source: using libx264, as hardware H.264 encoders write 8-bit");
+            resolved.encoder_name = software_fallback("h264").to_string();
+        }
     }
 
     // Per-file pixel format and optional tonemap filter (#1, #2).
@@ -4396,6 +4429,10 @@ async fn encode_single_file(
         decision
     };
 
+    if let Some(why) = unable.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
+        return refuse_software(idx, queue, &why, log_writer, write_log, sink);
+    }
+
     // A card that passed detection may still not take this file.
     let mut card = None;
     let mut card_note = None;
@@ -4417,8 +4454,11 @@ async fn encode_single_file(
         .await
         {
             CardChoice::Card(slot) => card = slot,
-            CardChoice::Software(line) => {
-                card_note = Some(line);
+            CardChoice::Software(why) => {
+                if stays(&resolved.encoder_name) {
+                    return refuse_software(idx, queue, &why, log_writer, write_log, sink);
+                }
+                card_note = Some(format!("  {why}: using software"));
                 resolved.encoder_name = software_fallback(&resolved.codec_family).to_string();
             }
         }
@@ -4433,28 +4473,19 @@ async fn encode_single_file(
         // The size the encoder is handed: odd sides are padded to even.
         let (width, height) = ((width + 1) & !1, (height + 1) & !1);
         if !encoder_writes_size_on(&resolved.encoder_name, card.as_ref(), width, height).await {
-            // `--fallback no`: a forced encoder is not swapped for another.
             // A copy needs no encoder, so it goes ahead.
-            if resolved.encoder_name == settings.video_encoder && batch_control.software_refused() {
-                if !matches!(decision, EncodeDecision::Copy) {
-                    let msg = format!(
-                        "  ERROR: {item_file_name}: Not converted: {} cannot write \
-                         {width}x{height} exactly, and --fallback no does not allow a software \
-                         encoder",
-                        resolved.encoder_name
-                    );
-                    sink.log(&msg);
-                    write_log(log_writer, &msg);
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
-                }
-            } else {
+            if !stays(&resolved.encoder_name) {
                 sink.log(&format!(
                     "  {} cannot write {width}x{height} exactly - using libsvtav1",
                     resolved.encoder_name
                 ));
                 resolved.encoder_name = software_fallback("av1").to_string();
+            } else if !matches!(decision, EncodeDecision::Copy) {
+                let why = format!(
+                    "{} cannot write {width}x{height} exactly",
+                    resolved.encoder_name
+                );
+                return refuse_software(idx, queue, &why, log_writer, write_log, sink);
             }
         }
     }
