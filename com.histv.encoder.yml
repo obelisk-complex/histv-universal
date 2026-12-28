@@ -54,7 +54,7 @@ modules:
       # For local builds, use type: dir.  For Flathub, switch to:
       #   type: git
       #   url: https://github.com/obelisk-complex/histv-universal.git
-      #   tag: v2.6.0
+      #   tag: v3.0.0-dev.1
       - type: dir
         path: .
       - cargo-sources.json

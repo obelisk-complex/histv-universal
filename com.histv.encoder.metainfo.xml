@@ -100,6 +100,12 @@
   </content_rating>
 
   <releases>
+    <release version="3.0.0~dev.1" date="2026-12-27" type="development">
+      <url>https://github.com/obelisk-complex/histv-universal/releases/tag/v3.0.0-dev.1</url>
+      <description>
+        <p>Pre-release. Finds more graphics card encoders, chooses between cards on Linux, and keeps cover art beside custom tags.</p>
+      </description>
+    </release>
     <release version="2.6.0" date="2026-04-13">
       <description>
         <p>Fix VAAPI/QSV GPU encoder detection on Linux: hardware device initialisation flags were missing from test-encode and production ffmpeg invocations, causing all hardware encoding to fail silently.</p>
