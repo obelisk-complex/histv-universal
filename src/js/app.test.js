@@ -545,7 +545,8 @@ describe('Start-up', () => {
 describe('Choosing what a conversion keeps', () => {
   const found = { colourFiles: 2, interlacedFiles: 0, interlacedCodec: '' };
   const asking = (questions = found) => {
-    const app = loadApp({ replies: { encode_questions: () => Promise.resolve(questions) } });
+    const app = loadApp({ replies: { encode_questions: () =>
+      Promise.resolve(typeof questions === 'function' ? questions() : questions) } });
     app.$('#sel-full-colour').value = 'ask';
     app.$('#sel-interlaced').value = 'ask';
     let buttons = [];
@@ -577,6 +578,39 @@ describe('Choosing what a conversion keeps', () => {
     assert.equal(app.$('#choice-body').textContent, 'a.mkv: transparency');
     await choose(1);
     assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
+  });
+
+  const lossy = { losses: [{ name: 'a.mkv', path: '/v/a.mkv', losses: ['transparency'] }] };
+
+  it('accepts a loss for the files it listed and no others', async () => {
+    const { app, choose } = asking(lossy);
+    app.$('#sel-data-loss').value = 'ask';
+    await app.click('#btn-start');
+    await choose(0);
+    const sent = app.startCalls()[0].args.settings;
+    assert.equal(sent.dataLoss, 'convert');
+    assert.equal(JSON.stringify(sent.listedLosses), '{"/v/a.mkv":["transparency"]}');
+  });
+
+  it('accepts a remembered choice for every file', async () => {
+    const { app, choose } = asking(lossy);
+    app.$('#sel-data-loss').value = 'ask';
+    await app.click('#btn-start');
+    app.$('#choice-remember').checked = true;
+    await choose(0);
+    assert.equal(app.startCalls()[0].args.settings.listedLosses, null);
+  });
+
+  it('lists losses for the answers already given', async () => {
+    const asked = [];
+    const { app, choose } = asking(() => {
+      asked.push(app.$('#sel-full-colour').value);
+      return { colourFiles: 1, losses: lossy.losses };
+    });
+    app.$('#sel-data-loss').value = 'ask';
+    await app.click('#btn-start');
+    await choose(1);
+    assert.equal(asked.length, 2);
   });
 
   it('remembers the choice when told not to show it again', async () => {

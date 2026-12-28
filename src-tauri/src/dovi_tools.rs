@@ -1253,7 +1253,17 @@ mod tests {
         )
         .unwrap();
         let exe = install_deb_contents(unpacked.path(), bin.path(), &yes).unwrap();
-        assert!(can_execute(&exe));
+        // A child another test forks while the wrapper is being written holds
+        // it open for writing until that child execs, and until then Linux
+        // refuses to run it.
+        let runs = (0..100).any(|_| {
+            let ran = can_execute(&exe);
+            if !ran {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            ran
+        });
+        assert!(runs);
     }
 
     #[cfg(all(feature = "downloader", target_os = "linux"))]

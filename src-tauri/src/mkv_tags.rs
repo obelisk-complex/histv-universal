@@ -431,6 +431,56 @@ pub fn dovi_record(path: &Path) -> Option<(u8, u8)> {
     }
 }
 
+/// Voids the Dolby Vision record of each video track, in place. For an output
+/// whose pictures no longer carry Dolby Vision, to which ffmpeg 6.1 copies
+/// the source's record all the same.
+pub fn drop_dovi_record(path: &Path) -> std::io::Result<()> {
+    let mut file = std::fs::File::options().read(true).write(true).open(path)?;
+    for (start, end) in dovi_record_spans(&mut file).unwrap_or_default() {
+        // A Void element of the same length: its id, then a size as wide as
+        // the length leaves room for.
+        let width = (end - start - 1).min(8);
+        let size = (end - start - 1 - width) | 1 << (7 * width);
+        file.seek(SeekFrom::Start(start))?;
+        file.write_all(&[0xEC])?;
+        file.write_all(&size.to_be_bytes()[8 - width as usize..])?;
+    }
+    Ok(())
+}
+
+/// Where each Dolby Vision mapping of the tracks starts and ends.
+fn dovi_record_spans(file: &mut std::fs::File) -> Option<Vec<(u64, u64)>> {
+    let len = file.metadata().ok()?.len();
+    let ebml = read_element_header(file).ok()?;
+    file.seek(SeekFrom::Current(i64::try_from(ebml.data_size).ok()?))
+        .ok()?;
+    let segment = read_element_header(file).ok()?;
+    if segment.id != ID_SEGMENT {
+        return None;
+    }
+    let tracks = find_child(file, ID_TRACKS, len).ok()??;
+    let tracks_end = file.stream_position().ok()?.checked_add(tracks.data_size)?;
+    let mut spans = Vec::new();
+    while let Some(entry) = find_child(file, ID_TRACK_ENTRY, tracks_end).ok()? {
+        let entry_end = file.stream_position().ok()?.checked_add(entry.data_size)?;
+        while file.stream_position().ok()? < entry_end {
+            let start = file.stream_position().ok()?;
+            let child = read_element_header(file).ok()?;
+            let data = file.stream_position().ok()?;
+            let end = data.checked_add(child.data_size)?;
+            if child.id == ID_BLOCK_ADDITION_MAPPING {
+                let kind = find_child(file, ID_BLOCK_ADD_ID_TYPE, end).ok()?;
+                let kind = kind.and_then(|k| read_uint(file, k.data_size).ok());
+                if matches!(kind, Some(0x6476_6343 | 0x6476_7643)) {
+                    spans.push((start, end));
+                }
+            }
+            file.seek(SeekFrom::Start(end)).ok()?;
+        }
+    }
+    Some(spans)
+}
+
 /// The record among a track entry's block addition mappings.
 fn dovi_mapping(file: &mut std::fs::File, entry_end: u64) -> Option<(u8, u8)> {
     loop {

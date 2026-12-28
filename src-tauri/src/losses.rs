@@ -50,6 +50,23 @@ pub fn list(losses: &Losses) -> String {
     names.join(", ")
 }
 
+/// Whether the base layer of a Dolby Vision file is a picture on its own.
+/// Without one, dropping Dolby Vision breaks the output, which is never a
+/// choice: profile 5, and any stream whose record names no compatible base.
+pub fn dovi_base_stands(profile: u8, compat: Option<u8>) -> bool {
+    profile != 5 && matches!(compat, Some(1 | 2 | 4 | 6))
+}
+
+/// Whether every one of `lost` was accepted for the source at `path`.
+pub fn listed(settings: &BatchSettings, path: &str, lost: &Losses) -> bool {
+    let Some(listed) = &settings.listed_losses else {
+        return true;
+    };
+    listed
+        .get(path)
+        .is_some_and(|names| lost.iter().all(|l| names.iter().any(|n| n == l.name())))
+}
+
 /// Whether the batch would remove or write over originals.
 pub fn originals_at_stake(settings: &BatchSettings) -> bool {
     settings.output_mode == "replace" || settings.delete_source
@@ -72,13 +89,34 @@ pub async fn predict(
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    let resolved =
+    let mut resolved =
         crate::encoder::resolve_file_settings(&probe.video_codec, &source_ext, settings, encoders);
     let preserve_hdr = settings.pix_fmt == "p010le";
     let ext = crate::encoder::resolve_output_ext(&item.full_path, probe, settings, preserve_hdr);
     let mp4 = ext == "mp4";
     let compat = settings.compatibility_mode;
-    let encodes = compat || !crate::encoder::copies_video(probe, settings);
+    // A stream copy is also given up to tonemap HDR to SDR, and for
+    // compatibility mode.
+    let tonemaps = probe.is_hdr && (!preserve_hdr || compat);
+    let encodes = tonemaps
+        || (compat && !crate::probe::is_compat_video(path))
+        || !crate::encoder::copies_video(probe, settings);
+
+    // The answers about interlaced and full colour files change the encoder.
+    let interlaced = encodes && matches!(crate::fidelity::fields(path).await, Ok(Some(_)));
+    if interlaced && resolved.codec_family != "h264" && settings.interlaced != "keep-codec" {
+        if settings.interlaced == "skip" {
+            return found;
+        }
+        resolved.codec_family = "h264".into();
+        resolved.encoder_name = crate::encoder::software_fallback("h264").into();
+    }
+    if settings.full_colour == "preserve"
+        && crate::fidelity::full_colour(&probe.pix_fmt)
+        && resolved.codec_family != "av1"
+    {
+        resolved.encoder_name = crate::encoder::software_fallback(&resolved.codec_family).into();
+    }
     let codec = resolved.codec_family.as_str();
 
     if encodes {
@@ -88,7 +126,10 @@ pub async fn predict(
             && caps.can_process_dovi
             && caps.can_package_dovi_mp4
             && !sdr;
-        if probe.dovi_profile.is_some() && !tier1 {
+        if probe
+            .dovi_profile
+            .is_some_and(|p| !tier1 && dovi_base_stands(p, probe.dovi_bl_compat_id))
+        {
             found.insert(Loss::DolbyVision);
         }
         if probe.has_hdr10plus && (sdr || tier1 || codec != "hevc" || !caps.can_process_hdr10plus) {
@@ -241,5 +282,36 @@ impl BatchControl for Uninterrupted {
     fn set_hw_fallback_offered(&self) {}
     fn fallback_prompt(&self, _: &str) -> String {
         "no".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_covers_the_listed_files_and_losses_only() {
+        let mut settings = crate::test_helpers::default_settings();
+        let lost = Losses::from([Loss::Tags, Loss::Captions]);
+        assert!(listed(&settings, "/v/a.mkv", &lost));
+        let names = vec![Loss::Tags.name().to_string()];
+        settings.listed_losses = Some([("/v/a.mkv".to_string(), names)].into());
+        assert!(listed(&settings, "/v/a.mkv", &Losses::from([Loss::Tags])));
+        assert!(!listed(&settings, "/v/a.mkv", &lost));
+        assert!(!listed(
+            &settings,
+            "/v/added.mkv",
+            &Losses::from([Loss::Tags])
+        ));
+    }
+
+    #[test]
+    fn only_a_base_that_stands_alone_makes_dolby_vision_a_choice() {
+        assert!(dovi_base_stands(8, Some(1)));
+        assert!(dovi_base_stands(8, Some(4)));
+        assert!(dovi_base_stands(7, Some(6)));
+        assert!(!dovi_base_stands(5, Some(1)));
+        assert!(!dovi_base_stands(10, Some(0)));
+        assert!(!dovi_base_stands(8, None));
     }
 }

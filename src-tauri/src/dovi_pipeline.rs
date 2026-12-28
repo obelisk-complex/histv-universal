@@ -28,6 +28,8 @@ pub struct ExtractedRpus {
     pub source_profile: u8,
     /// Whether profile conversion to 8.1 was applied.
     pub converted_to_81: bool,
+    /// Base-layer compatibility id of the source (8.1 PQ, 8.2 SDR, 8.4 HLG).
+    pub source_compat: Option<u8>,
     /// Some RPUs were not read, converted or matched to their pictures.
     pub incomplete: bool,
 }
@@ -158,6 +160,7 @@ pub async fn extract_rpus(
         rpus: rpu_payloads,
         source_profile: dovi_profile,
         converted_to_81: conversion_applied,
+        source_compat: dovi_bl_compat_id,
         incomplete,
     })
 }
@@ -335,16 +338,11 @@ pub async fn inject_and_package(
     // Step 4: Package with MP4Box
     sink.log("  DV: Packaging with MP4Box (DV container flags)...");
 
-    let (dv_profile_num, dv_compat) = if rpus.converted_to_81 {
-        (8, 1)
-    } else {
-        match rpus.source_profile {
-            5 => (5, 0),
-            7 => (7, 6),
-            8 => (8, 1),
-            _ => (8, 1),
-        }
-    };
+    let (dv_profile_num, dv_compat) = dv_profile_mapping(
+        rpus.source_profile,
+        rpus.source_compat,
+        rpus.converted_to_81,
+    );
 
     let dv_profile_str = format!("dvhe.{:02}.{:02}", dv_profile_num, dv_compat);
 
@@ -479,14 +477,26 @@ pub fn needs_profile_conversion(dovi_profile: u8, dovi_bl_compat_id: Option<u8>)
 }
 
 /// Map source profile + conversion state to (profile_num, compat_id) for MP4Box.
-pub fn dv_profile_mapping(source_profile: u8, converted_to_81: bool) -> (u8, u8) {
+///
+/// Profile 8 keeps its base-layer compatibility id (1 HDR10, 2 SDR, 4 HLG);
+/// labelling an HLG 8.4 stream as 8.1 tells players the base layer is PQ.
+pub fn dv_profile_mapping(
+    source_profile: u8,
+    source_compat: Option<u8>,
+    converted_to_81: bool,
+) -> (u8, u8) {
     if converted_to_81 {
         (8, 1)
     } else {
         match source_profile {
             5 => (5, 0),
             7 => (7, 6),
-            8 => (8, 1),
+            8 => (
+                8,
+                source_compat
+                    .filter(|c| matches!(c, 1 | 2 | 4))
+                    .unwrap_or(1),
+            ),
             _ => (8, 1),
         }
     }
@@ -543,30 +553,36 @@ mod tests {
 
     #[test]
     fn test_mapping_converted_to_81() {
-        assert_eq!(dv_profile_mapping(5, true), (8, 1));
-        assert_eq!(dv_profile_mapping(7, true), (8, 1));
-        assert_eq!(dv_profile_mapping(8, true), (8, 1));
+        assert_eq!(dv_profile_mapping(5, None, true), (8, 1));
+        assert_eq!(dv_profile_mapping(7, None, true), (8, 1));
+        assert_eq!(dv_profile_mapping(8, None, true), (8, 1));
     }
 
     #[test]
     fn test_mapping_profile5_not_converted() {
-        assert_eq!(dv_profile_mapping(5, false), (5, 0));
+        assert_eq!(dv_profile_mapping(5, None, false), (5, 0));
     }
 
     #[test]
     fn test_mapping_profile7_not_converted() {
-        assert_eq!(dv_profile_mapping(7, false), (7, 6));
+        assert_eq!(dv_profile_mapping(7, None, false), (7, 6));
     }
 
     #[test]
     fn test_mapping_profile8_not_converted() {
-        assert_eq!(dv_profile_mapping(8, false), (8, 1));
+        assert_eq!(dv_profile_mapping(8, None, false), (8, 1));
     }
 
     #[test]
     fn test_mapping_unknown_profile_fallback() {
-        assert_eq!(dv_profile_mapping(10, false), (8, 1));
-        assert_eq!(dv_profile_mapping(0, false), (8, 1));
+        assert_eq!(dv_profile_mapping(10, None, false), (8, 1));
+        assert_eq!(dv_profile_mapping(0, None, false), (8, 1));
+    }
+
+    #[test]
+    fn test_mapping_keeps_the_base_of_profile_8() {
+        assert_eq!(dv_profile_mapping(8, Some(2), false), (8, 2));
+        assert_eq!(dv_profile_mapping(8, Some(4), false), (8, 4));
     }
 
     // ── dv_profile_string ──────────────────────────────────────

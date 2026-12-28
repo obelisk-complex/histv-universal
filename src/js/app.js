@@ -2506,10 +2506,28 @@
         interlaced: selInterlaced.value,
         dataLoss: selDataLoss.value,
       };
-      for (const dialog of choiceDialogs(found || {}, saved)) {
+      const dialogs = choiceDialogs(found || {}, saved);
+      for (let n = 0; n < dialogs.length; n++) {
+        let dialog = dialogs[n];
+        // What a file would lose depends on the answers before this one.
+        if (dialog.key === 'dataLoss' && n > 0) {
+          try {
+            found = await invoke('encode_questions', { settings: batchSettings() });
+          } catch (e) {
+            console.error('Encode questions error:', e);
+            return true;
+          }
+          dialog = choiceDialogs(found || {}, saved).find(d => d.key === 'dataLoss');
+          if (!dialog) break;
+        }
         const answer = await showChoiceDialog(dialog);
         if (!answer) return false;
         batchChoices[dialog.key] = answer.value;
+        // Unless remembered, "convert" covers the files listed here alone.
+        if (dialog.key === 'dataLoss' && !answer.remember) {
+          batchChoices.listedLosses =
+            Object.fromEntries(found.losses.map(f => [f.path, f.losses]));
+        }
         if (answer.remember) {
           selects[dialog.key].value = answer.value;
           scheduleConfigSave();
@@ -2546,6 +2564,7 @@
         fullColour: batchChoices.fullColour || selFullColour.value,
         interlaced: batchChoices.interlaced || selInterlaced.value,
         dataLoss: batchChoices.dataLoss || selDataLoss.value,
+        listedLosses: batchChoices.listedLosses || null,
       };
     }
 

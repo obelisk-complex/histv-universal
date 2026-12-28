@@ -234,6 +234,7 @@ async fn replace(size: &str, encoders: &[EncoderInfo]) -> (QueueItemStatus, Stri
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         video_encoder: "auto".into(),
         codec_family: "auto".into(),
         audio_encoder: "auto".into(),

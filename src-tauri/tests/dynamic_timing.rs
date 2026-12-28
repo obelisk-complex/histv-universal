@@ -442,6 +442,7 @@ fn replace_with_audio(meta: Meta, ext: &str, audio: &str, seconds: &dyn Fn(usize
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         video_encoder: "libx265".into(),
         codec_family: "hevc".into(),
         audio_encoder: "auto".to_string(),

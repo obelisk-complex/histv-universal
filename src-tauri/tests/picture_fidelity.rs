@@ -110,6 +110,7 @@ fn settings(encoder: &str, case: &Case) -> BatchSettings {
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         video_encoder: encoder.into(),
         codec_family: "hevc".into(),
         audio_encoder: "auto".into(),

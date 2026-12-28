@@ -157,6 +157,7 @@ fn settings(mode: &str, out: &Path, encoder: &str, family: &str) -> BatchSetting
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         video_encoder: encoder.to_string(),
         codec_family: family.to_string(),
         audio_encoder: "auto".to_string(),

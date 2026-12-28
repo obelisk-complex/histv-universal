@@ -289,6 +289,7 @@ pub struct Questions {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FileLosses {
     pub name: String,
+    pub path: String,
     pub losses: Vec<&'static str>,
 }
 
@@ -306,6 +307,7 @@ pub async fn questions(
             if !lost.is_empty() {
                 found.losses.push(FileLosses {
                     name: item.file_name.clone(),
+                    path: item.full_path.clone(),
                     losses: lost.iter().map(|l| l.name()).collect(),
                 });
             }

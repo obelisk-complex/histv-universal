@@ -137,6 +137,7 @@ async fn check(root: &Path, cases: &[Case]) {
                 full_colour: String::new(),
                 interlaced: String::new(),
                 data_loss: "ask".into(),
+                listed_losses: None,
                 video_encoder: chosen.into(),
                 codec_family: "auto".into(),
                 audio_encoder: "auto".into(),

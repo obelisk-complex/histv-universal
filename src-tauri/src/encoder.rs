@@ -1399,7 +1399,26 @@ pub fn mark_kept_originals(
             });
         }
     }
+    // A Dolby Vision or HDR10+ loss is the user's to choose, unless dropping
+    // Dolby Vision would leave no picture.
+    let removes = settings.output_mode == "replace";
+    let chosen = match settings.data_loss.as_str() {
+        "convert" if removes => "replaced if re-encoded",
+        "convert" => "original deleted if re-encoded",
+        "keep" => "original kept beside a new file if re-encoded",
+        "skip" => "skipped",
+        _ if removes => "you choose before it is replaced",
+        _ => "you choose before it is deleted",
+    };
     for w in warnings {
+        let choice = !w.source_type.ends_with("-bit video")
+            && !queue.iter().any(|item| {
+                item.file_name == w.file_name
+                    && item.probe.dovi_profile.is_some_and(|p| {
+                        !crate::losses::dovi_base_stands(p, item.probe.dovi_bl_compat_id)
+                    })
+            });
+        let outcome = if choice { chosen } else { outcome };
         w.actual_outcome = format!("{}, {outcome}", w.actual_outcome);
     }
 }
@@ -1452,6 +1471,8 @@ pub struct BatchRequest {
     pub interlaced: String,
     #[serde(default = "batch_req_default_data_loss")]
     pub data_loss: String,
+    #[serde(default)]
+    pub listed_losses: Option<std::collections::HashMap<String, Vec<String>>>,
     // GUI-only post-batch fields (not part of BatchSettings)
     #[serde(default)]
     pub show_toast: bool,
@@ -1528,6 +1549,7 @@ impl BatchRequest {
             full_colour: self.full_colour,
             interlaced: self.interlaced,
             data_loss: self.data_loss,
+            listed_losses: self.listed_losses,
         }
     }
 }
@@ -1562,6 +1584,9 @@ pub struct BatchSettings {
     /// What to do with a file that would lose extra data and whose original
     /// is at stake: "convert", "keep", "skip" or "ask", which keeps.
     pub data_loss: String,
+    /// The losses the user was shown, by source path, when "convert" was
+    /// answered for this batch alone. None when it covers every file.
+    pub listed_losses: Option<std::collections::HashMap<String, Vec<String>>>,
     pub video_encoder: String,
     pub codec_family: String,
     pub audio_encoder: String,
@@ -3182,6 +3207,10 @@ async fn encode_single_file(
     // where the original bitstream (and its DV/HDR10+ data) is preserved.
     let is_copy = matches!(decision, EncodeDecision::Copy);
 
+    // ffmpeg 6.1 copies the source's Dolby Vision record to an encode that
+    // carries none of its data.
+    let drops_dovi = !is_copy && item_dovi_profile.is_some() && !is_dovi_tier1;
+
     // Metadata this encode cannot keep at all.
     let sdr = !preserve_hdr || settings.compatibility_mode;
     if !is_copy && item_dovi_profile.is_some() && !is_dovi_tier1 {
@@ -3705,6 +3734,9 @@ async fn encode_single_file(
             crate::fidelity::pad_even(&mut ffmpeg_args);
         }
         crate::fidelity::keep_args(&mut ffmpeg_args, fields);
+        if drops_dovi {
+            no_dovi_record_args(&mut ffmpeg_args);
+        }
         insert_before_output(&mut ffmpeg_args, &tag_args);
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
@@ -3969,6 +4001,9 @@ async fn encode_single_file(
                     crate::fidelity::pad_even(&mut sw_args);
                 }
                 crate::fidelity::keep_args(&mut sw_args, fields);
+                if drops_dovi {
+                    no_dovi_record_args(&mut sw_args);
+                }
                 insert_before_output(&mut sw_args, &tag_args);
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
@@ -4054,6 +4089,14 @@ async fn encode_single_file(
     // ── Post-encode processing ──
     // It installs the staged file, or keeps it and logs its path. Until it
     // returns, the guard still removes the file if the app closes.
+    if drops_dovi && ext == "mkv" {
+        if let Err(e) = crate::mkv_tags::drop_dovi_record(&temp_output_file) {
+            sink.log(&format!(
+                "  WARNING: Could not remove the Dolby Vision record: {e}"
+            ));
+        }
+    }
+
     let success = handle_post_encode(
         idx,
         queue,
@@ -4565,10 +4608,15 @@ async fn run_encode_loop_impl(
             } else {
                 Default::default()
             };
+            // A file added after the answer keeps its original.
+            let choice = match settings.data_loss.as_str() {
+                "convert" if !crate::losses::listed(settings, &original.full_path, &lost) => "keep",
+                choice => choice,
+            };
             let mut loss = MetadataLoss::default();
             if !lost.is_empty() {
                 let names = crate::losses::list(&lost);
-                let msg = match settings.data_loss.as_str() {
+                let msg = match choice {
                     "convert" => format!(
                         "  {}: converting anyway, which loses {names}",
                         original.file_name
@@ -4584,7 +4632,7 @@ async fn run_encode_loop_impl(
                 };
                 sink.log(&msg);
                 write_log(&mut log_writer, &msg);
-                match settings.data_loss.as_str() {
+                match choice {
                     "convert" => loss.accepted = lost,
                     "skip" => {
                         queue[idx].status = QueueItemStatus::Skipped;
@@ -5315,6 +5363,17 @@ fn timed_text_args(tags: &crate::tags::Tags) -> Vec<String> {
         .filter(|(_, track)| track.codec == "mov_text")
         .flat_map(|(i, _)| [format!("-c:s:{i}"), "srt".to_string()])
         .collect()
+}
+
+/// Keeps the source's Dolby Vision record out of a re-encode that has none of
+/// its data. MP4 takes the record only under "-strict unofficial"; Matroska
+/// takes it regardless, so it is voided afterwards, which needs no checksums.
+fn no_dovi_record_args(args: &mut Vec<String>) {
+    if args.last().is_some_and(|o| o.ends_with(".mkv")) {
+        insert_before_output(args, &["-write_crc32".into(), "0".into()]);
+    } else if let Some(i) = args.iter().position(|a| a == "-strict") {
+        args.drain(i..(i + 2).min(args.len()));
+    }
 }
 
 fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
@@ -6339,11 +6398,11 @@ mod tests {
         };
         assert_eq!(
             outcome("replace", false),
-            "HDR10 fallback (DV tools not found), not replaced if re-encoded"
+            "HDR10 fallback (DV tools not found), you choose before it is replaced"
         );
         assert_eq!(
             outcome("folder", true),
-            "HDR10 fallback (DV tools not found), original kept if re-encoded"
+            "HDR10 fallback (DV tools not found), you choose before it is deleted"
         );
         assert_eq!(
             outcome("folder", false),
@@ -6362,7 +6421,7 @@ mod tests {
         mark_kept_originals(&mut warnings, &queue, sdr, &settings);
         assert_eq!(
             warnings[0].actual_outcome,
-            "SDR conversion, not replaced if re-encoded"
+            "SDR conversion, you choose before it is replaced"
         );
     }
 
@@ -8974,5 +9033,32 @@ esac
         assert_eq!(frame_count(b"frame=  150 fps= 25 q=28.0"), Some(150));
         assert_eq!(frame_count(b"frame=123456 fps=25"), Some(123456));
         assert_eq!(frame_count(b"size=  0KiB time=00:00:01.00"), None);
+    }
+
+    #[test]
+    fn preflight_says_what_the_data_loss_choice_will_do() {
+        let outcome = |compat: Option<u8>, choice: &str| {
+            let probe = crate::test_helpers::synthetic_probe("hevc", 40.0, 60.0, false);
+            let pending = QueueItemStatus::Pending;
+            let mut item = crate::test_helpers::make_queue_item("/v/a.mkv", pending, probe);
+            item.probe.dovi_profile = Some(8);
+            item.probe.dovi_bl_compat_id = compat;
+            let mut settings = crate::test_helpers::default_settings();
+            settings.output_mode = "replace".into();
+            settings.data_loss = choice.into();
+            settings.pix_fmt = "yuv420p".into();
+            let mut warnings = Vec::new();
+            let out = OutputRange {
+                compat: false,
+                preserve_hdr: false,
+            };
+            mark_kept_originals(&mut warnings, &[item], out, &settings);
+            warnings.remove(0).actual_outcome
+        };
+        assert!(outcome(Some(1), "convert").ends_with("replaced if re-encoded"));
+        assert!(!outcome(Some(1), "convert").contains("not replaced"));
+        assert!(outcome(Some(1), "skip").ends_with("skipped"));
+        assert!(outcome(Some(1), "ask").ends_with("you choose before it is replaced"));
+        assert!(outcome(None, "convert").ends_with("not replaced if re-encoded"));
     }
 }

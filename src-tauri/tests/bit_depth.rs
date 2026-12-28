@@ -235,6 +235,7 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
         full_colour: String::new(),
         interlaced: String::new(),
         data_loss: "ask".into(),
+        listed_losses: None,
         video_encoder: "auto".into(),
         codec_family: "auto".into(),
         audio_encoder: "auto".into(),
