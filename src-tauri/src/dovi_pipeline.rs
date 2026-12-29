@@ -355,14 +355,11 @@ pub async fn inject_and_package(
     // GPAC 26.02 reads the correct profile and bit depth from the SPS in
     // the raw HEVC bitstream, so the override is unnecessary.
     //
-    // Set :colr to preserve BT.2020/PQ colour metadata. Without this,
-    // MP4Box does not propagate colour information from the SPS VUI to
-    // the container, and DV players see "unknown" colour primaries and
-    // transfer, producing green or red frames.
-    // GPAC :colr syntax: nclc,P,T,M (CICP numeric codes or strings).
-    // 9=bt2020, 16=smpte2084 (PQ), 9=bt2020nc (non-constant luminance).
-    // All DV profiles use BT.2020/PQ colour volume.
-    let dv_colour = "nclc,9,16,9";
+    // Set :colr. Without it, MP4Box does not carry the colour information of
+    // the SPS VUI to the container, and DV players see "unknown" colour
+    // primaries and transfer, producing green or red frames.
+    // GPAC :colr syntax: nclc,P,T,M (CICP numeric codes).
+    let dv_colour = format!("nclc,{}", dv_colr(dv_compat));
     // MP4Box starts a new file, which has none of the source's tags.
     let tags = crate::tags::read(original_source).await?;
     let video = tags.of('v').next();
@@ -502,6 +499,16 @@ pub fn dv_profile_mapping(
     }
 }
 
+/// CICP primaries, transfer and matrix for MP4Box `colr=nclc,..`, from the
+/// DV compatibility id: HLG for 8.4, BT.709 for 8.2, BT.2020/PQ otherwise.
+pub fn dv_colr(compat: u8) -> &'static str {
+    match compat {
+        4 => "9,18,9",
+        2 => "1,1,1",
+        _ => "9,16,9",
+    }
+}
+
 /// Format the DV profile string for MP4Box container flags.
 pub fn dv_profile_string(profile_num: u8, compat: u8) -> String {
     format!("dvhe.{:02}.{:02}", profile_num, compat)
@@ -510,6 +517,16 @@ pub fn dv_profile_string(profile_num: u8, compat: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The packaged file is labelled with the curve its base layer has.
+    #[test]
+    fn a_packaged_hlg_or_sdr_base_is_not_labelled_pq() {
+        assert_eq!(dv_colr(4), "9,18,9");
+        assert_eq!(dv_colr(2), "1,1,1");
+        for compat in [0, 1, 6] {
+            assert_eq!(dv_colr(compat), "9,16,9", "{compat}");
+        }
+    }
 
     // ── needs_profile_conversion ────────────────────────────────
 
