@@ -1058,6 +1058,15 @@ async fn packet_count_bitrate(file_path: &str, sink: &dyn EventSink) -> f64 {
     }
 }
 
+/// Whether a layout ffprobe names has a bass channel. An unnamed one is taken
+/// as ffmpeg's default for its count, which has one from six channels up.
+pub(crate) fn has_lfe(layout: &str, channels: u64) -> bool {
+    match layout {
+        "" | "unknown" => channels >= 6,
+        _ => layout.contains(".1") || layout.contains("LFE") || layout == "22.2",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

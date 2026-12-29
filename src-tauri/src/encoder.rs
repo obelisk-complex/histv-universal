@@ -8251,6 +8251,7 @@ pub(crate) fn build_audio_args_from_probe(
         let is_mp4 = container_ext == "mp4";
         let copy_safe = !is_mp4 || is_mp4_compatible_audio(&stream.codec);
 
+        let own = codec_args.len();
         match strategy {
             AudioStrategy::Passthrough { .. } | AudioStrategy::Chosen { .. } => {
                 let Some((action, note)) = chosen_track(stream, strategy, container_ext) else {
@@ -8358,6 +8359,15 @@ pub(crate) fn build_audio_args_from_probe(
                     ));
                 }
             }
+        }
+
+        // Given more than 5.1, ffmpeg 6.1 writes AC-3 and E-AC-3 as 5.0. A
+        // chosen codec has its channel count set already.
+        let fallback = matches!(strategy, AudioStrategy::CopyCapped { .. })
+            && codec_args[own..].iter().any(|a| a == "ac3" || a == "eac3");
+        let channels = u64::from(stream.channels);
+        if fallback && channels > 6 && crate::probe::has_lfe(&stream.channel_layout, channels) {
+            codec_args.extend([format!("-ac:a:{output_idx}"), "6".into()]);
         }
 
         // Only increment after a stream is actually mapped (not skipped)

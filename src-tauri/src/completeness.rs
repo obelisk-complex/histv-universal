@@ -140,10 +140,12 @@ pub(crate) async fn once<T: Clone + Send + 'static>(
     Ok(found)
 }
 
-/// How many channels an encoder holds.
-fn channel_limit(codec: &str) -> u64 {
+/// How many channels an encoder holds of a source with or without a bass
+/// channel: AC-3 has one place for it beside five others.
+fn channel_limit(codec: &str, lfe: bool) -> u64 {
     match codec {
-        "ac3" | "eac3" => 6,
+        "ac3" | "eac3" if lfe => 6,
+        "ac3" | "eac3" => 5,
         "mp3" | "mp2" => 2,
         _ => u64::MAX,
     }
@@ -151,14 +153,8 @@ fn channel_limit(codec: &str) -> u64 {
 
 /// The channels a transcode still owes a track once fewer were accepted: what
 /// the encoder is set up with from the first sound, as far as it holds them.
-/// Given more than it holds, E-AC-3 in ffmpeg 6.1 writes 5.0, not 5.1.
-fn channels_owed(first: u64, most: u64, codec: &str) -> u64 {
-    let held = match channel_limit(codec) {
-        limit if first <= limit => first,
-        6 => 5,
-        limit => limit,
-    };
-    most.min(held)
+fn channels_owed(first: u64, most: u64, codec: &str, lfe: bool) -> u64 {
+    most.min(first).min(channel_limit(codec, lfe))
 }
 
 /// Whether accepting fewer colour steps covers an output of `has` bits for a
@@ -173,6 +169,7 @@ pub(crate) struct Track {
     pub n: usize,
     pub index: u64,
     pub channels: u64,
+    pub lfe: bool,
     pub aac: bool,
     /// The ffmpeg encoder, or "copy".
     pub to: String,
@@ -248,7 +245,7 @@ impl Foresee<'_> {
         }
         let transcoded = |t: &&Track| t.to != "copy";
         // More channels than the encoder holds are lost whatever follows.
-        let over = |t: &Track| t.channels > channel_limit(&t.to);
+        let over = |t: &Track| t.channels > channel_limit(&t.to, t.lfe);
         if self.audio.iter().filter(transcoded).any(over) {
             found.insert(Loss::Channels);
         } else if self.audio.iter().any(|t| transcoded(&t)) {
@@ -256,7 +253,7 @@ impl Foresee<'_> {
             if let Ok(most) = once(self.path, "channels".into(), control, read).await {
                 let fewer = self.audio.iter().filter(transcoded).any(|t| {
                     let (first, most) = most.get(&t.index).copied().unwrap_or_default();
-                    most.max(t.channels) > channels_owed(first, most.max(t.channels), &t.to)
+                    most.max(t.channels) > channels_owed(first, most.max(t.channels), &t.to, t.lfe)
                 });
                 if fewer {
                     found.insert(Loss::Channels);
@@ -467,6 +464,7 @@ struct Stream {
     /// Of a video track: the decoded size of its picture, as shown.
     picture: Option<(u32, u32)>,
     channels: u64,
+    lfe: bool,
     /// Of an attached file.
     mimetype: String,
     /// The container's four-letter code, such as "tmcd".
@@ -552,11 +550,14 @@ impl Scan {
                 let codec = field("codec_name").unwrap_or_default().to_string();
                 let pix_fmt = field("pix_fmt").unwrap_or_default().to_string();
                 let channels = index("channels").unwrap_or(0);
+                let layout = field("channel_layout").unwrap_or_default();
+                let lfe = crate::probe::has_lfe(layout, channels);
                 let tag = field("codec_tag_string").unwrap_or_default().to_string();
                 let timecode = timecode(line);
                 let mimetype = field("tag:mimetype").unwrap_or_default().to_string();
                 let stream = self.stream(i);
                 stream.channels = channels;
+                stream.lfe = lfe;
                 stream.tag = tag;
                 stream.timecode = timecode;
                 stream.mimetype = mimetype;
@@ -1165,7 +1166,7 @@ async fn same_channel_changes(
     for (a, b) in source.kind("audio").zip(output.kind("audio")) {
         let (first, most) = had.get(&a.index).copied().unwrap_or_default();
         let owed = if accepted {
-            channels_owed(first, most.max(a.channels), &b.codec)
+            channels_owed(first, most.max(a.channels), &b.codec, a.lfe)
         } else {
             most
         };
@@ -1247,7 +1248,7 @@ async fn scan(
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,codec_tag_string,channels,duration,start_time\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,codec_tag_string,channels,channel_layout,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size\
              :format_tags=timecode:chapter=id",
@@ -1672,12 +1673,14 @@ mod tests {
 
     #[test]
     fn accepting_fewer_speakers_excuses_only_what_the_encode_cannot_hold() {
-        // 8 channels into E-AC-3, which holds 5.1 or 5.0 of them.
-        assert_eq!(channels_owed(8, 8, "eac3"), 5);
-        assert_eq!(channels_owed(6, 6, "eac3"), 6);
+        // 7.1 into E-AC-3 keeps the bass channel.
+        assert_eq!(channels_owed(8, 8, "eac3", true), 6);
+        // Without one, 5.0 is all it holds.
+        assert_eq!(channels_owed(6, 6, "eac3", false), 5);
+        assert_eq!(channels_owed(6, 6, "eac3", true), 6);
         // Two at the start and six later: the encode is set up for two.
-        assert_eq!(channels_owed(2, 6, "aac"), 2);
+        assert_eq!(channels_owed(2, 6, "aac", true), 2);
         // Nothing to lose.
-        assert_eq!(channels_owed(6, 6, "aac"), 6);
+        assert_eq!(channels_owed(6, 6, "aac", false), 6);
     }
 }

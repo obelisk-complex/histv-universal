@@ -2079,3 +2079,30 @@ fn channels_the_header_states_but_the_first_frame_lacks_are_listed() {
     s.audio_encoder = "aac".into();
     assert_converted_when_accepted(&src, s, &["Surround sound plays on fewer speakers"]);
 }
+
+/// AC-3 and E-AC-3 hold 5.1. Left to choose, ffmpeg 6.1 writes 5.0 of anything
+/// wider, and the bass channel is gone.
+#[test]
+fn more_than_six_channels_keep_the_bass_channel() {
+    if !setup() {
+        return;
+    }
+    for layout in ["7.1", "6.1", "7.1(wide)"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("s.mkv");
+        let sound = format!("aformat=cl={layout}");
+        let args = ["-c:v", "libx264", "-c:a", "flac", "-af", &sound];
+        make(&src, VIDEO, &args);
+        let s = mp4_settings("replace", dir.path(), ENCODE);
+        assert_converted_when_accepted(&src, s, &["Surround sound plays on fewer speakers"]);
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a", "-show_entries"])
+            .args(["stream=channels,channel_layout", "-of", "csv=p=0"])
+            .arg(src.with_extension("mp4"))
+            .output()
+            .unwrap();
+        let written = String::from_utf8_lossy(&out.stdout);
+        let written = written.trim().trim_end_matches(',');
+        assert_eq!(written, "6,5.1(side)", "{layout}");
+    }
+}
