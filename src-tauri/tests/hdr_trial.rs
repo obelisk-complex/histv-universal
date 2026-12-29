@@ -39,7 +39,8 @@ case "$name:$last" in
   hang*:*histv-hdr-trial*) exec sleep 60 ;;
   *:*histv-hdr-trial*) exit 1 ;;
 esac
-[ "$last" = - ] || echo encoded > "$last"
+# Only an output file: a question such as `-h encoder=libsvtav1` writes nothing.
+case "$last" in *.mkv|*.mp4) echo encoded > "$last" ;; esac
 "#,
             root = root.display()
         );
