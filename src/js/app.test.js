@@ -613,6 +613,34 @@ describe('Choosing what a conversion keeps', () => {
     assert.equal(asked.length, 2);
   });
 
+  it('asks about losses once the other answers are in', async () => {
+    let asked = 0;
+    const { app, choose } = asking(() => ++asked === 1
+      ? { colourFiles: 1, lossesPending: true }
+      : { colourFiles: 1, ...lossy });
+    app.$('#sel-data-loss').value = 'ask';
+    await app.click('#btn-start');
+    await choose(0);
+    assert.equal(app.$('#choice-body').textContent, 'a.mkv: transparency');
+    await choose(1);
+    assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
+  });
+
+  it('can be cancelled while the files are read', async () => {
+    let finish;
+    const { app } = asking(() => new Promise(resolve => { finish = resolve; }));
+    await app.click('#btn-start');
+    assert.equal(app.$('#btn-cancel-all').disabled, false);
+    assert.equal(app.$('#job-status').textContent, 'Reading files');
+    await app.click('#btn-cancel-all');
+    assert.equal(app.commands().includes('cancel_questions'), true);
+    finish({ cancelled: true });
+    await app.settle();
+    assert.equal(open(app), false);
+    assert.equal(app.startCalls().length, 0);
+    assert.equal(app.$('#btn-cancel-all').disabled, true);
+  });
+
   it('remembers the choice when told not to show it again', async () => {
     const { app, choose } = asking();
     await app.click('#btn-start');

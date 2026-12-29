@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use crate::encoder::BatchSettings;
-use crate::events::BatchControl;
+use crate::events::{BatchControl, EventSink};
 use crate::queue::QueueItem;
 
 /// Whether every pixel has its own colour: 4:4:4, RGB and palette formats.
@@ -284,6 +284,10 @@ pub struct Questions {
     pub interlaced_codec: String,
     /// Files whose original is at stake and would lose something.
     pub losses: Vec<FileLosses>,
+    /// Losses are looked for once the other answers are in.
+    pub losses_pending: bool,
+    /// The reading was stopped, so nothing here is whole.
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -297,23 +301,11 @@ pub async fn questions(
     queue: &[QueueItem],
     settings: &BatchSettings,
     encoders: &[crate::encoder::EncoderInfo],
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
 ) -> Questions {
     let mut found = Questions::default();
     let mut codecs = std::collections::BTreeSet::new();
-    for item in queue {
-        let pending = matches!(item.status, crate::queue::QueueItemStatus::Pending);
-        if pending && crate::losses::originals_at_stake(settings) {
-            let quiet = (&crate::losses::Uninterrupted, &crate::losses::Quiet);
-            let lost = crate::losses::predict(item, settings, encoders, quiet.0, quiet.1).await;
-            if !lost.is_empty() {
-                found.losses.push(FileLosses {
-                    name: item.file_name.clone(),
-                    path: item.full_path.clone(),
-                    losses: lost.iter().map(|l| l.name()).collect(),
-                });
-            }
-        }
-    }
     for item in queue {
         let probe = &item.probe;
         if !matches!(item.status, crate::queue::QueueItemStatus::Pending)
@@ -345,6 +337,39 @@ pub async fn questions(
         }
     }
     found.interlaced_codec = codecs.into_iter().collect::<Vec<&str>>().join(" or ");
+    // An answer to these changes the encoder, and with it what is lost.
+    found.losses_pending = found.colour_files > 0 && settings.full_colour == "ask"
+        || found.interlaced_files > 0 && settings.interlaced == "ask";
+    // Only an unanswered question about losses is worth reading the files for.
+    if settings.data_loss == "ask"
+        && !found.losses_pending
+        && crate::losses::originals_at_stake(settings)
+    {
+        let pending: Vec<&QueueItem> = queue
+            .iter()
+            .filter(|i| matches!(i.status, crate::queue::QueueItemStatus::Pending))
+            .collect();
+        for (n, item) in pending.iter().enumerate() {
+            if control.should_cancel_all() {
+                break;
+            }
+            let step = format!(
+                "Reading {} ({} of {})",
+                item.file_name,
+                n + 1,
+                pending.len()
+            );
+            let lost = crate::losses::predict(item, settings, encoders, &step, control, sink).await;
+            if !lost.is_empty() {
+                found.losses.push(FileLosses {
+                    name: item.file_name.clone(),
+                    path: item.full_path.clone(),
+                    losses: lost.iter().map(|l| l.name()).collect(),
+                });
+            }
+        }
+    }
+    found.cancelled = control.should_cancel_all();
     found
 }
 

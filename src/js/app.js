@@ -2324,6 +2324,7 @@
       btnCancelAll.addEventListener('click', () => {
         if (customCommandRunning) invoke('cancel_custom_command');
         if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
+        if (readingFiles) invoke('cancel_questions');
       });
       btnPause.addEventListener('click', togglePause);
 
@@ -2359,7 +2360,7 @@
 
       btnStart.disabled = !encoderDetectionDone || batchRunning || startPending || !hasPending;
       btnCancelCur.disabled = !batchRunning;
-      btnCancelAll.disabled = !batchRunning && !customCommandRunning;
+      btnCancelAll.disabled = !batchRunning && !customCommandRunning && !readingFiles;
       btnPause.disabled = !batchRunning;
 
       // Start button tooltip - explain why it's disabled
@@ -2490,34 +2491,58 @@
       });
     }
 
+    // Set while the backend reads the files, which Cancel All can stop.
+    let readingFiles = false;
+
+    // What there is to ask about. The reading shows its progress in the bar.
+    async function encodeQuestions() {
+      const before = [jobStatus.textContent, progressBar.style.width, jobProgressText.textContent, document.title];
+      readingFiles = true;
+      // Not every part of the reading can report how far it has got.
+      jobStatus.textContent = 'Reading files';
+      updateBatchButtons();
+      try {
+        return await invoke('encode_questions', { settings: batchSettings() }) || {};
+      } finally {
+        readingFiles = false;
+        [jobStatus.textContent, progressBar.style.width, jobProgressText.textContent, document.title] = before;
+        updateBatchButtons();
+      }
+    }
+
     // False when the user backs out of the batch.
     async function askChoices() {
       let found;
       try {
-        found = await invoke('encode_questions', { settings: batchSettings() });
+        found = await encodeQuestions();
       } catch (e) {
         // The backend keeps everything it can when nothing is chosen.
         console.error('Encode questions error:', e);
         return true;
       }
+      if (found.cancelled) return false;
       const selects = { fullColour: selFullColour, interlaced: selInterlaced, dataLoss: selDataLoss };
       const saved = {
         fullColour: selFullColour.value,
         interlaced: selInterlaced.value,
         dataLoss: selDataLoss.value,
       };
-      const dialogs = choiceDialogs(found || {}, saved);
+      // What a file would lose depends on the other answers, so it comes last.
+      const dialogs = choiceDialogs(found, saved).filter(d => d.key !== 'dataLoss');
+      dialogs.push(null);
       for (let n = 0; n < dialogs.length; n++) {
         let dialog = dialogs[n];
-        // What a file would lose depends on the answers before this one.
-        if (dialog.key === 'dataLoss' && n > 0) {
-          try {
-            found = await invoke('encode_questions', { settings: batchSettings() });
-          } catch (e) {
-            console.error('Encode questions error:', e);
-            return true;
+        if (!dialog) {
+          if (n > 0 && saved.dataLoss === 'ask') {
+            try {
+              found = await encodeQuestions();
+            } catch (e) {
+              console.error('Encode questions error:', e);
+              return true;
+            }
+            if (found.cancelled) return false;
           }
-          dialog = choiceDialogs(found || {}, saved).find(d => d.key === 'dataLoss');
+          dialog = choiceDialogs(found, saved).find(d => d.key === 'dataLoss');
           if (!dialog) break;
         }
         const answer = await showChoiceDialog(dialog);

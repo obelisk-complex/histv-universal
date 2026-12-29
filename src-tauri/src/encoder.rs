@@ -4607,11 +4607,24 @@ async fn run_encode_loop_impl(
             // encode keeps the original of anything that lost something.
             let lost = if settings.data_loss != "ask" && crate::losses::originals_at_stake(settings)
             {
-                crate::losses::predict(&original, settings, detected_encoders, batch_control, sink)
+                let step = format!("Reading {}", original.file_name);
+                let encoders = detected_encoders;
+                crate::losses::predict(&original, settings, encoders, &step, batch_control, sink)
                     .await
             } else {
                 Default::default()
             };
+            // A stopped read names only part of what would be lost.
+            if batch_control.should_cancel_all() {
+                was_cancelled = true;
+                break;
+            }
+            if batch_control.should_cancel_current() {
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                batch_control.clear_cancel_current();
+                continue;
+            }
             // A file added after the answer keeps its original.
             let choice = match settings.data_loss.as_str() {
                 "convert" if !crate::losses::listed(settings, &original.full_path, &lost) => "keep",
