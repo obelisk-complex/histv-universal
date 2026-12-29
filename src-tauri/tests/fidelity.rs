@@ -642,8 +642,8 @@ fn odd_sized_motion_jpeg_keeps_its_size_on_vaapi() {
         "mkv",
     ];
     let log = c.run(&src, &flags);
-    if log.contains("hevc_vaapi (HW) - not available") {
-        return eprintln!("skipped: no hevc_vaapi device");
+    if !log.contains("hevc_vaapi (HW) - works") {
+        return common::skipped("no working hevc_vaapi");
     }
     assert!(log.contains("Done: 1, Failed: 0"), "{log}");
     // The stream header can say one size while the pictures decode at another.

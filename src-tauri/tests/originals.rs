@@ -87,8 +87,8 @@ fn replace_keeps_the_subtitle_flags_in_matroska() {
 }
 
 /// ffmpeg 4.4 writes no forced flag into MP4, and reads none back, so the
-/// file's own mark is looked for. Without MP4Box to write it, the original
-/// stays.
+/// file's own mark is looked for. Without an MP4Box that can write it, the
+/// loss is said ahead, the original stays and the new file goes in `output`.
 #[test]
 fn replace_keeps_the_forced_flag_in_mp4() {
     if !common::require_ffmpeg() {
@@ -113,7 +113,11 @@ fn replace_keeps_the_forced_flag_in_mp4() {
 
     let Ok(mp4) = std::fs::read(dir.path().join("film.mp4")) else {
         assert!(std::fs::read(&src).unwrap() == original, "{log}");
-        assert!(log.contains("forced subtitle"), "{log}");
+        assert!(
+            log.contains("Subtitles for foreign speech no longer show on their own"),
+            "{log}"
+        );
+        assert!(dir.path().join("output/film.mp4").is_file(), "{log}");
         return;
     };
     let mark = b"urn:mpeg:dash:role:2011\0forced-subtitle";
