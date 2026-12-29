@@ -49,17 +49,38 @@ pub async fn scope<T>(control: &dyn BatchControl, work: impl Future<Output = T>)
 pub async fn helper_output(
     cmd: &mut tokio::process::Command,
 ) -> std::io::Result<std::process::Output> {
+    helper_output_at(cmd, false).await
+}
+
+/// `helper_output`, below normal priority if `low_priority`.
+pub async fn helper_output_at(
+    cmd: &mut tokio::process::Command,
+    low_priority: bool,
+) -> std::io::Result<std::process::Output> {
     let order = ORDER.try_with(Arc::clone).ok();
     let order = || order.as_ref().map_or(RUN, |o| o.load(SeqCst));
     let cancelled = || std::io::Error::other("cancelled");
     if order() == STOP {
         return Err(cancelled());
     }
+    #[cfg(windows)]
+    if low_priority {
+        // BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+        cmd.creation_flags(0x0000_4000 | 0x0800_0000);
+    }
     let child = cmd
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
     let pid = child.id();
+    #[cfg(unix)]
+    if let (true, Some(pid)) = (low_priority, pid) {
+        let _ = std::process::Command::new("renice")
+            .args(["-n", "10", "-p", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
     output_under(child, || order() == STOP, || order() == HOLD, pid)
         .await
         .unwrap_or_else(|| Err(cancelled()))

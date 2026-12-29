@@ -1245,7 +1245,9 @@ fn hdr_that_is_kept_is_not_listed_as_lost() {
 /// The mastering display and light levels of `path`'s video.
 fn hdr_static(path: &Path) -> histv_lib::hdr_static::HdrStatic {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    rt.block_on(histv_lib::hdr_static::read(path)).unwrap()
+    let sink = Sink::default();
+    rt.block_on(histv_lib::hdr_static::read(path, &Control(&sink)))
+        .unwrap()
 }
 
 /// A PQ source that states its mastering display and light levels.
@@ -1299,6 +1301,40 @@ fn hdr_brightness_limits_are_carried_or_the_original_stays() {
             assert!(had.kept_in(&hdr_static(&src)), "{encoder}: {log}");
         }
     }
+}
+
+/// The trial encodes the format the file itself is encoded in: an odd width
+/// has no 4:2:0.
+#[test]
+fn hdr_brightness_limits_survive_an_odd_full_colour_picture() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("m.mkv");
+    let params = "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:\
+                  max-cll=1000,400";
+    let args = [
+        "-vf",
+        "scale=639:360",
+        "-pix_fmt",
+        "yuv444p10le",
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        params,
+    ];
+    make(&src, VIDEO, &args);
+    assert_eq!(hdr_static(&src).light, Some((1000, 400)));
+    let mut s = settings("replace", dir.path(), ENCODE);
+    (s.pix_fmt, s.video_encoder, s.codec_family) =
+        ("p010le".into(), "libx265".into(), "hevc".into());
+    s.full_colour = "preserve".into();
+
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!log.contains("brightness limits"), "{log}");
+    assert_eq!(hdr_static(&src).light, Some((1000, 400)), "{log}");
 }
 
 #[test]

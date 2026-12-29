@@ -387,8 +387,8 @@ async fn picture_kept(
     let hdr_excused =
         check.accepted.contains(&Loss::Hdr) || check.accepted.contains(&Loss::HdrStatic);
     if is_hdr_transfer(&curve) && !hdr_excused {
-        let had = crate::hdr_static::read(check.source).await?;
-        if !had.is_empty() && !had.kept_in(&crate::hdr_static::read(check.output).await?) {
+        let had = crate::hdr_static::read(check.source, control).await?;
+        if !had.is_empty() && !had.kept_in(&crate::hdr_static::read(check.output, control).await?) {
             return Err("the output loses the HDR brightness limits".into());
         }
     }
@@ -1117,7 +1117,7 @@ async fn output_sound_decodes(
 
 /// `work`, given up on after `limit`. Time the batch is paused does not count:
 /// `work`'s process is suspended for it.
-async fn within_unpaused<T>(
+pub(crate) async fn within_unpaused<T>(
     limit: Duration,
     control: &dyn BatchControl,
     work: impl std::future::Future<Output = T>,

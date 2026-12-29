@@ -1093,11 +1093,20 @@ pub fn resolve_output_ext(
 /// Whether the video of a Dolby Vision file is stream-copied when its HDR is
 /// kept. The RPU pipeline writes HEVC, so that is what it is judged as.
 pub(crate) fn copies_video(probe: &crate::probe::ProbeResult, settings: &BatchSettings) -> bool {
+    copies_video_as(probe, "hevc", settings)
+}
+
+/// Whether the video is stream-copied when written as `family`.
+pub(crate) fn copies_video_as(
+    probe: &crate::probe::ProbeResult,
+    family: &str,
+    settings: &BatchSettings,
+) -> bool {
     let decision = decide_encode_strategy(
         probe.video_bitrate_mbps,
         settings.threshold,
         &probe.video_codec,
-        "hevc",
+        family,
         &RateControlParams {
             mode: &settings.rate_control_mode,
             qp_i: settings.qp_i,
@@ -3541,7 +3550,14 @@ async fn encode_single_file(
     // HDR kept in a re-encode: give the encoder what ffmpeg would drop.
     let keeps_hdr = item_is_hdr && tonemap_filter.is_none() && !is_copy && !is_image_source;
     if keeps_hdr {
-        let plan = hdr_static_plan(&item_full_path, file_encoder, ext, batch_control).await;
+        let how = HdrTrial {
+            encoder: file_encoder,
+            ext,
+            pix_fmt: file_pix_fmt,
+            threads: settings.threads,
+            low_priority: settings.low_priority,
+        };
+        let plan = hdr_static_plan(&item_full_path, &how, batch_control).await;
         video_args.extend(plan.args);
     }
 
@@ -3986,8 +4002,14 @@ async fn encode_single_file(
                     sw_video_args.extend(["-bf".to_string(), "0".to_string()]);
                 }
                 if keeps_hdr {
-                    let plan =
-                        hdr_static_plan(&item_full_path, &sw_fallback, ext, batch_control).await;
+                    let how = HdrTrial {
+                        encoder: &sw_fallback,
+                        ext,
+                        pix_fmt: file_pix_fmt,
+                        threads: settings.threads,
+                        low_priority: settings.low_priority,
+                    };
+                    let plan = hdr_static_plan(&item_full_path, &how, batch_control).await;
                     sw_video_args.extend(plan.args);
                 }
 
@@ -5421,113 +5443,182 @@ pub(crate) struct HdrStaticPlan {
     pub kept: bool,
 }
 
-/// Encodes a few pictures as the file itself would be, and reads them back:
-/// which encoder and muxer carry the metadata differs by build and card. A
-/// source without any has nothing to lose.
+/// The encoder and pixel format an encode that keeps HDR uses, as the encode
+/// itself chooses them.
+pub(crate) fn hdr_encode_as(
+    probe: &crate::probe::ProbeResult,
+    resolved: &ResolvedFileSettings,
+    interlaced: bool,
+    full_colour: &str,
+) -> (String, &'static str) {
+    let mut encoder = resolved.encoder_name.clone();
+    if crate::probe::is_high_bit_depth(&probe.pix_fmt) && encoder.starts_with("h264_") {
+        encoder = software_fallback("h264").into();
+    }
+    let software = encoder.starts_with("lib");
+    if crate::fidelity::full_colour(&probe.pix_fmt)
+        && resolved.codec_family != "av1"
+        && (software || full_colour != "fast")
+    {
+        if !software {
+            encoder = software_fallback(&resolved.codec_family).into();
+        }
+        return (encoder, "yuv444p10le");
+    }
+    let half_height = interlaced && !shown_size(probe).1.is_multiple_of(4);
+    let pix_fmt = if half_height && encoder == "libx264" && probe.pix_fmt.contains("422") {
+        "yuv422p10le"
+    } else {
+        "p010le"
+    };
+    (encoder, pix_fmt)
+}
+
+/// How one file is encoded, as far as a trial needs to repeat it.
+pub(crate) struct HdrTrial<'a> {
+    pub encoder: &'a str,
+    pub ext: &'a str,
+    pub pix_fmt: &'a str,
+    pub threads: u32,
+    pub low_priority: bool,
+}
+
+/// The encoder is given the values wherever it takes them. A few pictures are
+/// encoded as the file itself would be and read back, to say whether they
+/// arrive: that differs by build and card. A source without any has nothing to
+/// lose.
 pub(crate) async fn hdr_static_plan(
     source: &str,
-    encoder: &str,
-    ext: &str,
+    how: &HdrTrial<'_>,
     control: &dyn BatchControl,
 ) -> HdrStaticPlan {
     let path = std::path::Path::new(source);
-    let what = format!("hdr static {encoder} {ext}");
-    let read = async {
-        let had = crate::hdr_static::read(path).await?;
-        if had.is_empty() {
-            return Ok(HdrStaticPlan {
-                kept: true,
-                ..Default::default()
-            });
-        }
-        let args = had.encoder_args(encoder);
-        Ok(match trial_encode(source, encoder, ext, &args).await {
-            Some(has) => HdrStaticPlan {
-                args,
-                kept: had.kept_in(&has),
-            },
-            // The encoder cannot run: its software stand-in is what would.
-            None => {
-                let family = encoder_family(encoder).unwrap_or("hevc");
-                let args = had.encoder_args(software_fallback(family));
-                let has = trial_encode(source, software_fallback(family), ext, &args).await;
-                HdrStaticPlan {
-                    args: Vec::new(),
-                    kept: has.is_some_and(|has| had.kept_in(&has)),
-                }
-            }
-        })
-    };
+    let read = crate::hdr_static::read(path, control);
+    let had = crate::completeness::once(path, "hdr static".into(), control, read).await;
     // Not read: nothing is claimed lost, and the check of the output decides.
-    crate::completeness::once(path, what, control, read)
-        .await
-        .unwrap_or(HdrStaticPlan {
+    let Some(had) = had.ok().filter(|had| !had.is_empty()) else {
+        return HdrStaticPlan {
             kept: true,
             ..Default::default()
-        })
+        };
+    };
+    let args = takes(how.encoder, had.encoder_args(how.encoder), control).await;
+    let mut has = trial(source, how, &args, control).await;
+    // The encoder cannot run: its software stand-in is what would.
+    let family = encoder_family(how.encoder).unwrap_or("hevc");
+    let stand_in = software_fallback(family);
+    if has.is_err() && how.encoder != stand_in {
+        let how = HdrTrial {
+            encoder: stand_in,
+            ..*how
+        };
+        let args = takes(stand_in, had.encoder_args(stand_in), control).await;
+        has = trial(source, &how, &args, control).await;
+    }
+    HdrStaticPlan {
+        args,
+        // A trial that fails proves nothing, so the loss is warned.
+        kept: has.is_ok_and(|has| had.kept_in(&has)),
+    }
 }
 
-/// The static metadata of a short 10-bit encode of `source`, or None when the
-/// encode fails.
+/// `args`, or nothing for a libsvtav1 too old to know the option, which would
+/// refuse the whole encode.
+async fn takes(encoder: &str, args: Vec<String>, control: &dyn BatchControl) -> Vec<String> {
+    if encoder != "libsvtav1" || args.is_empty() {
+        return args;
+    }
+    let mut cmd = ffbin::ffmpeg_command();
+    cmd.args(["-hide_banner", "-h", "encoder=libsvtav1"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let run = crate::suspend::helper_output(&mut cmd);
+    match crate::suspend::scope(control, run).await {
+        Ok(help) if String::from_utf8_lossy(&help.stdout).contains("-svtav1-params") => args,
+        _ => Vec::new(),
+    }
+}
+
+/// The static metadata a short encode of `source` comes out with. Only an
+/// answer is remembered: a failed or stopped trial is run again.
+async fn trial(
+    source: &str,
+    how: &HdrTrial<'_>,
+    args: &[String],
+    control: &dyn BatchControl,
+) -> Result<crate::hdr_static::HdrStatic, String> {
+    let what = format!(
+        "hdr trial {} {} {} {args:?}",
+        how.encoder, how.ext, how.pix_fmt
+    );
+    let run = async {
+        // ffmpeg 7 and later have libx265 code Dolby Vision itself, which a
+        // trial with no bitrate limit cannot; older builds lack the option.
+        if how.encoder == "libx265" {
+            let off = ["-dolbyvision".to_string(), "0".to_string()];
+            let without = [args, &off].concat();
+            if let Ok(found) = trial_encode(source, how, &without, control).await {
+                return Ok(found);
+            }
+        }
+        trial_encode(source, how, args, control).await
+    };
+    crate::completeness::once(std::path::Path::new(source), what, control, run).await
+}
+
 async fn trial_encode(
     source: &str,
-    encoder: &str,
-    ext: &str,
+    how: &HdrTrial<'_>,
     args: &[String],
-) -> Option<crate::hdr_static::HdrStatic> {
-    // ffmpeg 7 and later have libx265 code Dolby Vision itself, which a trial
-    // with no bitrate limit cannot; older builds do not know the option.
-    if encoder == "libx265" {
-        let off = ["-dolbyvision".to_string(), "0".to_string()];
-        let without = [args, &off].concat();
-        if let Some(found) = trial_encode_as(source, encoder, ext, &without).await {
-            return Some(found);
-        }
-    }
-    trial_encode_as(source, encoder, ext, args).await
-}
-
-async fn trial_encode_as(
-    source: &str,
-    encoder: &str,
-    ext: &str,
-    args: &[String],
-) -> Option<crate::hdr_static::HdrStatic> {
+    control: &dyn BatchControl,
+) -> Result<crate::hdr_static::HdrStatic, String> {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+    let failed = || "the trial encode failed".to_string();
     let out = std::env::temp_dir().join(format!(
-        "{}.{ext}",
-        crate::output_install::unique_name("histv-hdr-trial")
+        "{}.{}",
+        crate::output_install::unique_name("histv-hdr-trial"),
+        how.ext
     ));
     let _cleanup = RemoveOnDrop(Some(out.clone()));
     let out_str = out.to_string_lossy().into_owned();
-    let mut video_args = vec!["-c:v", encoder];
+    let mut video_args = vec!["-c:v", how.encoder];
     video_args.extend(args.iter().map(String::as_str));
     let mut command = assemble_ffmpeg_args(&FfmpegAssemblyParts {
         input_path: source,
         output_path: &out_str,
         video_args: &video_args,
-        pix_fmt: "p010le",
+        pix_fmt: how.pix_fmt,
         audio_map_args: &[],
         audio_codec_args: &[],
         is_image_source: false,
-        threads: 0,
+        threads: how.threads,
         tonemap_filter: None,
-        codec_family: encoder_family(encoder).unwrap_or("hevc"),
+        codec_family: encoder_family(how.encoder).unwrap_or("hevc"),
         colour_metadata: None,
         vaapi_size_fix: None,
         software_decode: false,
         render_node: None,
     });
+    crate::fidelity::pad_even(&mut command);
     insert_before_output(
         &mut command,
         &["-sn", "-dn", "-frames:v", "5"].map(String::from),
     );
     let mut cmd = ffbin::ffmpeg_command();
-    cmd.args(["-nostdin", "-v", "error"]).args(&command);
-    let done = output_with_timeout(cmd, std::time::Duration::from_secs(180)).await?;
-    if !done.status.success() {
-        return None;
+    cmd.args(["-nostdin", "-v", "error"])
+        .args(&command)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let run = crate::suspend::helper_output_at(&mut cmd, how.low_priority);
+    let run = crate::completeness::within_unpaused(LIMIT, control, run);
+    let done = crate::suspend::scope(control, run).await;
+    if !done
+        .and_then(Result::ok)
+        .is_some_and(|d| d.status.success())
+    {
+        return Err(failed());
     }
-    crate::hdr_static::read(&out).await.ok()
+    crate::hdr_static::read(&out, control).await
 }
 
 /// Component parts for assembling an ffmpeg command line.

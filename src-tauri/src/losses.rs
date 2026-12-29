@@ -188,13 +188,29 @@ pub async fn predict(
         }
     }
 
-    if probe.is_hdr && !tonemaps && encodes {
+    // `encodes` judges a copy as HEVC; the encode judges it as the codec it
+    // writes.
+    let family = if dovi_pipeline {
+        "hevc"
+    } else {
+        &resolved.source_family
+    };
+    let copied = !tonemaps && crate::encoder::copies_video_as(probe, family, settings);
+    if probe.is_hdr && !tonemaps && encodes && !copied {
+        let (mut encoder, pix_fmt) =
+            crate::encoder::hdr_encode_as(probe, &resolved, interlaced, &settings.full_colour);
         // The Dolby Vision pipeline writes HEVC.
-        let encoder = match codec {
-            _ if dovi_pipeline && codec != "hevc" => "libx265",
-            _ => resolved.encoder_name.as_str(),
+        if dovi_pipeline && codec != "hevc" {
+            encoder = "libx265".into();
+        }
+        let how = crate::encoder::HdrTrial {
+            encoder: &encoder,
+            ext,
+            pix_fmt,
+            threads: settings.threads,
+            low_priority: settings.low_priority,
         };
-        let plan = crate::encoder::hdr_static_plan(&item.full_path, encoder, ext, control).await;
+        let plan = crate::encoder::hdr_static_plan(&item.full_path, &how, control).await;
         if !plan.kept {
             found.insert(Loss::HdrStatic);
         }

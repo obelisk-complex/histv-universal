@@ -5,6 +5,10 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::completeness::within_unpaused;
+use crate::events::BatchControl;
+use crate::suspend::helper_output;
+
 /// How long reading the first picture may take.
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -146,17 +150,21 @@ fn parse(json: &serde_json::Value) -> HdrStatic {
     found
 }
 
-/// The static metadata of `path`'s video. `Err` when it cannot be read.
-pub async fn read(path: &Path) -> Result<HdrStatic, String> {
+/// The static metadata of `path`'s video. `Err` when it cannot be read, or a
+/// cancel stopped the reading.
+pub async fn read(path: &Path, control: &dyn BatchControl) -> Result<HdrStatic, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "V:0"])
         .args(["-read_intervals", "%+#1"])
         // Not -show_entries: ffprobe 4.4 has no frame_side_data section.
         .args(["-show_streams", "-show_frames", "-of", "json"])
         .arg(path)
-        .stdout(std::process::Stdio::piped());
-    let out = crate::encoder::output_with_timeout(cmd, LIMIT)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let run = within_unpaused(LIMIT, control, helper_output(&mut cmd));
+    let out = crate::suspend::scope(control, run)
         .await
+        .and_then(Result::ok)
         .filter(|out| out.status.success())
         .ok_or_else(|| format!("could not read the first picture of {}", path.display()))?;
     serde_json::from_slice(&out.stdout)
