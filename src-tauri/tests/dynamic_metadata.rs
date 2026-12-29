@@ -533,6 +533,60 @@ fn replace_still_replaces_a_stream_copy() {
     assert_eq!(j.item.status, QueueItemStatus::Done);
 }
 
+/// Metadata for half the pictures: which picture each belongs to is unknown.
+fn half_covered(metadata: Vec<u8>) -> Vec<u8> {
+    [metadata, INTRA.to_vec()].concat()
+}
+
+impl Job {
+    fn logged(&self, what: &str) -> bool {
+        self.sink
+            .logs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains(what))
+    }
+}
+
+#[test]
+fn hdr10plus_in_an_unverified_order_is_not_written_into_the_output() {
+    fixture(
+        "STUBSRC-hporder",
+        "source",
+        &half_covered(hdr10plus_stream()),
+    );
+    fixture("STUBSRC-hporder", "encoded", INTRA);
+    let mut j = job("STUBSRC-hporder", Meta::Hdr10Plus, "folder", "hevc_nvenc");
+    j.run(false);
+    assert!(j.logged("could not be matched") || j.logged("metadata frames for"));
+    assert!(!j.logged("HDR10+: Injecting"));
+}
+
+#[test]
+fn incomplete_dolby_vision_data_is_not_written_into_the_output() {
+    fixture("STUBSRC-dvpart", "source", &half_covered(rpu_stream()));
+    fixture("STUBSRC-dvpart", "encoded", INTRA);
+    let mut j = job("STUBSRC-dvpart", Meta::Dovi, "folder", "hevc_nvenc");
+    j.run(false);
+    assert!(j.logged("RPUs for"));
+    assert!(!j.logged("DV: Extracting encoded HEVC"));
+}
+
+/// MP4Box writes the record on the packaged file. The encode itself has none
+/// of the data a record would promise.
+#[test]
+fn an_encode_left_without_dolby_vision_data_carries_no_record_of_it() {
+    let mut j = job("STUBSRC-dvnorec", Meta::Dovi, "folder", "hevc_nvenc");
+    j.run(false);
+    let args = std::fs::read_to_string(root().join("STUBSRC-dvnorec.args")).unwrap();
+    let encode = args
+        .lines()
+        .find(|l| l.contains("-c:v hevc_nvenc"))
+        .unwrap();
+    assert!(!encode.contains("-strict"), "{encode}");
+}
+
 // ── Delete source and separate outputs ──────────────────────────
 
 #[test]

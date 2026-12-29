@@ -1839,14 +1839,22 @@ fn cannot_write_message(name: &str, dir: &std::path::Path, e: &std::io::Error) -
 }
 
 /// Move the Dolby Vision MP4 over the HDR10 encode. A failed rename leaves
-/// that encode in place.
+/// that encode in place, and so does a picture order that could not be
+/// matched to the Dolby Vision data.
 #[cfg(feature = "dovi")]
 fn swap_in_dv_output(
     dv_staging: &std::path::Path,
     temp_output_file: &std::path::Path,
+    order_unverified: bool,
     loss: &mut MetadataLoss,
     sink: &dyn EventSink,
 ) {
+    if order_unverified {
+        loss.dovi("Dolby Vision frame order unverified");
+        sink.log("  DV: Picture order unverified - output has HDR10 only");
+        let _ = std::fs::remove_file(dv_staging);
+        return;
+    }
     if let Err(e) = crate::output_install::install(dv_staging, temp_output_file) {
         loss.dovi(format!("Dolby Vision output could not be renamed ({e})"));
         sink.log(&format!(
@@ -1922,10 +1930,13 @@ async fn handle_post_encode(
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
-                    if result.order_unverified {
-                        loss.dovi("Dolby Vision frame order unverified");
-                    }
-                    swap_in_dv_output(&dv_staging, temp_output_file, loss, sink);
+                    swap_in_dv_output(
+                        &dv_staging,
+                        temp_output_file,
+                        result.order_unverified,
+                        loss,
+                        sink,
+                    );
                 }
                 Ok(result) => {
                     // MP4Box failed — fall through with original encode (HDR10 fallback)
@@ -3221,8 +3232,8 @@ async fn encode_single_file(
     let is_copy = matches!(decision, EncodeDecision::Copy);
 
     // ffmpeg 6.1 copies the source's Dolby Vision record to an encode that
-    // carries none of its data.
-    let drops_dovi = !is_copy && item_dovi_profile.is_some() && !is_dovi_tier1;
+    // carries none of its data. Packaging writes its own.
+    let drops_dovi = !is_copy && item_dovi_profile.is_some();
 
     // Metadata this encode cannot keep at all.
     let sdr = !preserve_hdr || settings.compatibility_mode;
@@ -3279,8 +3290,10 @@ async fn encode_single_file(
             Ok(rpus) => {
                 if rpus.incomplete {
                     loss.dovi("Dolby Vision RPU extraction incomplete (DV lines in the log)");
+                    None
+                } else {
+                    Some(rpus)
                 }
-                Some(rpus)
             }
             Err(e) => {
                 loss.dovi(format!("Dolby Vision RPU extraction failed ({e})"));
@@ -3306,8 +3319,10 @@ async fn encode_single_file(
             Ok(meta) => {
                 if meta.encode_failures > 0 || meta.order_unverified {
                     loss.hdr10plus("HDR10+ extraction incomplete (HDR10+ lines in the log)");
+                    None
+                } else {
+                    Some(meta)
                 }
-                Some(meta)
             }
             Err(e) => {
                 loss.hdr10plus(format!("HDR10+ extraction failed ({e})"));
@@ -6721,6 +6736,22 @@ mod tests {
 
     #[cfg(feature = "dovi")]
     #[test]
+    fn dolby_vision_in_an_unverified_order_leaves_the_hdr10_encode() {
+        let dir = tempfile::tempdir().unwrap();
+        let encode = dir.path().join("a.histv-tmp.mp4");
+        let packaged = dir.path().join("a.histv-dv.mp4");
+        std::fs::write(&encode, b"hdr10 encode").unwrap();
+        std::fs::write(&packaged, b"wrong pictures").unwrap();
+        let sink = crate::test_helpers::CapturingSink::new();
+        let mut loss = MetadataLoss::default();
+        swap_in_dv_output(&packaged, &encode, true, &mut loss, &sink);
+        assert_eq!(std::fs::read(&encode).unwrap(), b"hdr10 encode");
+        assert!(!packaged.exists());
+        assert!(!loss.is_empty());
+    }
+
+    #[cfg(feature = "dovi")]
+    #[test]
     fn failed_dv_swap_keeps_the_hdr10_encode() {
         let dir = tempfile::tempdir().unwrap();
         let encode = dir.path().join("a.histv-tmp.mp4");
@@ -6728,7 +6759,8 @@ mod tests {
         // No staged file, so the rename over the encode fails.
         let sink = crate::test_helpers::CapturingSink::new();
         let mut loss = MetadataLoss::default();
-        swap_in_dv_output(&dir.path().join("missing.mp4"), &encode, &mut loss, &sink);
+        let missing = dir.path().join("missing.mp4");
+        swap_in_dv_output(&missing, &encode, false, &mut loss, &sink);
         assert!(!loss.is_empty(), "a failed swap loses Dolby Vision");
         assert_eq!(std::fs::read(&encode).unwrap(), b"hdr10 encode");
     }
