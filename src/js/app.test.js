@@ -129,6 +129,14 @@ function loadApp({ replies = {}, codec = 'h264', listening = () => {} } = {}) {
   };
 }
 
+describe('Overwrite prompt', () => {
+  it('puts keyboard focus on the button that keeps the existing file', async () => {
+    const app = loadApp();
+    await app.emit('overwrite-prompt', 'holiday.mkv');
+    assert.equal(app.doc.activeElement, app.$('#ow-no'));
+  });
+});
+
 describe('Delete source after encode', () => {
   it('asks before anything starts', async () => {
     const app = loadApp();

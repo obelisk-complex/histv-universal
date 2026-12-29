@@ -3449,6 +3449,8 @@
         const owModal = $('#modal-overwrite');
         owModal.classList.add('visible');
         trapFocusInModal(owModal);
+        // Enter must not write over a file.
+        $('#ow-no').focus();
       });
 
       // Fallback prompt from backend
