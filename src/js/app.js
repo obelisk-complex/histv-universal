@@ -96,6 +96,23 @@
     const liveStatus      = $('#live-status');
 
     // Status icons - done/failed/cancelled colours are updated by applyTheme
+    // A long file name is cut short; the "(n of total)" after it stays whole.
+    function setStatus(text) {
+      const counted = /^(.*)( \(\d+ of \d+\))$/.exec(text);
+      jobStatus.classList.toggle('has-count', !!counted);
+      jobStatus.title = text;
+      if (!counted) {
+        jobStatus.textContent = text;
+        return;
+      }
+      jobStatus.replaceChildren(...counted.slice(1).map((part, n) => {
+        const span = document.createElement('span');
+        span.className = n ? 'status-count' : 'status-name';
+        span.textContent = part;
+        return span;
+      }));
+    }
+
     // Mirrors statusLabel in lib.js, which carries the unit tests.
     function statusLabel(status) {
       if (status === 'NotConverted') return 'Not converted';
@@ -132,7 +149,7 @@
       setupSplitter();
       setupQueueButtons();
       setupSettingsListeners();
-      setupProfiles();
+      setupProfiles(savedConfig?.firstRun);
       setupBottomPanel();
       setupLogFilters();
       setupContextMenu();
@@ -1690,7 +1707,7 @@
     // bitrate/QP/CRF. Each profile just sets the existing controls, so the
     // start_batch payload and config persistence are unchanged. Editing any
     // advanced control switches the active profile to "Custom".
-    function setupProfiles() {
+    function setupProfiles(firstRun) {
       const profileList = $('#profile-list');
       const advancedToggle = $('#advanced-toggle');
       const advancedArrow = $('#advanced-arrow');
@@ -1777,14 +1794,15 @@
       for (const btn of peakToggle.querySelectorAll('button')) btn.addEventListener('click', markCustom);
 
       // Init: respect last choice; smart-default to Balanced on first launch.
+      // Settings already saved without a choice of profile stay as they are.
       let saved = null;
       try { saved = localStorage.getItem('histv-profile'); } catch (e) {}
-      if (saved === 'custom') {
-        setActiveCard('custom');           // keep loadConfig-restored values
-      } else if (saved && PROFILES[saved]) {
+      if (saved && PROFILES[saved]) {
         applyProfile(saved);
-      } else {
+      } else if (!saved && firstRun) {
         applyProfile('archive-balanced');  // smart default for new users
+      } else {
+        setActiveCard('custom');           // keep loadConfig-restored values
       }
     }
 
@@ -2402,7 +2420,7 @@
     // Mirrors choiceDialogs in lib.js, which carries the unit tests.
     // The questions to ask before a batch: what a conversion would lose that the
     // user can choose about. `saved` holds 'ask' or a remembered choice.
-    function choiceDialogs(found, saved) {
+    function choiceDialogs(found, saved, replacing) {
       const dialogs = [];
       const colour = found.colourFiles || 0;
       if (colour > 0 && saved.fullColour === 'ask') {
@@ -2440,10 +2458,10 @@
         dialogs.push({
           key: 'dataLoss',
           title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
-          body: lossy.map(f => `${f.name}: ${f.losses.join('; ')}`).join('\n'),
+          files: lossy.map(f => ({ name: f.name, losses: f.losses.join('; ') })),
           options: [
             { value: 'convert', label: 'Convert anyway',
-              why: 'Listed data is lost. Your setting for originals applies.' },
+              why: `Listed data is lost. Originals are ${replacing ? 'replaced' : 'deleted'}.` },
             { value: 'keep', label: 'Keep originals',
               why: 'Converts to new files. Originals stay.' },
             { value: 'skip', label: 'Skip these files' },
@@ -2466,7 +2484,23 @@
           resolve(value && { value, remember: remember.checked });
         };
         $('#modal-choice-title').textContent = dialog.title;
-        $('#choice-body').textContent = dialog.body;
+        const body = $('#choice-body');
+        if (dialog.files) {
+          body.replaceChildren(...dialog.files.map((file) => {
+            const item = document.createElement('div');
+            item.className = 'choice-file';
+            const name = document.createElement('strong');
+            name.textContent = file.name;
+            const lost = document.createElement('div');
+            lost.textContent = file.losses;
+            item.append(name, lost);
+            return item;
+          }));
+        } else {
+          body.textContent = dialog.body;
+        }
+        // A long list scrolls, so the keyboard has to reach it.
+        body.tabIndex = dialog.files ? 0 : -1;
         remember.checked = false;
         $('#choice-options').replaceChildren(...dialog.options.map((option, n) => {
           const row = document.createElement('div');
@@ -2488,6 +2522,8 @@
         $('#choice-cancel').onclick = () => close(null);
         modal.classList.add('visible');
         trapFocusInModal(modal);
+        // A repeated Enter from the Start button must not accept a loss.
+        if (dialog.key === 'dataLoss') $('#choice-cancel').focus();
       });
     }
 
@@ -2499,13 +2535,15 @@
       const before = [jobStatus.textContent, progressBar.style.width, jobProgressText.textContent, document.title];
       readingFiles = true;
       // Not every part of the reading can report how far it has got.
-      jobStatus.textContent = 'Reading files';
+      setStatus('Reading files');
       updateBatchButtons();
       try {
         return await invoke('encode_questions', { settings: batchSettings() }) || {};
       } finally {
         readingFiles = false;
-        [jobStatus.textContent, progressBar.style.width, jobProgressText.textContent, document.title] = before;
+        const [status, width, percent, title] = before;
+        setStatus(status);
+        [progressBar.style.width, jobProgressText.textContent, document.title] = [width, percent, title];
         updateBatchButtons();
       }
     }
@@ -2527,8 +2565,9 @@
         interlaced: selInterlaced.value,
         dataLoss: selDataLoss.value,
       };
+      const replacing = getOutputMode() === 'replace';
       // What a file would lose depends on the other answers, so it comes last.
-      const dialogs = choiceDialogs(found, saved).filter(d => d.key !== 'dataLoss');
+      const dialogs = choiceDialogs(found, saved, replacing).filter(d => d.key !== 'dataLoss');
       dialogs.push(null);
       for (let n = 0; n < dialogs.length; n++) {
         let dialog = dialogs[n];
@@ -2542,7 +2581,7 @@
             }
             if (found.cancelled) return false;
           }
-          dialog = choiceDialogs(found, saved).find(d => d.key === 'dataLoss');
+          dialog = choiceDialogs(found, saved, replacing).find(d => d.key === 'dataLoss');
           if (!dialog) break;
         }
         const answer = await showChoiceDialog(dialog);
@@ -2605,7 +2644,7 @@
       if (getOutputMode() !== 'replace' || replaceConfirmed || skipReplaceConfirm) return false;
       const message = 'Not started: Replace source needs confirming (press Start)';
       appendLog(message);
-      jobStatus.textContent = message;
+      setStatus(message);
       return true;
     }
 
@@ -2742,7 +2781,7 @@
       } catch (e) {
         const errMsg = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
         appendLog('ERROR: ' + errMsg);
-        jobStatus.textContent = 'Error: ' + errMsg;
+        setStatus('Error: ' + errMsg);
         setStartPending(false);
       }
     }
@@ -3220,7 +3259,7 @@
       listen('check-progress', (event) => {
         const [step, percent] = event.payload;
         if (jobStatus.textContent !== step) {
-          jobStatus.textContent = step;
+          setStatus(step);
           announceStatus(step);
         }
         progressBar.style.width = percent + '%';
@@ -3296,7 +3335,7 @@
         batchRunning = true;
         startPending = false;
         btnPause.textContent = 'Pause';
-        jobStatus.textContent = 'Encoding...';
+        setStatus('Encoding...');
         announceStatus('Encoding started');
         document.querySelector('#bottom-panel')?.classList.add('is-encoding');
         updateBatchButtons();
@@ -3309,7 +3348,7 @@
         batchCurrentFile = current;
         batchTotalFiles = total;
         fileEncodeStart = performance.now();
-        jobStatus.textContent = `Encoding file ${current} of ${total}`;
+        setStatus(`Encoding file ${current} of ${total}`);
         announceStatus(`Encoding file ${current} of ${total}`);
         // Reset per-file progress bar when a new file starts
         progressBar.style.width = '0%';
@@ -3323,7 +3362,7 @@
 
       // Batch status label (current file name)
       listen('batch-status', (event) => {
-        jobStatus.textContent = 'Encoding...';
+        setStatus('Encoding...');
         jobFile.textContent = event.payload;
         jobFile.title = event.payload;
         announceStatus('Encoding ' + event.payload);
@@ -3339,13 +3378,13 @@
       listen('wave-progress', (event) => {
         const { wave, totalWaves, fileInWave, waveSize } = event.payload;
         if (totalWaves > 0) {
-          jobStatus.textContent = `Wave ${wave}/${totalWaves} [${fileInWave}/${waveSize} files] - Encoding file ${batchCurrentFile} of ${batchTotalFiles}`;
+          setStatus(`Wave ${wave}/${totalWaves} [${fileInWave}/${waveSize} files] - Encoding file ${batchCurrentFile} of ${batchTotalFiles}`);
         }
       });
 
       // Wave status (Phase 3)
       listen('wave-status', (event) => {
-        jobStatus.textContent = event.payload;
+        setStatus(event.payload);
       });
 
       // Batch finished
@@ -3356,7 +3395,7 @@
         fileEncodeStart = 0;
         document.title = defaultTitle;
         btnPause.textContent = 'Pause';
-        jobStatus.textContent = 'No job running';
+        setStatus('No job running');
         statusCmd.textContent = '';
         jobFile.textContent = '';
         jobProgressText.textContent = '';

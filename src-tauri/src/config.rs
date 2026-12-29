@@ -53,6 +53,9 @@ pub struct AppConfig {
     pub interlaced: String,
     #[serde(default = "ask")]
     pub data_loss: String,
+    /// No settings were saved before this run.
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    pub first_run: bool,
 }
 
 fn ask() -> String {
@@ -94,6 +97,7 @@ impl Default for AppConfig {
             full_colour: ask(),
             interlaced: ask(),
             data_loss: ask(),
+            first_run: false,
         }
     }
 }
@@ -171,7 +175,10 @@ pub fn load_config(app: &AppHandle) -> AppConfig {
             }
         }
     }
-    AppConfig::default()
+    AppConfig {
+        first_run: !path.exists(),
+        ..AppConfig::default()
+    }
 }
 
 pub fn save_config(app: &AppHandle, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {

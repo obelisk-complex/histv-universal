@@ -32,6 +32,8 @@ function element(id, doc) {
     // As in a browser, a disabled button gets no click.
     click() { if (!el.disabled) { el.focus(); el.dispatch('click'); } },
     appendChild() {},
+    append(...c) { el.children.push(...c); },
+    replaceChildren(...c) { el.children = c; el.textContent = c.map(x => x.textContent).join(''); },
     focus() { if (!el.disabled) doc.activeElement = el; },
     // The dialog the element sits in, if that dialog is closed.
     closest: () => null,
@@ -542,6 +544,35 @@ describe('Start-up', () => {
   });
 });
 
+// What an element built from others reads as.
+const read = el => el.children.length ? el.children.map(read).join(' ') : el.textContent;
+
+describe('Status bar', () => {
+  it('keeps the count apart from a file name that may be cut', async () => {
+    const app = loadApp();
+    await app.emit('check-progress', ['Reading a very long name.mkv (2 of 16)', 50]);
+    assert.deepEqual(app.$('#job-status').children.map(c => c.textContent),
+      ['Reading a very long name.mkv', ' (2 of 16)']);
+  });
+});
+
+describe('Settings at start-up', () => {
+  const compatAfter = (firstRun) => {
+    const app = loadApp();
+    app.$('#chk-compat').checked = true;
+    app.run(`setupProfiles(${firstRun})`);
+    return app.$('#chk-compat').checked;
+  };
+
+  it('keeps saved settings when no profile has been chosen', () => {
+    assert.equal(compatAfter(false), true);
+  });
+
+  it('applies the default profile on a first run', () => {
+    assert.equal(compatAfter(true), false);
+  });
+});
+
 describe('Choosing what a conversion keeps', () => {
   const found = { colourFiles: 2, interlacedFiles: 0, interlacedCodec: '' };
   const asking = (questions = found) => {
@@ -551,6 +582,7 @@ describe('Choosing what a conversion keeps', () => {
     app.$('#sel-interlaced').value = 'ask';
     let buttons = [];
     app.$('#choice-options').replaceChildren = (...rows) => { buttons = rows.map(r => r.children[0]); };
+    app.$('#modal-choice').querySelectorAll = () => [buttons[0], app.$('#choice-cancel')];
     app.doc.createElement = () => {
       const el = app.$(`#made-${Math.random()}`);
       el.append = (...c) => el.children.push(...c);
@@ -575,12 +607,22 @@ describe('Choosing what a conversion keeps', () => {
     const { app, choose } = asking({ losses: [{ name: 'a.mkv', losses: ['transparency'] }] });
     app.$('#sel-data-loss').value = 'ask';
     await app.click('#btn-start');
-    assert.equal(app.$('#choice-body').textContent, 'a.mkv: transparency');
+    assert.equal(read(app.$('#choice-body')), 'a.mkv transparency');
     await choose(1);
     assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
   });
 
   const lossy = { losses: [{ name: 'a.mkv', path: '/v/a.mkv', losses: ['transparency'] }] };
+
+  it('starts the data-loss question on Cancel, and the others on their first answer', async () => {
+    const colour = asking();
+    await colour.app.click('#btn-start');
+    assert.notEqual(colour.app.doc.activeElement, colour.app.$('#choice-cancel'));
+    const { app } = asking(lossy);
+    app.$('#sel-data-loss').value = 'ask';
+    await app.click('#btn-start');
+    assert.equal(app.doc.activeElement, app.$('#choice-cancel'));
+  });
 
   it('accepts a loss for the files it listed and no others', async () => {
     const { app, choose } = asking(lossy);
@@ -621,7 +663,7 @@ describe('Choosing what a conversion keeps', () => {
     app.$('#sel-data-loss').value = 'ask';
     await app.click('#btn-start');
     await choose(0);
-    assert.equal(app.$('#choice-body').textContent, 'a.mkv: transparency');
+    assert.equal(read(app.$('#choice-body')), 'a.mkv transparency');
     await choose(1);
     assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
   });

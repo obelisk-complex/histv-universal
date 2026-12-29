@@ -512,15 +512,23 @@ describe('choiceDialogs for files that would lose data', () => {
     assert.deepEqual(dialog, {
       key: 'dataLoss',
       title: '2 files will lose data',
-      body: 'a.mkv: subtitle styling\nb.mkv: Dolby Vision; HDR10+',
+      files: [
+        { name: 'a.mkv', losses: 'subtitle styling' },
+        { name: 'b.mkv', losses: 'Dolby Vision; HDR10+' },
+      ],
       options: [
         { value: 'convert', label: 'Convert anyway',
-          why: 'Listed data is lost. Your setting for originals applies.' },
+          why: 'Listed data is lost. Originals are deleted.' },
         { value: 'keep', label: 'Keep originals',
           why: 'Converts to new files. Originals stay.' },
         { value: 'skip', label: 'Skip these files' },
       ],
     });
+  });
+
+  it('says originals are replaced when the new files take their place', () => {
+    const [dialog] = choiceDialogs({ losses: [file('a.mkv', 'transparency')] }, saved, true);
+    assert.equal(dialog.options[0].why, 'Listed data is lost. Originals are replaced.');
   });
 
   it('says one file in the singular, and nothing once a choice is saved', () => {

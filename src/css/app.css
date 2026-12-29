@@ -407,7 +407,7 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
   box-shadow: var(--shadow-1); padding: 0 var(--s5); font-weight: 700; letter-spacing: 0.01em;
   border-radius: 999px;                                  /* pill = the moment of commitment */
 }
-.btn-primary:hover:not(:disabled) { filter: brightness(1.12); box-shadow: 0 0 0 1px var(--primary), var(--shadow-2); }
+.btn-primary:hover:not(:disabled) { background: var(--primary); border-color: transparent; filter: brightness(1.12); box-shadow: 0 0 0 1px var(--primary), var(--shadow-2); }
 .btn-primary:disabled { box-shadow: none; }
 
 #btn-start-wrapper { position: relative; display: inline-flex; }
@@ -424,10 +424,13 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 #status-strip { display: flex; align-items: center; gap: var(--s4); padding: 0 var(--s5); min-height: 46px; }
 #status-strip-info { flex: 1 1 auto; display: flex; align-items: center; gap: var(--s3); min-width: 0; overflow: hidden; }
 .status-strip-label {
-  font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--text); flex-shrink: 0;
+  font-size: 11px; font-weight: 700; letter-spacing: 0.04em; color: var(--text); flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   padding: 4px var(--s3); border-radius: 999px; background: var(--glass-input-bg); border: 1px solid var(--glass-border);
 }
-.status-strip-file { font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.status-strip-label.has-count { display: flex; align-items: center; }
+.status-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status-count { flex: none; white-space: pre; }
+.status-strip-file { flex: 0 1000 auto; font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .status-strip-progress { font-size: 14px; font-weight: 700; font-family: var(--font-mono); color: var(--accent); flex-shrink: 0; letter-spacing: -0.01em; transition: font-size var(--ease); }
 /* The payoff: the readout becomes a dial while encoding. */
 #bottom-panel.is-encoding .status-strip-progress { font-size: 22px; font-weight: 800; letter-spacing: -0.03em; }
@@ -471,7 +474,7 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 /* ═══ Modals ═══ */
 .modal-overlay { display: none; position: fixed; inset: 0; z-index: 1000; align-items: center; justify-content: center; padding: var(--s6); background: var(--glass-overlay-bg); backdrop-filter: blur(var(--glass-blur)); }
 .modal-overlay.visible { display: flex; }
-.modal-box { width: 100%; max-width: 440px; padding: var(--s5); background: var(--surface); border: 1px solid var(--glass-border); border-radius: var(--radius); box-shadow: var(--shadow-pop); animation: pop-in 180ms cubic-bezier(0.2, 0.7, 0.3, 1); }
+.modal-box { width: 100%; max-width: 440px; max-height: 100%; overflow-y: auto; padding: var(--s5); background: var(--surface); border: 1px solid var(--glass-border); border-radius: var(--radius); box-shadow: var(--shadow-pop); animation: pop-in 180ms cubic-bezier(0.2, 0.7, 0.3, 1); }
 .modal-wide { max-width: 680px; }
 @keyframes pop-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } to { opacity: 1; transform: none; } }
 .modal-title { font-size: 16px; font-weight: 700; margin-bottom: var(--s3); color: var(--text); }
@@ -479,11 +482,15 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 /* A path goes on its own line, and wraps so that the file name stays in view. */
 #overwrite-body, #fallback-body { white-space: pre-line; }
 .modal-buttons { display: flex; gap: var(--s2); justify-content: flex-end; flex-wrap: wrap; }
-#choice-body { white-space: pre-line; max-height: 40vh; overflow-y: auto; }
+#choice-body { max-height: 40vh; overflow-y: auto; }
+.choice-file { padding: var(--s2) 0; border-bottom: 1px solid var(--glass-border); }
+.choice-file strong { color: var(--text); }
 .choice-option { margin: var(--s3) 0; }
 .choice-option p { margin-top: var(--s1); }
 .preflight-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: var(--s1); }
 .preflight-table thead tr { border-bottom: 1px solid var(--glass-border); }
+.preflight-table th, .preflight-table td { overflow-wrap: normal; }
+.preflight-table td:first-child { overflow-wrap: anywhere; width: 40%; }
 .preflight-table th { text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); padding: 5px 6px; }
 .preflight-table td { padding: 5px 6px; border-bottom: 1px solid var(--surface-dim); color: var(--text); }
 

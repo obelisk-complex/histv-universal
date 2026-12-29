@@ -153,7 +153,7 @@ function encoderSummaryText(items, options, encoders) {
 
 // The questions to ask before a batch: what a conversion would lose that the
 // user can choose about. `saved` holds 'ask' or a remembered choice.
-function choiceDialogs(found, saved) {
+function choiceDialogs(found, saved, replacing) {
   const dialogs = [];
   const colour = found.colourFiles || 0;
   if (colour > 0 && saved.fullColour === 'ask') {
@@ -191,10 +191,10 @@ function choiceDialogs(found, saved) {
     dialogs.push({
       key: 'dataLoss',
       title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
-      body: lossy.map(f => `${f.name}: ${f.losses.join('; ')}`).join('\n'),
+      files: lossy.map(f => ({ name: f.name, losses: f.losses.join('; ') })),
       options: [
         { value: 'convert', label: 'Convert anyway',
-          why: 'Listed data is lost. Your setting for originals applies.' },
+          why: `Listed data is lost. Originals are ${replacing ? 'replaced' : 'deleted'}.` },
         { value: 'keep', label: 'Keep originals',
           why: 'Converts to new files. Originals stay.' },
         { value: 'skip', label: 'Skip these files' },
