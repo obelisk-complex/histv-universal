@@ -1083,38 +1083,70 @@ pub fn resolve_output_ext(
         && caps.can_process_dovi
         && caps.can_package_dovi_mp4
         && preserve_hdr;
-    let encodes_dovi = is_dovi_tier1 && !copies_video(probe, settings);
+    // The Dolby Vision pipeline writes HEVC.
+    let encodes_dovi = is_dovi_tier1 && !copies_video(source_path, probe, "hevc", settings);
     if encodes_dovi || settings.compatibility_mode {
         return "mp4";
     }
     resolve_container(source_path, &settings.output_container, false)
 }
 
-/// Whether the video of a Dolby Vision file is stream-copied when its HDR is
-/// kept. The RPU pipeline writes HEVC, so that is what it is judged as.
-pub(crate) fn copies_video(probe: &crate::probe::ProbeResult, settings: &BatchSettings) -> bool {
-    copies_video_as(probe, "hevc", settings)
+/// Replaces the probe's video bitrate where stale MKV statistics tags misstate
+/// it, and returns the figure replaced. Nothing is written to the file.
+pub(crate) fn repair_bitrate(path: &str, probe: &mut crate::probe::ProbeResult) -> Option<f64> {
+    let bps = crate::mkv_tags::corrected_bitrate(path, probe.duration_secs, &probe.audio_streams)?;
+    let mbps = bps as f64 / 1_000_000.0;
+    let stale = probe.video_bitrate_mbps;
+    if (mbps - stale).abs() <= 0.1 {
+        return None;
+    }
+    probe.video_bitrate_mbps = mbps;
+    probe.video_bitrate_bps = bps as f64;
+    Some(stale)
 }
 
-/// Whether the video is stream-copied when written as `family`.
-pub(crate) fn copies_video_as(
+/// What the encode does with the video of a file written as `family`. The
+/// prediction of losses asks here too, so that they cannot disagree.
+pub(crate) fn encode_decision(
+    path: &str,
     probe: &crate::probe::ProbeResult,
     family: &str,
     settings: &BatchSettings,
-) -> bool {
+) -> EncodeDecision {
+    let rc = RateControlParams {
+        mode: &settings.rate_control_mode,
+        qp_i: settings.qp_i,
+        qp_p: settings.qp_p,
+        crf_val: settings.crf_val,
+    };
     let decision = decide_encode_strategy(
         probe.video_bitrate_mbps,
         settings.threshold,
         &probe.video_codec,
         family,
-        &RateControlParams {
-            mode: &settings.rate_control_mode,
-            qp_i: settings.qp_i,
-            qp_p: settings.qp_p,
-            crf_val: settings.crf_val,
-        },
+        &rc,
         settings.peak_multiplier,
     );
+    // A stream copy can neither be tonemapped nor turned into compatible
+    // video.
+    let compat = settings.compatibility_mode;
+    let tonemaps = probe.is_hdr && (settings.pix_fmt != "p010le" || compat);
+    let not_compat = compat && !crate::probe::is_compat_video(std::path::Path::new(path));
+    if tonemaps || not_compat {
+        encode_instead_of_copy(decision, &rc)
+    } else {
+        decision
+    }
+}
+
+/// Whether the video is stream-copied when written as `family`.
+pub(crate) fn copies_video(
+    path: &str,
+    probe: &crate::probe::ProbeResult,
+    family: &str,
+    settings: &BatchSettings,
+) -> bool {
+    let decision = encode_decision(path, probe, family, settings);
     matches!(decision, EncodeDecision::Copy)
 }
 
@@ -2641,6 +2673,13 @@ async fn encode_single_file(
     let item_video_codec = queue[idx].probe.video_codec.clone();
     let item_video_width = queue[idx].probe.video_width;
     let item_video_height = queue[idx].probe.video_height;
+    // Before anything is decided by the bitrate.
+    if let Some(stale) = repair_bitrate(&item_full_path, &mut queue[idx].probe) {
+        sink.log(&format!(
+            "  Tag repair: {stale:.2}Mbps → {:.2}Mbps",
+            queue[idx].probe.video_bitrate_mbps
+        ));
+    }
     let item_video_bitrate_mbps = queue[idx].probe.video_bitrate_mbps;
     let item_duration_secs = queue[idx].probe.duration_secs;
     let item_is_hdr = queue[idx].probe.is_hdr;
@@ -2801,7 +2840,12 @@ async fn encode_single_file(
             }
         }
     }
-    let copied = copies_video(&queue[idx].probe, settings);
+    let copied = copies_video(
+        &item_full_path,
+        &queue[idx].probe,
+        &resolved.source_family,
+        settings,
+    );
     let encodes = !copied && !is_image_source && !settings.compatibility_mode && !is_dovi_tier1;
     let fields = if copied || is_image_source {
         None
@@ -3111,68 +3155,12 @@ async fn encode_single_file(
     }
     let mut temp_guard = RemoveOnDrop(Some(temp_output_file.clone()));
 
-    // Pre-decision MKV tag repair: work out the actual bitrate behind stale
-    // statistics tags, so the encoding decision uses it. Nothing is written
-    // to the source.
-    let mut item_video_bitrate_mbps = item_video_bitrate_mbps;
-    if let Some(bps) = crate::mkv_tags::corrected_bitrate(
+    let decision = encode_decision(
         &item_full_path,
-        item_duration_secs,
-        &queue[idx].probe.audio_streams,
-    ) {
-        let corrected_mbps = bps as f64 / 1_000_000.0;
-        if (corrected_mbps - item_video_bitrate_mbps).abs() > 0.1 {
-            sink.log(&format!(
-                "  Tag repair: {:.2}Mbps → {:.2}Mbps",
-                item_video_bitrate_mbps, corrected_mbps
-            ));
-            item_video_bitrate_mbps = corrected_mbps;
-            queue[idx].probe.video_bitrate_mbps = corrected_mbps;
-            queue[idx].probe.video_bitrate_bps = bps as f64;
-        }
-    }
-
-    // Determine encoding strategy
-    let decision = decide_encode_strategy(
-        item_video_bitrate_mbps,
-        settings.threshold,
-        &item_video_codec,
+        &queue[idx].probe,
         &resolved.source_family,
-        &RateControlParams {
-            mode: &settings.rate_control_mode,
-            qp_i: settings.qp_i,
-            qp_p: settings.qp_p,
-            crf_val: settings.crf_val,
-        },
-        settings.peak_multiplier,
+        settings,
     );
-
-    // Compatibility mode output is 8-bit 4:2:0 H.264, however small the source
-    // already is.
-    let not_compat = settings.compatibility_mode
-        && !crate::probe::is_compat_video(std::path::Path::new(&item_full_path));
-
-    // Tonemapping requires re-encoding — a stream copy can't apply a
-    // `-vf` filter. If the decision is Copy but we've committed to an
-    // HDR→SDR tonemap, ffmpeg will reject `-c:v copy -vf zscale=...`
-    // with EINVAL (exit 234). Override to a quality-based transcode so
-    // the user's SDR request is actually honoured. We use CRF/CQP
-    // (not VBR) because the source is already at/below the bitrate
-    // threshold — VBR would risk inflating the file.
-    let must_encode = tonemap_filter.is_some() || not_compat;
-    let decision = if must_encode {
-        encode_instead_of_copy(
-            decision,
-            &RateControlParams {
-                mode: &settings.rate_control_mode,
-                qp_i: settings.qp_i,
-                qp_p: settings.qp_p,
-                crf_val: settings.crf_val,
-            },
-        )
-    } else {
-        decision
-    };
 
     if let Some(why) = unable.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
         return refuse_software(idx, queue, &why, log_writer, write_log, sink);

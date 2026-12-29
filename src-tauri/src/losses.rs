@@ -118,7 +118,9 @@ pub async fn predict(
     sink: &dyn EventSink,
 ) -> Losses {
     let mut found = Losses::new();
-    let probe = &item.probe;
+    let mut probe = item.probe.clone();
+    crate::encoder::repair_bitrate(&item.full_path, &mut probe);
+    let probe = &probe;
     let path = Path::new(&item.full_path);
     if matches!(probe.video_codec.as_str(), "gif" | "apng" | "webp") {
         return found;
@@ -133,12 +135,21 @@ pub async fn predict(
     let ext = crate::encoder::resolve_output_ext(&item.full_path, probe, settings, preserve_hdr);
     let mp4 = ext == "mp4";
     let compat = settings.compatibility_mode;
-    // A stream copy is also given up to tonemap HDR to SDR, and for
-    // compatibility mode.
     let tonemaps = probe.is_hdr && (!preserve_hdr || compat);
-    let encodes = tonemaps
-        || (compat && !crate::probe::is_compat_video(path))
-        || !crate::encoder::copies_video(probe, settings);
+    // The Dolby Vision pipeline keeps HDR whatever else is set, and writes
+    // HEVC.
+    let caps = crate::dovi_tools::capabilities();
+    let dovi_pipeline = probe.dovi_profile.is_some()
+        && caps.can_process_dovi
+        && caps.can_package_dovi_mp4
+        && preserve_hdr
+        && !compat;
+    let family = if dovi_pipeline {
+        "hevc"
+    } else {
+        &resolved.source_family
+    };
+    let encodes = !crate::encoder::copies_video(&item.full_path, probe, family, settings);
 
     // The answers about interlaced and full colour files change the encoder.
     let interlaced = encodes && matches!(crate::fidelity::fields(path).await, Ok(Some(_)));
@@ -157,19 +168,11 @@ pub async fn predict(
     }
     let codec = resolved.codec_family.as_str();
 
-    // The Dolby Vision pipeline keeps HDR whatever else is set.
-    let caps = crate::dovi_tools::capabilities();
-    let dovi_pipeline = probe.dovi_profile.is_some()
-        && caps.can_process_dovi
-        && caps.can_package_dovi_mp4
-        && preserve_hdr
-        && !compat;
     if tonemaps && !dovi_pipeline {
         found.insert(Loss::Hdr);
     }
 
     if encodes {
-        let caps = crate::dovi_tools::capabilities();
         let sdr = !preserve_hdr || compat;
         let tier1 = probe.dovi_profile.is_some()
             && caps.can_process_dovi
@@ -188,15 +191,7 @@ pub async fn predict(
         }
     }
 
-    // `encodes` judges a copy as HEVC; the encode judges it as the codec it
-    // writes.
-    let family = if dovi_pipeline {
-        "hevc"
-    } else {
-        &resolved.source_family
-    };
-    let copied = !tonemaps && crate::encoder::copies_video_as(probe, family, settings);
-    if probe.is_hdr && !tonemaps && encodes && !copied {
+    if probe.is_hdr && !tonemaps && encodes {
         let (mut encoder, pix_fmt) =
             crate::encoder::hdr_encode_as(probe, &resolved, interlaced, &settings.full_colour);
         // The Dolby Vision pipeline writes HEVC.

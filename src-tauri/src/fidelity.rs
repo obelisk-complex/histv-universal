@@ -303,7 +303,6 @@ pub async fn questions(
             || settings.compatibility_mode
             || probe.dovi_profile.is_some()
             || matches!(probe.video_codec.as_str(), "gif" | "apng" | "webp")
-            || crate::encoder::copies_video(probe, settings)
         {
             continue;
         }
@@ -314,6 +313,10 @@ pub async fn questions(
             .unwrap_or_default();
         let resolved =
             crate::encoder::resolve_file_settings(&probe.video_codec, &ext, settings, encoders);
+        let family = &resolved.source_family;
+        if crate::encoder::copies_video(&item.full_path, probe, family, settings) {
+            continue;
+        }
         let codec = codec_of(&resolved);
         if codec != "H.264" && matches!(fields(path).await, Ok(Some(_))) {
             found.interlaced_files += 1;

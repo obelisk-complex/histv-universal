@@ -1,5 +1,5 @@
-//! The trial encode that asks whether the HDR brightness limits survive, with a
-//! stub ffmpeg and ffprobe that fail or stall on request.
+//! The trial encode that asks whether the HDR brightness limits survive, and
+//! whether a file is judged copied or encoded, with a stub ffmpeg and ffprobe.
 
 #![cfg(all(unix, feature = "cli"))]
 
@@ -48,6 +48,8 @@ esac
 [ "$*" = -version ] && {{ echo 'ffprobe version 6.1.1-stub'; exit 0; }}
 for a in "$@"; do last="$a"; done
 case "$*" in
+  *field_order*)
+    case "$last" in *lace*) echo 'frame|interlaced_frame=1|top_field_first=1' ;; esac ;;
   *-show_frames*)
     case "$last" in *slowread*) exec sleep 60 ;; esac
     echo '{FRAME}' ;;
@@ -285,4 +287,89 @@ fn a_copied_file_loses_no_brightness_limits() {
     let found = predict(&item, &settings, &encoders, &Control::never());
     assert!(!found.contains(&Loss::HdrStatic), "{found:?}");
     assert!(commands("fail-copy").0.is_empty());
+}
+
+/// Runs the batch on one file: the command that wrote it, if one ran, and the
+/// status it ended with.
+fn encode(
+    item: QueueItem,
+    settings: &BatchSettings,
+    encoders: &[EncoderInfo],
+) -> (Option<String>, QueueItemStatus) {
+    let name = item.base_name.clone();
+    let mut queue = vec![item];
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(run_encode_loop(
+            &Sink,
+            &Control::never(),
+            &mut queue,
+            settings,
+            encoders,
+            Some(vec![WaveItem::Local { queue_index: 0 }]),
+            None,
+        ));
+    let written = commands(&name)
+        .1
+        .into_iter()
+        .find(|c| c.contains("-map 0:v:0"));
+    (written, queue[0].status.clone())
+}
+
+/// Just above the target a file already in its codec is copied, and loses
+/// nothing that only an encode drops. Well above it, it is encoded.
+#[test]
+fn the_prediction_and_the_encode_agree_on_what_is_copied() {
+    let cases = [("h264", "libx264"), ("av1", "libsvtav1")];
+    for (codec, encoder) in cases {
+        for (mbps, copied) in [(3.0, true), (4.5, true), (7.0, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let name = format!("fail-{codec}-{mbps:.0}");
+            let (mut item, mut settings, encoders) = job(dir.path(), &name, codec, mbps, encoder);
+            // AV1 stays AV1 only when asked to.
+            settings.preserve_av1 = true;
+            item.probe.has_hdr10plus = true;
+            let found = predict(&item, &settings, &encoders, &Control::never());
+            for loss in [Loss::Hdr10Plus, Loss::HdrStatic] {
+                assert_eq!(found.contains(&loss), !copied, "{codec} {mbps}: {found:?}");
+            }
+            let (command, _) = encode(item, &settings, &encoders);
+            let command = command.expect("nothing was written");
+            assert_eq!(command.contains("-c:v copy"), copied, "{command}");
+        }
+    }
+}
+
+/// AV1 that is not to stay AV1 is encoded just above the target too.
+#[test]
+fn av1_on_its_way_to_hevc_is_judged_encoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (item, settings, encoders) = job(dir.path(), "fail-tohevc", "av1", 4.5, "libx265");
+    let found = predict(&item, &settings, &encoders, &Control::never());
+    assert!(found.contains(&Loss::HdrStatic), "{found:?}");
+    let (command, _) = encode(item, &settings, &encoders);
+    let command = command.expect("nothing was written");
+    assert!(command.contains("-c:v libx265"), "{command}");
+}
+
+/// Only a file that is encoded has its interlacing to lose.
+#[test]
+fn an_interlaced_file_is_skipped_only_if_it_would_be_encoded() {
+    let cases = [
+        ("av1", "libsvtav1", 4.5, "p010le", false),
+        ("av1", "libsvtav1", 7.0, "p010le", true),
+        // Converting HDR to SDR encodes however small the file is.
+        ("hevc", "libx265", 3.0, "yuv420p", true),
+    ];
+    for (codec, encoder, mbps, pix_fmt, encoded) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("lace-{codec}-{mbps:.0}");
+        let (item, mut settings, encoders) = job(dir.path(), &name, codec, mbps, encoder);
+        settings.preserve_av1 = true;
+        settings.pix_fmt = pix_fmt.into();
+        settings.interlaced = "skip".into();
+        let (_, status) = encode(item, &settings, &encoders);
+        let skipped = status == QueueItemStatus::Skipped;
+        assert_eq!(skipped, encoded, "{codec} {mbps} {pix_fmt}: {status:?}");
+    }
 }
