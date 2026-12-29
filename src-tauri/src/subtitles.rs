@@ -104,6 +104,19 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The lines of `cues` that no other line starts over.
+pub(crate) fn uncovered(cues: &[Cue]) -> Vec<Cue> {
+    let covered = |n: usize, c: &Cue| {
+        let mut others = cues.iter().enumerate().filter(|(m, _)| *m != n);
+        others.any(|(_, o)| o.from >= c.from && o.from < c.to)
+    };
+    let numbered = cues.iter().enumerate();
+    numbered
+        .filter(|&(n, c)| !covered(n, c))
+        .map(|(_, c)| c.clone())
+        .collect()
+}
+
 /// Every line of `source` is on screen in `output` for all of its own time.
 pub fn every_line_shown(source: &[Cue], output: &[Cue]) -> Result<(), String> {
     let mut output: Vec<(&Cue, Vec<String>)> = output.iter().map(|c| (c, words(&c.text))).collect();
@@ -673,5 +686,21 @@ mod tests {
             parse_srt(srt),
             [cue(1000, 2000, "1984"), cue(3000, 4000, "b")]
         );
+    }
+
+    #[test]
+    fn only_a_line_the_next_starts_over_is_excused() {
+        let cue = |from, to, text: &str| Cue {
+            from,
+            to,
+            text: text.into(),
+        };
+        let lines = [
+            cue(1000, 5000, "long"),
+            cue(2000, 3000, "short"),
+            cue(6000, 7000, "alone"),
+        ];
+        let kept: Vec<String> = uncovered(&lines).into_iter().map(|c| c.text).collect();
+        assert_eq!(kept, ["short", "alone"]);
     }
 }

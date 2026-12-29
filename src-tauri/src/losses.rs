@@ -105,6 +105,7 @@ pub async fn predict(
     item: &QueueItem,
     settings: &BatchSettings,
     encoders: &[EncoderInfo],
+    step: &str,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Losses {
@@ -207,6 +208,8 @@ pub async fn predict(
         audio: &audio,
         threads: settings.threads,
         low_priority: settings.low_priority,
+        step,
+        duration_secs: probe.duration_secs,
     };
     scan.changes(control, sink, &mut found).await;
     for stream in &streams {
@@ -249,7 +252,10 @@ pub async fn predict(
     if !compat && codec == "av1" && crate::fidelity::full_colour(&probe.pix_fmt) {
         found.insert(Loss::Colour);
     }
-    if crate::fidelity::transparency_source(path, &probe.pix_fmt, &Uninterrupted).await {
+    let see_through =
+        async { Ok(crate::fidelity::transparency_source(path, &probe.pix_fmt, control).await) };
+    let see_through = crate::completeness::once(path, "alpha".into(), control, see_through);
+    if see_through.await.unwrap_or(false) {
         found.insert(Loss::Transparency);
     }
     trial(path, &streams, ext, &mut found).await;
@@ -314,10 +320,13 @@ async fn subtitle_lines(
     if text.is_empty() {
         return;
     }
-    if let Ok(tracks) = crate::subtitles::extract(path, &text, control).await {
-        if tracks.iter().any(|cues| crate::subtitles::overlap(cues)) {
-            found.insert(Loss::SubtitleLines);
-        }
+    let cut = async {
+        let tracks = crate::subtitles::extract(path, &text, control).await?;
+        Ok(tracks.iter().any(|cues| crate::subtitles::overlap(cues)))
+    };
+    let cut = crate::completeness::once(path, "overlap".into(), control, cut);
+    if cut.await.unwrap_or(false) {
+        found.insert(Loss::SubtitleLines);
     }
 }
 
@@ -391,38 +400,8 @@ async fn trial(path: &Path, streams: &[serde_json::Value], ext: &str, found: &mu
     }
 }
 
-/// The look ahead of a batch has no batch to cancel or pause.
-pub(crate) struct Uninterrupted;
-
-impl BatchControl for Uninterrupted {
-    fn should_cancel_current(&self) -> bool {
-        false
-    }
-    fn should_cancel_all(&self) -> bool {
-        false
-    }
-    fn is_paused(&self) -> bool {
-        false
-    }
-    fn clear_cancel_current(&self) {}
-    fn overwrite_always(&self) -> bool {
-        false
-    }
-    fn set_overwrite_always(&self) {}
-    fn overwrite_prompt(&self, _: &str) -> String {
-        "no".into()
-    }
-    fn hw_fallback_offered(&self) -> bool {
-        false
-    }
-    fn set_hw_fallback_offered(&self) {}
-    fn fallback_prompt(&self, _: &str) -> String {
-        "no".into()
-    }
-}
-
-/// A look ahead of a batch reports nothing.
-pub(crate) struct Quiet;
+/// Choosing the audio arguments here logs nothing.
+struct Quiet;
 
 impl EventSink for Quiet {
     fn log(&self, _: &str) {}

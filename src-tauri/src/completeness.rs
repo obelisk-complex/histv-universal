@@ -17,9 +17,12 @@
 //! Anything that cannot be read or measured keeps the source.
 
 use crate::losses::{Loss, Losses};
-use std::path::Path;
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
@@ -51,7 +54,7 @@ pub struct Check<'a> {
 /// How far one step of the check is through its file.
 struct Meter<'a> {
     sink: &'a dyn EventSink,
-    step: &'static str,
+    step: &'a str,
     total: f64,
     /// The first timestamp seen: files need not start at zero.
     origin: Option<f64>,
@@ -59,7 +62,7 @@ struct Meter<'a> {
 }
 
 impl<'a> Meter<'a> {
-    fn new(check: &Check<'_>, sink: &'a dyn EventSink, step: &'static str) -> Self {
+    fn new(check: &Check<'_>, sink: &'a dyn EventSink, step: &'a str) -> Self {
         sink.check_progress(step, 0.0);
         Self {
             sink,
@@ -107,6 +110,63 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     crate::probe::compact_fields(line).find_map(|(k, v)| (k == key).then_some(v))
 }
 
+/// What has been read from a source, kept until the file changes: an answer
+/// given since, or the encode itself, does not read the file again. A read that
+/// failed or was stopped is not kept.
+pub(crate) async fn once<T: Clone + Send + 'static>(
+    path: &Path,
+    what: String,
+    control: &dyn BatchControl,
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    type Key = (PathBuf, u64, SystemTime, String);
+    static READ: Mutex<BTreeMap<Key, Box<dyn Any + Send>>> = Mutex::new(BTreeMap::new());
+    let key = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((path.to_path_buf(), m.len(), m.modified().ok()?, what)));
+    let known = key.as_ref().and_then(|key| {
+        let kept = READ.lock().unwrap_or_else(|e| e.into_inner());
+        kept.get(key)?.downcast_ref::<T>().cloned()
+    });
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let found = read.await?;
+    let stopped = control.should_cancel_current() || control.should_cancel_all();
+    if let Some(key) = key.filter(|_| !stopped) {
+        let mut kept = READ.lock().unwrap_or_else(|e| e.into_inner());
+        kept.insert(key, Box::new(found.clone()));
+    }
+    Ok(found)
+}
+
+/// How many channels an encoder holds.
+fn channel_limit(codec: &str) -> u64 {
+    match codec {
+        "ac3" | "eac3" => 6,
+        "mp3" | "mp2" => 2,
+        _ => u64::MAX,
+    }
+}
+
+/// The channels a transcode still owes a track once fewer were accepted: what
+/// the encoder is set up with from the first sound, as far as it holds them.
+/// Given more than it holds, E-AC-3 in ffmpeg 6.1 writes 5.0, not 5.1.
+fn channels_owed(first: u64, most: u64, codec: &str) -> u64 {
+    let held = match channel_limit(codec) {
+        limit if first <= limit => first,
+        6 => 5,
+        limit => limit,
+    };
+    most.min(held)
+}
+
+/// Whether accepting fewer colour steps covers an output of `has` bits for a
+/// source of `had`: only what is deeper than any output is given up.
+fn depth_excused(had: u8, has: u8) -> bool {
+    had > 10 && has >= 10
+}
+
 /// One audio track of a source and how it is to be written.
 pub(crate) struct Track {
     /// Among the audio tracks.
@@ -136,6 +196,9 @@ pub(crate) struct Foresee<'a> {
     pub audio: &'a [Track],
     pub threads: u32,
     pub low_priority: bool,
+    /// What the progress of the reading is called.
+    pub step: &'a str,
+    pub duration_secs: f64,
 }
 
 impl Foresee<'_> {
@@ -156,11 +219,13 @@ impl Foresee<'_> {
             compat: self.compat,
             may_lose_colour: false,
             accepted: Losses::new(),
-            duration_secs: 0.0,
+            duration_secs: self.duration_secs,
         };
-        let meter = || Meter::new(&check, sink, "Looking through the original");
+        let meter = || Meter::new(&check, sink, self.step);
         for (n, video) in self.videos.iter().enumerate() {
-            if let Ok((had, deepest, _)) = shapes(&check, self.path, n, control, meter()).await {
+            let read = async { shapes(&check, self.path, n, control, meter()).await };
+            let read = once(self.path, format!("shapes {n}"), control, read);
+            if let Ok((had, deepest, _)) = read.await {
                 if had.iter().any(|s| (s.0, s.1) != (had[0].0, had[0].1)) {
                     found.insert(Loss::PictureSize);
                 }
@@ -174,30 +239,33 @@ impl Foresee<'_> {
                 }
             }
             if video.restated {
-                let aspects = coded_aspects(&check, self.path, n, control, meter()).await;
+                let read = async { coded_aspects(&check, self.path, n, control, meter()).await };
+                let aspects = once(self.path, format!("aspects {n}"), control, read).await;
                 if aspects.is_ok_and(|a| a.len() > 1) {
                     found.insert(Loss::PictureShape);
                 }
             }
         }
         let transcoded = |t: &&Track| t.to != "copy";
-        if self.audio.iter().any(|t| transcoded(&t)) {
-            if let Ok(most) = most_channels(&check, self.path, control, meter()).await {
-                for track in self.audio.iter().filter(transcoded) {
-                    let most = most.get(&track.index).copied().unwrap_or(0);
-                    let limit = match track.to.as_str() {
-                        "ac3" | "eac3" => 6,
-                        "mp3" | "mp2" => 2,
-                        _ => u64::MAX,
-                    };
-                    if most > track.channels || track.channels > limit {
-                        found.insert(Loss::Channels);
-                    }
+        // More channels than the encoder holds are lost whatever follows.
+        let over = |t: &Track| t.channels > channel_limit(&t.to);
+        if self.audio.iter().filter(transcoded).any(over) {
+            found.insert(Loss::Channels);
+        } else if self.audio.iter().any(|t| transcoded(&t)) {
+            let read = async { most_channels(&check, self.path, control, meter()).await };
+            if let Ok(most) = once(self.path, "channels".into(), control, read).await {
+                let fewer = self.audio.iter().filter(transcoded).any(|t| {
+                    let (first, most) = most.get(&t.index).copied().unwrap_or_default();
+                    most.max(t.channels) > channels_owed(first, most.max(t.channels), &t.to)
+                });
+                if fewer {
+                    found.insert(Loss::Channels);
                 }
             }
         }
         for track in self.audio.iter().filter(|t| t.aac) {
-            let rates = sample_rates(&check, self.path, track.n, control, meter()).await;
+            let read = async { sample_rates(&check, self.path, track.n, control, meter()).await };
+            let rates = once(self.path, format!("rates {}", track.n), control, read).await;
             if rates.is_ok_and(|r| r.len() > 1) {
                 found.insert(match track.to.as_str() {
                     "copy" => Loss::SampleRate,
@@ -272,11 +340,11 @@ pub async fn verify(
     let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
     let had = crate::subtitles::extract(check.source, &from, control).await?;
     let has = crate::subtitles::extract(check.output, &to, control).await?;
-    if check.accepted.contains(&Loss::SubtitleLines) {
-        return Ok(());
-    }
+    let covered = check.accepted.contains(&Loss::SubtitleLines);
     for (had, has) in had.iter().zip(&has) {
-        crate::subtitles::every_line_shown(had, has)?;
+        // Accepting cut lines excuses the ones another line starts over.
+        let owed = covered.then(|| crate::subtitles::uncovered(had));
+        crate::subtitles::every_line_shown(owed.as_deref().unwrap_or(had), has)?;
     }
     Ok(())
 }
@@ -620,7 +688,8 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
             same_picture(had, has)?;
         }
         let depth = |s: &Stream| crate::probe::bit_depth(&s.pix_fmt);
-        if !compat && depth(b) < depth(a) && !accepted.contains(&Loss::BitDepth) {
+        let excused = accepted.contains(&Loss::BitDepth) && depth_excused(depth(a), depth(b));
+        if !compat && depth(b) < depth(a) && !excused {
             return Err(format!(
                 "the output is {}-bit and the original is {}-bit",
                 depth(b),
@@ -997,7 +1066,14 @@ async fn same_shape_changes(
             if has_captions < captions && !accepted(Loss::Captions) {
                 return Err("the output loses the closed captions".into());
             }
-            if deeper && kept < deepest && !accepted(Loss::BitDepth) {
+            // The encode is as deep as the header says, up to 10 bits.
+            let written = if crate::probe::bit_depth(&a.pix_fmt) > 8 {
+                10
+            } else {
+                8
+            };
+            let excused = accepted(Loss::BitDepth) && kept >= written;
+            if deeper && kept < deepest && !excused {
                 return Err(format!(
                     "the output is {kept}-bit and the original is {deepest}-bit"
                 ));
@@ -1036,14 +1112,17 @@ async fn same_shape_changes(
     Ok(())
 }
 
-/// The most channels any frame of each audio track of `path` decodes to, by
+/// The channels of each audio track's first frame, and the most of any, by
 /// stream index.
+type Channels = HashMap<u64, (u64, u64)>;
+
+/// The channels each of `path`'s audio tracks decodes to.
 async fn most_channels(
     check: &Check<'_>,
     path: &Path,
     control: &dyn BatchControl,
     mut meter: Meter<'_>,
-) -> Result<std::collections::HashMap<u64, u64>, String> {
+) -> Result<Channels, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "a", "-of", "compact"])
         .args([
@@ -1052,13 +1131,13 @@ async fn most_channels(
         ])
         .arg(path);
     below_normal(&mut cmd, check.low_priority);
-    let mut most = std::collections::HashMap::new();
+    let mut most = Channels::new();
     run(cmd, check.low_priority, control, |line| {
         meter.frame(line);
         let number = |key| field(line, key).and_then(|v| v.parse::<u64>().ok());
         if let (Some(index), Some(channels)) = (number("stream_index"), number("channels")) {
-            let seen = most.entry(index).or_insert(0);
-            *seen = channels.max(*seen);
+            let seen = most.entry(index).or_insert((channels, 0));
+            seen.1 = channels.max(seen.1);
         }
     })
     .await?;
@@ -1067,6 +1146,8 @@ async fn most_channels(
 
 /// `Err` when a track of the source has more channels partway than its header
 /// says, and the output has fewer: ffmpeg mixes them down to the first layout.
+/// Where fewer were accepted, a track is still owed what its encoder is set up
+/// with.
 async fn same_channel_changes(
     check: &Check<'_>,
     source: &Scan,
@@ -1074,15 +1155,21 @@ async fn same_channel_changes(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
-    if source.kind("audio").next().is_none() || check.accepted.contains(&Loss::Channels) {
+    if source.kind("audio").next().is_none() {
         return Ok(());
     }
     let meter = Meter::new(check, sink, "Checking the original's sound");
     let had = most_channels(check, check.source, control, meter).await?;
-    let mut has = None;
+    let accepted = check.accepted.contains(&Loss::Channels);
+    let mut has: Option<Channels> = None;
     for (a, b) in source.kind("audio").zip(output.kind("audio")) {
-        let most = had.get(&a.index).copied().unwrap_or(0);
-        if most <= b.channels {
+        let (first, most) = had.get(&a.index).copied().unwrap_or_default();
+        let owed = if accepted {
+            channels_owed(first, most.max(a.channels), &b.codec)
+        } else {
+            most
+        };
+        if owed <= b.channels {
             continue;
         }
         // A copied track declares its first layout too.
@@ -1090,11 +1177,11 @@ async fn same_channel_changes(
             let meter = Meter::new(check, sink, "Checking the new file's channels");
             has = Some(most_channels(check, check.output, control, meter).await?);
         }
-        let out = has.as_ref().and_then(|h| h.get(&b.index).copied());
-        let out = out.unwrap_or(b.channels);
-        if out < most {
+        let out = has.as_ref().and_then(|h| h.get(&b.index));
+        let out = out.map_or(b.channels, |c| c.1);
+        if out < owed {
             return Err(format!(
-                "the original changes audio channels partway and the output keeps {out} of {most}"
+                "the original changes audio channels partway and the output keeps {out} of {owed}"
             ));
         }
     }
@@ -1572,5 +1659,25 @@ mod tests {
         let bare = scan(&["stream|index=0|codec_type=video"]);
         let accepted = Losses::from([Loss::Attachments]);
         assert!(compare(&source, &bare, false, &accepted).is_err());
+    }
+
+    #[test]
+    fn accepting_fewer_steps_excuses_only_the_depth_that_cannot_be_written() {
+        assert!(depth_excused(12, 10));
+        assert!(depth_excused(16, 10));
+        assert!(!depth_excused(12, 8));
+        assert!(!depth_excused(10, 8));
+        assert!(!depth_excused(8, 8));
+    }
+
+    #[test]
+    fn accepting_fewer_speakers_excuses_only_what_the_encode_cannot_hold() {
+        // 8 channels into E-AC-3, which holds 5.1 or 5.0 of them.
+        assert_eq!(channels_owed(8, 8, "eac3"), 5);
+        assert_eq!(channels_owed(6, 6, "eac3"), 6);
+        // Two at the start and six later: the encode is set up for two.
+        assert_eq!(channels_owed(2, 6, "aac"), 2);
+        // Nothing to lose.
+        assert_eq!(channels_owed(6, 6, "aac"), 6);
     }
 }

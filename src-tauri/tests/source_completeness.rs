@@ -2061,3 +2061,21 @@ fn an_accepted_cut_short_subtitle_line_is_converted() {
     let s = mp4_settings("replace", dir.path(), ENCODE);
     assert_converted_when_accepted(&src, s, &["Some subtitle lines disappear early"]);
 }
+
+/// A transport stream whose header already states the later channel count: the
+/// encode still starts from the first.
+#[test]
+fn channels_the_header_states_but_the_first_frame_lacks_are_listed() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    let args = |n| ["-c:v", "libx264", "-c:a", "ac3", "-ac", n];
+    let (two, six) = (args("2"), args("6"));
+    let part = |d| format!("testsrc2=s=320x240:r=24:d={d}");
+    spliced(&src, &[(&part("0.5"), &two, 0), (&part("8"), &six, 0)]);
+    let mut s = settings("replace", dir.path(), ENCODE);
+    s.audio_encoder = "aac".into();
+    assert_converted_when_accepted(&src, s, &["Surround sound plays on fewer speakers"]);
+}
