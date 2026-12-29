@@ -1952,3 +1952,112 @@ fn subtitle_dispositions(path: &Path) -> String {
         .unwrap();
     String::from_utf8(out.stdout).unwrap()
 }
+
+/// The source, and what the warning says the new file will be like.
+fn assert_converted_when_accepted(src: &Path, mut s: BatchSettings, says: &[&str]) {
+    s.data_loss = "convert".into();
+    let before = std::fs::read(src).unwrap();
+    let (item, log) = run(src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(std::fs::read(src).ok().as_ref() != Some(&before), "{log}");
+    for says in says {
+        assert!(log.contains(says), "{says}\n{log}");
+    }
+}
+
+#[test]
+fn accepted_picture_changes_are_converted() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    let args = ["-c:v", "libx264", "-c:a", "aac"];
+    let video = |size| format!("testsrc2=s={size}:r=24:d=4");
+    spliced(
+        &src,
+        &[(&video("320x240"), &args, 0), (&video("640x360"), &args, 0)],
+    );
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_converted_when_accepted(&src, s, &["later parts are resized to the first size"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    let video = "testsrc2=s=720x576:r=25:d=4";
+    let args = |sar| ["-vf", sar, "-c:v", "mpeg2video", "-c:a", "aac"];
+    let (a, b) = (args("setsar=16/15"), args("setsar=64/45"));
+    spliced(&src, &[(video, &a, 0), (video, &b, 0)]);
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_converted_when_accepted(&src, s, &["later parts look stretched or squashed"]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    let args = |format| ["-c:v", "libx264", "-pix_fmt", format, "-c:a", "aac"];
+    let (a, b) = (args("yuv420p"), args("yuv420p10le"));
+    spliced(&src, &[(VIDEO, &a, 0), (VIDEO, &b, 0)]);
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_converted_when_accepted(&src, s, &["Smooth colour gradients may show bands"]);
+}
+
+#[test]
+fn accepted_sound_changes_are_converted() {
+    if !setup() {
+        return;
+    }
+    let fewer = "Surround sound plays on fewer speakers";
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s.mkv");
+    make(
+        &src,
+        VIDEO,
+        &["-c:v", "libx264", "-c:a", "flac", "-ac", "8"],
+    );
+    let s = mp4_settings("replace", dir.path(), ENCODE);
+    assert_converted_when_accepted(&src, s, &[fewer]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    changing_audio(&src, &["2", "6"]);
+    let mut s = settings("replace", dir.path(), ENCODE);
+    s.audio_encoder = "aac".into();
+    assert_converted_when_accepted(&src, s, &[fewer]);
+
+    for (threshold, says) in [
+        (COPY, "it plays at the wrong speed and pitch"),
+        (ENCODE, "it plays at the wrong speed and pitch"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_aac(&src, &[("2", "48000"), ("2", "44100")]);
+        let s = settings("replace", dir.path(), threshold);
+        assert_converted_when_accepted(&src, s, &[says]);
+    }
+}
+
+/// A copy whose sound does not decode is broken, whatever was accepted.
+#[test]
+fn accepted_changes_never_excuse_sound_that_does_not_decode() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    changing_aac(&src, &[("6", "48000"), ("2", "48000")]);
+    let mut s = settings("replace", dir.path(), COPY);
+    s.data_loss = "convert".into();
+    assert_original_kept(&src, &s, "the new file's sound does not decode");
+}
+
+#[test]
+fn an_accepted_cut_short_subtitle_line_is_converted() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s.mkv");
+    let subs =
+        b"1\n00:00:01,000 --> 00:00:05,000\nlong line\n\n2\n00:00:02,000 --> 00:00:03,000\nshort\n";
+    make_subbed(&src, "s.srt", subs);
+    let s = mp4_settings("replace", dir.path(), ENCODE);
+    assert_converted_when_accepted(&src, s, &["Some subtitle lines disappear early"]);
+}

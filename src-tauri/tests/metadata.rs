@@ -221,7 +221,8 @@ impl Case {
         assert!(std::fs::read(src).unwrap() == original, "{log}");
         // Named ahead of the encode, or by the check after it.
         assert!(
-            log.contains("would lose track names and tags") || log.contains("the output loses the"),
+            log.contains("Some track names, languages or file details are gone")
+                || log.contains("the output loses the"),
             "{log}"
         );
     }
@@ -745,7 +746,7 @@ fn an_atom_ffmpeg_cannot_read_keeps_the_original() {
             assert!(std::fs::read(&src).unwrap() == original, "{log}");
             let name: String = name.iter().map(|&b| char::from(b)).collect();
             assert!(
-                log.contains("would lose track names and tags"),
+                log.contains("Some track names, languages or file details are gone"),
                 "{name}: {log}"
             );
         }

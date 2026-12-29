@@ -2866,7 +2866,7 @@
           body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
           options: [
             { value: 'preserve', label: 'Preserve colour (CPU)',
-              why: 'Preserves all colour data. Takes longer than GPU.' },
+              why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
             { value: 'fast', label: 'Encode fast (GPU)',
               why: 'Fast encoding, loses 75% of colour data.' },
           ],
@@ -2894,7 +2894,7 @@
         dialogs.push({
           key: 'dataLoss',
           title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
-          body: lossy.map(f => `${f.name}: ${f.losses.join(', ')}`).join('\n'),
+          body: lossy.map(f => `${f.name}: ${f.losses.join('; ')}`).join('\n'),
           options: [
             { value: 'convert', label: 'Convert anyway',
               why: 'Listed data is lost. Your setting for originals applies.' },

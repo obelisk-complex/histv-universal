@@ -107,6 +107,107 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     crate::probe::compact_fields(line).find_map(|(k, v)| (k == key).then_some(v))
 }
 
+/// One audio track of a source and how it is to be written.
+pub(crate) struct Track {
+    /// Among the audio tracks.
+    pub n: usize,
+    pub index: u64,
+    pub channels: u64,
+    pub aac: bool,
+    /// The ffmpeg encoder, or "copy".
+    pub to: String,
+}
+
+/// One video track of a source that is to be encoded.
+pub(crate) struct Video {
+    /// The bit depth its header states.
+    pub depth: u8,
+    /// H.264 or MPEG-2 in a container that states one pixel aspect over it.
+    pub restated: bool,
+}
+
+/// A look through a source, before it is converted, for what the encode would
+/// lose. The same reads as the check afterwards makes.
+pub(crate) struct Foresee<'a> {
+    pub path: &'a Path,
+    /// The video tracks that are encoded, not copied.
+    pub videos: &'a [Video],
+    pub compat: bool,
+    pub audio: &'a [Track],
+    pub threads: u32,
+    pub low_priority: bool,
+}
+
+impl Foresee<'_> {
+    /// A read that fails names nothing: the check after the encode still
+    /// refuses whatever is missing.
+    pub(crate) async fn changes(
+        &self,
+        control: &dyn BatchControl,
+        sink: &dyn EventSink,
+        found: &mut Losses,
+    ) {
+        let check = Check {
+            source: self.path,
+            output: self.path,
+            threads: self.threads,
+            low_priority: self.low_priority,
+            webp: None,
+            compat: self.compat,
+            may_lose_colour: false,
+            accepted: Losses::new(),
+            duration_secs: 0.0,
+        };
+        let meter = || Meter::new(&check, sink, "Looking through the original");
+        for (n, video) in self.videos.iter().enumerate() {
+            if let Ok((had, deepest, _)) = shapes(&check, self.path, n, control, meter()).await {
+                if had.iter().any(|s| (s.0, s.1) != (had[0].0, had[0].1)) {
+                    found.insert(Loss::PictureSize);
+                }
+                if had.iter().any(|s| (s.2, s.3) != (had[0].2, had[0].3)) {
+                    found.insert(Loss::PictureShape);
+                }
+                // The output is 10-bit at most, and as deep as the header says.
+                let written = if video.depth > 8 { 10 } else { 8 };
+                if !self.compat && deepest > written {
+                    found.insert(Loss::BitDepth);
+                }
+            }
+            if video.restated {
+                let aspects = coded_aspects(&check, self.path, n, control, meter()).await;
+                if aspects.is_ok_and(|a| a.len() > 1) {
+                    found.insert(Loss::PictureShape);
+                }
+            }
+        }
+        let transcoded = |t: &&Track| t.to != "copy";
+        if self.audio.iter().any(|t| transcoded(&t)) {
+            if let Ok(most) = most_channels(&check, self.path, control, meter()).await {
+                for track in self.audio.iter().filter(transcoded) {
+                    let most = most.get(&track.index).copied().unwrap_or(0);
+                    let limit = match track.to.as_str() {
+                        "ac3" | "eac3" => 6,
+                        "mp3" | "mp2" => 2,
+                        _ => u64::MAX,
+                    };
+                    if most > track.channels || track.channels > limit {
+                        found.insert(Loss::Channels);
+                    }
+                }
+            }
+        }
+        for track in self.audio.iter().filter(|t| t.aac) {
+            let rates = sample_rates(&check, self.path, track.n, control, meter()).await;
+            if rates.is_ok_and(|r| r.len() > 1) {
+                found.insert(match track.to.as_str() {
+                    "copy" => Loss::SampleRate,
+                    _ => Loss::Resampled,
+                });
+            }
+        }
+    }
+}
+
 /// `Ok` when the output carries all of the source. `Err` says why the source
 /// has to be kept.
 pub async fn verify(
@@ -171,6 +272,9 @@ pub async fn verify(
     let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
     let had = crate::subtitles::extract(check.source, &from, control).await?;
     let has = crate::subtitles::extract(check.output, &to, control).await?;
+    if check.accepted.contains(&Loss::SubtitleLines) {
+        return Ok(());
+    }
     for (had, has) in had.iter().zip(&has) {
         crate::subtitles::every_line_shown(had, has)?;
     }
@@ -516,7 +620,7 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
             same_picture(had, has)?;
         }
         let depth = |s: &Stream| crate::probe::bit_depth(&s.pix_fmt);
-        if !compat && depth(b) < depth(a) {
+        if !compat && depth(b) < depth(a) && !accepted.contains(&Loss::BitDepth) {
             return Err(format!(
                 "the output is {}-bit and the original is {}-bit",
                 depth(b),
@@ -531,11 +635,14 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
         .filter(|s| !(compat && is_font(s)));
     let had = wanted.count() + covers(source);
     let has = output.kind("attachment").count() + covers(output);
-    // Accepting the loss of attached files gives up no cover image.
-    let lost = if accepted.contains(&Loss::Attachments) {
-        covers(output) < covers(source)
-    } else {
-        has < had
+    // Attached files and the cover image are accepted each on its own.
+    let files = !accepted.contains(&Loss::Attachments);
+    let cover = !accepted.contains(&Loss::Cover);
+    let lost = match (files, cover) {
+        (true, true) => has < had,
+        (false, true) => covers(output) < covers(source),
+        (true, false) => output.kind("attachment").count() < had - covers(source),
+        (false, false) => false,
     };
     if lost {
         return Err(format!("the output has {has} of {had} attached files"));
@@ -550,11 +657,11 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
         }
     }
     if !accepted.contains(&Loss::DataTracks) {
-        data_survives(source, output)?;
+        data_survives(source, output, accepted)?;
     }
     // Some encoders stop at 5.1. No setting asks for fewer channels.
     for (a, b) in source.kind("audio").zip(output.kind("audio")) {
-        if b.channels < a.channels {
+        if b.channels < a.channels && !accepted.contains(&Loss::Channels) {
             return Err(format!(
                 "the output has {} of {} audio channels",
                 b.channels, a.channels
@@ -572,7 +679,7 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
 
 /// Data tracks that hold something, such as camera telemetry, are in the output
 /// too, or what they say is.
-fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
+fn data_survives(source: &Scan, output: &Scan, accepted: &Losses) -> Result<(), String> {
     let data = |s: &Scan, tag: &str| {
         s.kind("data")
             .filter(|d| d.tag == tag && d.first.is_some())
@@ -588,7 +695,9 @@ fn data_survives(source: &Scan, output: &Scan) -> Result<(), String> {
                 .chain([&output.timecode])
                 .any(|t| *t == track.timecode),
             // The track MP4 keeps chapter names in.
-            "text" if source.chapters > 0 => output.chapters >= source.chapters,
+            "text" if source.chapters > 0 => {
+                output.chapters >= source.chapters || accepted.contains(&Loss::Chapters)
+            }
             tag => data(output, tag) >= data(source, tag),
         };
         if !survives {
@@ -651,6 +760,10 @@ async fn same_sample_rates(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
+    let accepted = |loss| check.accepted.contains(&loss);
+    if accepted(Loss::SampleRate) || accepted(Loss::Resampled) {
+        return Ok(());
+    }
     let tracks = source.kind("audio").zip(output.kind("audio"));
     for (n, (a, b)) in tracks.enumerate() {
         if !(a.codec.starts_with("aac") && a.codec == b.codec) {
@@ -863,6 +976,7 @@ async fn same_shape_changes(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
+    let accepted = |loss| check.accepted.contains(&loss);
     let lost = |what: &str| {
         Err(format!(
             "the original changes {what} partway and the output does not"
@@ -880,25 +994,34 @@ async fn same_shape_changes(
         if had.len() > 1 || deeper || captions > 0 {
             let meter = Meter::new(check, sink, "Checking the new file's picture");
             let (has, kept, has_captions) = shapes(check, check.output, n, control, meter).await?;
-            if has_captions < captions && !check.accepted.contains(&Loss::Captions) {
+            if has_captions < captions && !accepted(Loss::Captions) {
                 return Err("the output loses the closed captions".into());
             }
-            if deeper && kept < deepest {
+            if deeper && kept < deepest && !accepted(Loss::BitDepth) {
                 return Err(format!(
                     "the output is {kept}-bit and the original is {deepest}-bit"
                 ));
             }
-            if had
-                .iter()
-                .any(|a| !has.iter().any(|b| (a.0, a.1) == (b.0, b.1)))
+            if !accepted(Loss::PictureSize)
+                && had
+                    .iter()
+                    .any(|a| !has.iter().any(|b| (a.0, a.1) == (b.0, b.1)))
             {
                 return lost("picture size");
             }
-            if had.iter().any(|a| !has.contains(a)) {
+            // Sizes that may change are not compared with the aspect.
+            let sized = !accepted(Loss::PictureSize);
+            let shown = |s: &Shape| (sized.then_some((s.0, s.1)), s.2, s.3);
+            if !accepted(Loss::PictureShape)
+                && had
+                    .iter()
+                    .any(|a| !has.iter().any(|b| shown(a) == shown(b)))
+            {
                 return lost("pixel aspect");
             }
         }
-        if overrides && matches!(a.codec.as_str(), "h264" | "mpeg2video") {
+        let restated = matches!(a.codec.as_str(), "h264" | "mpeg2video");
+        if overrides && restated && !accepted(Loss::PictureShape) {
             let meter = Meter::new(check, sink, "Checking the original's pixel shape");
             let had = coded_aspects(check, check.source, n, control, meter).await?;
             if had.len() > 1 {
@@ -951,7 +1074,7 @@ async fn same_channel_changes(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
-    if source.kind("audio").next().is_none() {
+    if source.kind("audio").next().is_none() || check.accepted.contains(&Loss::Channels) {
         return Ok(());
     }
     let meter = Meter::new(check, sink, "Checking the original's sound");

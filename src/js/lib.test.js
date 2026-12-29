@@ -778,7 +778,7 @@ describe('choiceDialogs', () => {
       body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
       options: [
         { value: 'preserve', label: 'Preserve colour (CPU)',
-          why: 'Preserves all colour data. Takes longer than GPU.' },
+          why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
         { value: 'fast', label: 'Encode fast (GPU)',
           why: 'Fast encoding, loses 75% of colour data.' },
       ],
@@ -827,7 +827,7 @@ describe('choiceDialogs for files that would lose data', () => {
     assert.deepEqual(dialog, {
       key: 'dataLoss',
       title: '2 files will lose data',
-      body: 'a.mkv: subtitle styling\nb.mkv: Dolby Vision, HDR10+',
+      body: 'a.mkv: subtitle styling\nb.mkv: Dolby Vision; HDR10+',
       options: [
         { value: 'convert', label: 'Convert anyway',
           why: 'Listed data is lost. Your setting for originals applies.' },

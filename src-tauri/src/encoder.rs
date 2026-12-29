@@ -2989,13 +2989,12 @@ pub fn mark_kept_originals(
         _ => "you choose before it is deleted",
     };
     for w in warnings {
-        let choice = !w.source_type.ends_with("-bit video")
-            && !queue.iter().any(|item| {
-                item.file_name == w.file_name
-                    && item.probe.dovi_profile.is_some_and(|p| {
-                        !crate::losses::dovi_base_stands(p, item.probe.dovi_bl_compat_id)
-                    })
-            });
+        let choice = !queue.iter().any(|item| {
+            item.file_name == w.file_name
+                && item.probe.dovi_profile.is_some_and(|p| {
+                    !crate::losses::dovi_base_stands(p, item.probe.dovi_bl_compat_id)
+                })
+        });
         let outcome = if choice { chosen } else { outcome };
         w.actual_outcome = format!("{}, {outcome}", w.actual_outcome);
     }
@@ -6752,7 +6751,8 @@ async fn run_encode_loop_impl(
             // encode keeps the original of anything that lost something.
             let lost = if settings.data_loss != "ask" && crate::losses::originals_at_stake(settings)
             {
-                crate::losses::predict(&original, settings, detected_encoders).await
+                crate::losses::predict(&original, settings, detected_encoders, batch_control, sink)
+                    .await
             } else {
                 Default::default()
             };
@@ -6767,15 +6767,15 @@ async fn run_encode_loop_impl(
                 let names = crate::losses::list(&lost);
                 let msg = match choice {
                     "convert" => format!(
-                        "  {}: converting anyway, which loses {names}",
+                        "  {}: converting anyway. In the new file: {names}",
                         original.file_name
                     ),
                     "skip" => format!(
-                        "  {}: skipped, converting it would lose {names}",
+                        "  {}: skipped. Converting it would change this: {names}",
                         original.file_name
                     ),
                     _ => format!(
-                        "  {}: converting it would lose {names}. Writing a new file and keeping the original",
+                        "  {}: converting it changes this: {names}. Writing a new file and keeping the original",
                         original.file_name
                     ),
                 };
@@ -8206,7 +8206,7 @@ pub fn compat_audio_note(settings: &BatchSettings) -> Option<String> {
 /// Uses AudioStrategy to determine copy/re-encode behaviour per stream.
 /// `container_ext` is used to prevent MP4-incompatible codecs from being
 /// copied or re-encoded into their original format (e.g. Opus in MP4).
-fn build_audio_args_from_probe(
+pub(crate) fn build_audio_args_from_probe(
     audio_streams: &[crate::queue::AudioStreamInfo],
     strategy: &AudioStrategy,
     container_ext: &str,
@@ -14037,8 +14037,8 @@ esac
         assert_eq!(
             rows("replace", false),
             [
-                "a.mkv: 12-bit video - 10-bit output, not replaced if re-encoded",
-                "c.png: 16-bit video - 8-bit output, not replaced if re-encoded",
+                "a.mkv: 12-bit video - 10-bit output, you choose before it is replaced",
+                "c.png: 16-bit video - 8-bit output, you choose before it is replaced",
             ]
         );
         assert!(rows("replace", true).is_empty());

@@ -88,7 +88,8 @@ impl Case {
         let log = self.replace(src, flags);
         assert!(std::fs::read(src).unwrap() == original, "{log}");
         // Named ahead of the encode, or by the check after it.
-        let ahead = log.contains("would lose track names and tags");
+        let ahead = log.contains("Some track names, languages or file details are gone")
+            || why.contains("transparency") && log.contains("See-through areas turn solid");
         assert!(ahead || log.contains(why), "{why}: {log}");
     }
 }

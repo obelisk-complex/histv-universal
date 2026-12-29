@@ -3,7 +3,7 @@
 //! output is never listed here: it always keeps the original.
 
 use crate::encoder::{BatchSettings, EncoderInfo};
-use crate::events::BatchControl;
+use crate::events::{BatchControl, EventSink};
 use crate::queue::QueueItem;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -22,23 +22,50 @@ pub enum Loss {
     Layout,
     DataTracks,
     Attachments,
+    Cover,
+    Chapters,
+    Channels,
+    PictureSize,
+    PictureShape,
+    SampleRate,
+    Resampled,
+    BitDepth,
+    SubtitleLines,
 }
 
 impl Loss {
+    /// What is seen or heard in the new file.
     pub fn name(self) -> &'static str {
         match self {
-            Loss::Colour => "colour detail",
-            Loss::Captions => "closed captions",
-            Loss::Transparency => "transparency",
-            Loss::SubtitleStyle => "subtitle styling",
-            Loss::ForcedMarks => "forced subtitle marks",
-            Loss::PictureSubtitles => "picture subtitles",
-            Loss::Tags => "track names and tags",
-            Loss::DolbyVision => "Dolby Vision",
-            Loss::Hdr10Plus => "HDR10+",
-            Loss::Layout => "3D or spherical layout",
-            Loss::DataTracks => "data tracks",
-            Loss::Attachments => "attached files",
+            Loss::Colour => "Coloured text and sharp coloured edges look blurred",
+            Loss::Captions => "Closed captions are gone",
+            Loss::Transparency => "See-through areas turn solid",
+            Loss::SubtitleStyle => "Subtitles lose their fonts, colours and positions",
+            Loss::ForcedMarks => "Subtitles for foreign speech no longer show on their own",
+            Loss::PictureSubtitles => "Picture subtitles are gone",
+            Loss::Tags => "Some track names, languages or file details are gone",
+            Loss::DolbyVision => "Dolby Vision brightness and colour adjustments are gone",
+            Loss::Hdr10Plus => "HDR10+ scene-by-scene brightness is gone",
+            Loss::Layout => "Players no longer show it as 3D or 360-degree",
+            Loss::DataTracks => "Extra data, such as camera position records, is gone",
+            Loss::Attachments => "Attached files, such as fonts, are gone",
+            Loss::Cover => "The cover picture is gone",
+            Loss::Chapters => "Chapter marks are gone or move",
+            Loss::Channels => "Surround sound plays on fewer speakers",
+            Loss::PictureSize => {
+                "Where the picture size changes, later parts are resized to the first size"
+            }
+            Loss::PictureShape => {
+                "Where the picture shape changes, later parts look stretched or squashed"
+            }
+            Loss::SampleRate => {
+                "After the sound's sample rate changes, it plays at the wrong speed and pitch"
+            }
+            Loss::Resampled => {
+                "Where the sound's sample rate changes, later parts are converted to the first rate"
+            }
+            Loss::BitDepth => "Smooth colour gradients may show bands",
+            Loss::SubtitleLines => "Some subtitle lines disappear early or do not show",
         }
     }
 }
@@ -47,7 +74,7 @@ pub type Losses = BTreeSet<Loss>;
 
 pub fn list(losses: &Losses) -> String {
     let names: Vec<&str> = losses.iter().map(|l| l.name()).collect();
-    names.join(", ")
+    names.join("; ")
 }
 
 /// Whether the base layer of a Dolby Vision file is a picture on its own.
@@ -78,6 +105,8 @@ pub async fn predict(
     item: &QueueItem,
     settings: &BatchSettings,
     encoders: &[EncoderInfo],
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
 ) -> Losses {
     let mut found = Losses::new();
     let probe = &item.probe;
@@ -155,6 +184,31 @@ pub async fn predict(
     }
 
     let streams = streams(path).await;
+    foresee_dovi(probe, &streams, &mut found);
+    let audio = audio_plan(probe, &resolved.audio_strategy, ext, &streams);
+    if mp4 && !compat {
+        subtitle_lines(path, &streams, control, &mut found).await;
+    }
+    let restates = matches!(source_ext.as_str(), "mp4" | "mov" | "m4v" | "mkv" | "webm");
+    // A copy keeps every picture as it is.
+    let videos: Vec<crate::completeness::Video> = streams
+        .iter()
+        .filter(|s| encodes && s["codec_type"] == "video")
+        .filter(|s| s["disposition"]["attached_pic"].as_u64() != Some(1))
+        .map(|s| crate::completeness::Video {
+            depth: crate::probe::bit_depth(s["pix_fmt"].as_str().unwrap_or_default()),
+            restated: restates && matches!(s["codec_name"].as_str(), Some("h264" | "mpeg2video")),
+        })
+        .collect();
+    let scan = crate::completeness::Foresee {
+        path,
+        videos: &videos,
+        compat,
+        audio: &audio,
+        threads: settings.threads,
+        low_priority: settings.low_priority,
+    };
+    scan.changes(control, sink, &mut found).await;
     for stream in &streams {
         let of = |key: &str| stream[key].as_str().unwrap_or_default();
         let set = |key: &str| stream["disposition"][key].as_u64() == Some(1);
@@ -202,11 +256,76 @@ pub async fn predict(
     found
 }
 
+/// What a Dolby Vision file loses because no second pass is made over it.
+fn foresee_dovi(
+    probe: &crate::probe::ProbeResult,
+    streams: &[serde_json::Value],
+    found: &mut Losses,
+) {
+    if probe.dovi_profile.is_none() {
+        return;
+    }
+    let cover = |s: &serde_json::Value| s["disposition"]["attached_pic"].as_u64() == Some(1);
+    if streams.iter().any(cover) {
+        found.insert(Loss::Cover);
+    }
+}
+
+/// How each audio track is written, as the encode itself decides it.
+fn audio_plan(
+    probe: &crate::probe::ProbeResult,
+    strategy: &crate::encoder::AudioStrategy,
+    ext: &str,
+    streams: &[serde_json::Value],
+) -> Vec<crate::completeness::Track> {
+    let (_, args) =
+        crate::encoder::build_audio_args_from_probe(&probe.audio_streams, strategy, ext, &Quiet);
+    let written = args.chunks(2).filter(|pair| pair[0].starts_with("-c:a"));
+    let had = streams.iter().filter(|s| s["codec_type"] == "audio");
+    had.zip(written)
+        .enumerate()
+        .map(|(n, (stream, pair))| crate::completeness::Track {
+            n,
+            index: stream["index"].as_u64().unwrap_or_default(),
+            channels: stream["channels"].as_u64().unwrap_or_default(),
+            aac: stream["codec_name"] == "aac",
+            to: pair[1].clone(),
+        })
+        .collect()
+}
+
+/// MP4 cuts a text subtitle line short when the next starts over it.
+async fn subtitle_lines(
+    path: &Path,
+    streams: &[serde_json::Value],
+    control: &dyn BatchControl,
+    found: &mut Losses,
+) {
+    let text: Vec<usize> = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "subtitle")
+        .enumerate()
+        .filter(|(_, s)| {
+            let codec = s["codec_name"].as_str().unwrap_or_default();
+            codec != "mov_text" && !crate::completeness::BITMAP_SUBTITLES.contains(&codec)
+        })
+        .map(|(n, _)| n)
+        .collect();
+    if text.is_empty() {
+        return;
+    }
+    if let Ok(tracks) = crate::subtitles::extract(path, &text, control).await {
+        if tracks.iter().any(|cues| crate::subtitles::overlap(cues)) {
+            found.insert(Loss::SubtitleLines);
+        }
+    }
+}
+
 async fn streams(path: &Path) -> Vec<serde_json::Value> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
-            "stream=codec_type,codec_name,codec_tag_string,closed_captions\
+            "stream=index,codec_type,codec_name,pix_fmt,codec_tag_string,closed_captions,channels\
              :stream_disposition=forced,attached_pic",
         )
         .arg(path)
@@ -273,7 +392,7 @@ async fn trial(path: &Path, streams: &[serde_json::Value], ext: &str, found: &mu
 }
 
 /// The look ahead of a batch has no batch to cancel or pause.
-struct Uninterrupted;
+pub(crate) struct Uninterrupted;
 
 impl BatchControl for Uninterrupted {
     fn should_cancel_current(&self) -> bool {
@@ -300,6 +419,25 @@ impl BatchControl for Uninterrupted {
     fn fallback_prompt(&self, _: &str) -> String {
         "no".into()
     }
+}
+
+/// A look ahead of a batch reports nothing.
+pub(crate) struct Quiet;
+
+impl EventSink for Quiet {
+    fn log(&self, _: &str) {}
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
 }
 
 #[cfg(test)]
