@@ -273,6 +273,27 @@ pub(crate) async fn keep_defaults(
 /// What MP4 writes in a track's `kind` box to mark it forced.
 const FORCED_KIND: &str = "urn:mpeg:dash:role:2011=forced-subtitle";
 
+/// Whether this ffmpeg writes the forced mark into an MP4 itself, found by
+/// writing one: 4.4 does not. False when that cannot be found out.
+pub(crate) async fn ffmpeg_writes_forced_mark() -> bool {
+    let Ok(dir) = tempfile::tempdir() else {
+        return false;
+    };
+    let (srt, mp4) = (dir.path().join("a.srt"), dir.path().join("a.mp4"));
+    if std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\na\n").is_err() {
+        return false;
+    }
+    let mut cmd = crate::ffmpeg::ffmpeg_command();
+    cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
+        .arg(&srt)
+        .args(["-c:s", "mov_text", "-disposition:s:0", "forced"])
+        .args(["-strict", "unofficial"])
+        .arg(&mp4);
+    let done = tokio::time::timeout(crate::fidelity::PROBE_LIMIT, cmd.output()).await;
+    matches!(done, Ok(Ok(out)) if out.status.success())
+        && mp4_subtitle_tracks(&mp4).is_ok_and(|found| found.marks == 1)
+}
+
 /// Whether each subtitle track of the file is forced, by its stream flag or
 /// by the MP4 mark, which ffprobe 4.4 does not read. An error where the marks
 /// cannot be told apart by track.
