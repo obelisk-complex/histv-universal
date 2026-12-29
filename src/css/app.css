@@ -430,7 +430,7 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 .status-strip-label.has-count { display: flex; align-items: center; }
 .status-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .status-count { flex: none; white-space: pre; }
-.status-strip-file { flex: 0 1000 auto; font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.status-strip-file { flex: 1 1 0; max-width: max-content;font-size: 12px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .status-strip-progress { font-size: 14px; font-weight: 700; font-family: var(--font-mono); color: var(--accent); flex-shrink: 0; letter-spacing: -0.01em; transition: font-size var(--ease); }
 /* The payoff: the readout becomes a dial while encoding. */
 #bottom-panel.is-encoding .status-strip-progress { font-size: 22px; font-weight: 800; letter-spacing: -0.03em; }
