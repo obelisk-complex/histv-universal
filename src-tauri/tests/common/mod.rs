@@ -124,7 +124,7 @@ case "$*" in
   *frame=width,height*STUBSRC*) echo '{{"frames":[{{"width":2,"height":2}}]}}'; exit 0 ;;
   *frame=stream_index,channels*STUBSRC*) exit 0 ;;
   *"-of json"*STUBSRC*) echo '{{}}'; exit 0 ;;
-  *stream=field_order*STUBSRC*|*stream_tags=alpha_mode*STUBSRC*|*stream_side_data=side_data_type*STUBSRC*) exit 0 ;;
+  *stream=field_order*STUBSRC*|*stream_tags=alpha_mode*STUBSRC*|*stream_side_data_list*STUBSRC*) exit 0 ;;
   *format=format_name,duration*STUBSRC*) ;;
   *) exec "{}" "$@" ;;
 esac

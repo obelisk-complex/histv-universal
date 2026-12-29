@@ -159,14 +159,12 @@ fn p81() -> Vec<u8> {
     data
 }
 
+/// The video's Dolby Vision profile, or "". Asked of HISTV: ffprobe 4.4 does
+/// not read Matroska's record.
 fn dovi_profile(video: &Path) -> String {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-of", "csv=p=0"])
-        .args(["-show_entries", "stream_side_data=dv_profile"])
-        .arg(video)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (profile, _) = runtime.block_on(histv_lib::probe::dovi_record_of(video));
+    profile.map_or(String::new(), |p| p.to_string())
 }
 
 #[test]
@@ -274,6 +272,9 @@ fn a_dolby_vision_cover_and_late_chapter_are_predicted() {
         ],
         &src,
     );
+    if dovi_profile(&src).is_empty() {
+        return common::skipped("this ffmpeg drops the Dolby Vision record on a remux");
+    }
     let before = std::fs::read(&src).unwrap();
     let out = replace(
         home.path(),
@@ -287,9 +288,22 @@ fn a_dolby_vision_cover_and_late_chapter_are_predicted() {
     assert!(out.contains("Done: 1"), "{out}");
 }
 
+fn packages_dolby_vision() -> bool {
+    Command::new("MP4Box")
+        .arg("-version")
+        .output()
+        .is_ok_and(|out| {
+            let version = [out.stdout, out.stderr].concat();
+            histv_lib::dovi_tools::mp4box_supports_dvp(&String::from_utf8_lossy(&version))
+        })
+}
+
 /// Subtitles go into the packaged Dolby Vision file, so no loss is said.
 #[test]
 fn dolby_vision_packaged_with_subtitles_is_not_said_to_be_lost() {
+    if !packages_dolby_vision() {
+        return common::skipped("no MP4Box that packages Dolby Vision");
+    }
     let Some((home, dir)) = case() else { return };
     let src = dir.path().join("film.mkv");
     let before: &[u8] = include_bytes!("fixtures/dovi81.mkv");
