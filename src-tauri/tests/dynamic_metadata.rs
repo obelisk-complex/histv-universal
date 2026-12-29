@@ -389,6 +389,26 @@ impl Job {
 
 // ── Replace mode ────────────────────────────────────────────────
 
+/// Compatibility mode is H.264, Dolby Vision or not. Writing it loses the
+/// Dolby Vision, so the source is converted only if that was accepted.
+#[test]
+fn compatibility_mode_writes_h264_from_dolby_vision() {
+    let mut j = job("STUBSRC-compat", Meta::Dovi, "replace", "libx264");
+    j.settings.compatibility_mode = true;
+    j.assert_not_converted(false, "Dolby Vision not kept in SDR output");
+
+    let mut j = job("STUBSRC-compat", Meta::Dovi, "replace", "libx264");
+    j.settings.compatibility_mode = true;
+    j.settings.data_loss = "convert".into();
+    assert_eq!(j.run(false), (1, 0));
+    let args = std::fs::read_to_string(root().join("STUBSRC-compat.args")).unwrap();
+    assert!(args.contains("-c:v libx264"), "{args}");
+    assert!(
+        !args.contains("libx265") && !args.contains("hevc"),
+        "{args}"
+    );
+}
+
 /// HDR10+ the probe did not see: further into the file than the probe read,
 /// or in a source it does not examine.
 #[test]

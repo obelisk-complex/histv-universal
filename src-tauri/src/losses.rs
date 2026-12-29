@@ -156,7 +156,8 @@ pub async fn predict(
     let dovi_pipeline = probe.dovi_profile.is_some()
         && caps.can_process_dovi
         && caps.can_package_dovi_mp4
-        && preserve_hdr;
+        && preserve_hdr
+        && !compat;
     if tonemaps && !dovi_pipeline {
         found.insert(Loss::Hdr);
     }

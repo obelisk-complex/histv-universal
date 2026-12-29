@@ -2673,7 +2673,8 @@ async fn encode_single_file(
     let is_dovi_tier1 = item_dovi_profile.is_some()
         && caps.can_process_dovi
         && caps.can_package_dovi_mp4
-        && preserve_hdr;
+        && preserve_hdr
+        && !settings.compatibility_mode;
 
     // Tier 2: HDR10+ source + crate available → full metadata preservation
     #[cfg(feature = "dovi")]
@@ -2682,6 +2683,7 @@ async fn encode_single_file(
     let is_hdr10plus_tier2 = queue[idx].probe.has_hdr10plus
         && caps.can_process_hdr10plus
         && preserve_hdr
+        && !settings.compatibility_mode
         && !is_dovi_tier1;
 
     // Per-file codec/encoder/container resolution (§2.4.0)
