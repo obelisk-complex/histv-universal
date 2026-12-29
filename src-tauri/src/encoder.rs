@@ -5475,6 +5475,24 @@ async fn trial_encode(
     ext: &str,
     args: &[String],
 ) -> Option<crate::hdr_static::HdrStatic> {
+    // ffmpeg 7 and later have libx265 code Dolby Vision itself, which a trial
+    // with no bitrate limit cannot; older builds do not know the option.
+    if encoder == "libx265" {
+        let off = ["-dolbyvision".to_string(), "0".to_string()];
+        let without = [args, &off].concat();
+        if let Some(found) = trial_encode_as(source, encoder, ext, &without).await {
+            return Some(found);
+        }
+    }
+    trial_encode_as(source, encoder, ext, args).await
+}
+
+async fn trial_encode_as(
+    source: &str,
+    encoder: &str,
+    ext: &str,
+    args: &[String],
+) -> Option<crate::hdr_static::HdrStatic> {
     let out = std::env::temp_dir().join(format!(
         "{}.{ext}",
         crate::output_install::unique_name("histv-hdr-trial")
