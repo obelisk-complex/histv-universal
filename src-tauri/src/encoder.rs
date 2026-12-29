@@ -1376,8 +1376,8 @@ pub fn mark_kept_originals(
             }
         }
     }
-    // Outputs hold at most 10 bits, and pictures 8. Compatibility mode writes
-    // 8 by choice and replaces.
+    // Outputs hold at most 10 bits, and pictures 8. In compatibility mode the
+    // data-loss question names the depth, so there are no rows here.
     for item in queue {
         if out.compat || item.status != QueueItemStatus::Pending {
             continue;

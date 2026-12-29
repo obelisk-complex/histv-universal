@@ -234,7 +234,8 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
+        // Compatibility mode writes 8-bit once that is accepted.
+        data_loss: if options.compat { "convert" } else { "ask" }.into(),
         listed_losses: None,
         video_encoder: "auto".into(),
         codec_family: "auto".into(),

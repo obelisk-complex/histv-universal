@@ -159,9 +159,11 @@ fn channels_owed(first: u64, most: u64, codec: &str, lfe: bool) -> u64 {
 }
 
 /// Whether accepting fewer colour steps covers an output of `has` bits for a
-/// source of `had`: only what is deeper than any output is given up.
-fn depth_excused(had: u32, has: u32) -> bool {
-    had > 10 && has >= 10
+/// source of `had`: only what is deeper than any output is given up, which in
+/// compatibility mode is anything past 8 bits.
+fn depth_excused(had: u32, has: u32, compat: bool) -> bool {
+    let deepest = if compat { 8 } else { 10 };
+    had > deepest && has >= deepest
 }
 
 /// One audio track of a source and how it is to be written.
@@ -274,8 +276,9 @@ impl Foresee<'_> {
             found.insert(Loss::PictureShape);
         }
         // The output is 10-bit at most, and as deep as the first picture.
-        let written = if first.3 > 8 { 10 } else { 8 };
-        if !self.compat && had.iter().any(|p| p.3 > written) {
+        // Compatibility mode writes 8-bit.
+        let written = if !self.compat && first.3 > 8 { 10 } else { 8 };
+        if had.iter().any(|p| p.3 > written) {
             found.insert(Loss::BitDepth);
         }
     }
@@ -379,7 +382,6 @@ async fn picture_kept(
         && !animation
         && !check.may_lose_colour
         && !check.accepted.contains(&Loss::Colour)
-        && !check.compat
     {
         return Err("the output loses 75% of the colour data".into());
     }
@@ -674,14 +676,6 @@ impl Scan {
     }
 }
 
-/// Whether an attached file is a font.
-fn is_font(s: &Stream) -> bool {
-    let kind = format!("{} {}", s.mimetype, s.codec).to_lowercase();
-    ["font", "truetype", "opentype", "ttf", "otf"]
-        .iter()
-        .any(|k| kind.contains(k))
-}
-
 /// How long reading the first picture may take.
 const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -873,10 +867,15 @@ async fn same_picture_changes(
         // The header gives only the first depth, which a transcode keeps to.
         let deepest = |pictures: &[Picture]| pictures.iter().map(|p| p.3).max().unwrap_or(0);
         let (had, has) = (deepest(&had), deepest(&has));
-        // The encode is as deep as the first picture, up to 10 bits.
-        let written = if first_depth > 8 { 10 } else { 8 };
+        // The encode is as deep as the first picture, up to 10 bits, and 8-bit
+        // in compatibility mode.
+        let written = if !check.compat && first_depth > 8 {
+            10
+        } else {
+            8
+        };
         let excused = accepted(Loss::BitDepth) && has >= written;
-        if !check.compat && has < had && !excused {
+        if has < had && !excused {
             return Err(format!(
                 "the output is {has}-bit and the original is {had}-bit partway"
             ));
@@ -1170,8 +1169,8 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
     for (a, b) in source.kind("video").zip(output.kind("video")) {
         let had = crate::probe::bit_depth(&a.pix_fmt);
         let has = crate::probe::bit_depth(&b.pix_fmt);
-        let excused = accepted.contains(&Loss::BitDepth) && depth_excused(had, has);
-        if !compat && has < had && !excused {
+        let excused = accepted.contains(&Loss::BitDepth) && depth_excused(had, has, compat);
+        if has < had && !excused {
             return Err(format!(
                 "the output is {has}-bit and the original is {had}-bit"
             ));
@@ -1179,10 +1178,7 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
     }
     // Attached files such as fonts, and cover images in any container.
     let covers = |s: &Scan| s.streams.iter().filter(|s| s.cover_art).count();
-    let wanted = source
-        .kind("attachment")
-        .filter(|s| !(compat && is_font(s)));
-    let had = wanted.count() + covers(source);
+    let had = source.kind("attachment").count() + covers(source);
     let has = output.kind("attachment").count() + covers(output);
     // Attached files and the cover image are accepted each on its own.
     let files = !accepted.contains(&Loss::Attachments);
@@ -1220,7 +1216,7 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
     let ass_to_text = converted_text_subtitles(source, output)
         .into_iter()
         .any(|(n, _)| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
-    if ass_to_text && !compat && !accepted.contains(&Loss::SubtitleStyle) {
+    if ass_to_text && !accepted.contains(&Loss::SubtitleStyle) {
         return Err("MP4 cannot keep the styling and positioning of the ASS subtitles".into());
     }
     Ok(())
@@ -1625,11 +1621,13 @@ mod tests {
 
     #[test]
     fn accepting_fewer_steps_excuses_only_the_depth_that_cannot_be_written() {
-        assert!(depth_excused(12, 10));
-        assert!(depth_excused(16, 10));
-        assert!(!depth_excused(12, 8));
-        assert!(!depth_excused(10, 8));
-        assert!(!depth_excused(8, 8));
+        assert!(depth_excused(12, 10, false));
+        assert!(depth_excused(16, 10, false));
+        assert!(!depth_excused(12, 8, false));
+        assert!(!depth_excused(10, 8, false));
+        assert!(!depth_excused(8, 8, false));
+        assert!(depth_excused(10, 8, true));
+        assert!(!depth_excused(8, 8, true));
     }
 
     #[test]

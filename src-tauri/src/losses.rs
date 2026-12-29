@@ -203,7 +203,7 @@ pub async fn predict(
                 if mp4 && bitmap {
                     found.insert(Loss::PictureSubtitles);
                 }
-                if mp4 && !compat && matches!(of("codec_name"), "ass" | "ssa") {
+                if mp4 && matches!(of("codec_name"), "ass" | "ssa") {
                     found.insert(Loss::SubtitleStyle);
                 }
                 let caps = crate::dovi_tools::capabilities();
@@ -219,7 +219,7 @@ pub async fn predict(
             "data" if !matches!(of("codec_tag_string"), "tmcd" | "text") => {
                 found.insert(Loss::DataTracks);
             }
-            "attachment" if mp4 && !compat => {
+            "attachment" if mp4 => {
                 found.insert(Loss::Attachments);
             }
             _ => {}
@@ -230,8 +230,9 @@ pub async fn predict(
         trial(path, &streams, ext, &mut found).await;
         return found;
     }
-    // No processor encoder here keeps full colour in AV1.
-    if !compat && codec == "av1" && crate::fidelity::full_colour(&probe.pix_fmt) {
+    // Compatibility mode writes 4:2:0, and no processor encoder here keeps
+    // full colour in AV1.
+    if (compat || codec == "av1") && crate::fidelity::full_colour(&probe.pix_fmt) {
         found.insert(Loss::Colour);
     }
     let see_through =

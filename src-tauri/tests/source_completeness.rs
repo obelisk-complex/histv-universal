@@ -1028,6 +1028,7 @@ fn compatibility_mode_output_is_h264_however_small_the_source() {
         );
         let mut s = settings("replace", dir.path(), COPY);
         s.compatibility_mode = true;
+        s.data_loss = "convert".into();
         (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{log}");
@@ -1098,6 +1099,8 @@ fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
         make_subbed(&src, name, subs.as_bytes());
         let mut s = settings("replace", dir.path(), threshold);
         s.compatibility_mode = true;
+        // The .ass file also loses its styling.
+        s.data_loss = "convert".into();
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
         // The MP4 starts at its audio's priming samples, 23ms before the picture.
@@ -1112,8 +1115,20 @@ fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
     }
 }
 
+/// Removes everything a run wrote beside `src`.
+fn only(dir: &Path, src: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else if path != src {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 #[test]
-fn compatibility_mode_replaces_an_original_with_styled_subtitles_and_fonts() {
+fn compatibility_mode_replaces_styled_subtitles_and_fonts_only_when_accepted() {
     if !setup() {
         return;
     }
@@ -1126,8 +1141,25 @@ fn compatibility_mode_replaces_an_original_with_styled_subtitles_and_fonts() {
     std::fs::remove_file(ass).unwrap();
     let mut s = settings("replace", dir.path(), ENCODE);
     s.compatibility_mode = true;
+    let before = std::fs::read(&src).unwrap();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    only(dir.path(), &src);
+
+    s.data_loss = "keep".into();
     let (item, log) = run(&src, &s, false);
     assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    for loss in ["fonts, colours and positions", "Attached files"] {
+        assert!(log.contains(loss), "{log}");
+    }
+    only(dir.path(), &src);
+
+    s.data_loss = "convert".into();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!src.exists(), "{log}");
     assert!(
         shown(&dir.path().join("f.mp4")).contains("meanwhile"),
         "{log}"
@@ -1179,11 +1211,37 @@ fn compatibility_mode_output_is_8_bit_420_however_small_the_source() {
         assert_eq!(pixel_format(&src), format);
         let mut s = settings("replace", dir.path(), COPY);
         s.compatibility_mode = true;
+        s.data_loss = "convert".into();
         (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{format}\n{log}");
         assert_eq!(pixel_format(&src), "yuv420p", "{format}\n{log}");
     }
+}
+
+#[test]
+fn compatibility_mode_takes_full_colour_only_when_accepted() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("h.mp4");
+    let video = ["-c:v", "libx264", "-pix_fmt", "yuv444p", "-c:a", "aac"];
+    make(&src, VIDEO, &video);
+    let before = std::fs::read(&src).unwrap();
+    let mut s = settings("replace", dir.path(), ENCODE);
+    s.compatibility_mode = true;
+    s.data_loss = "keep".into();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    assert!(log.contains("sharp coloured edges"), "{log}");
+    only(dir.path(), &src);
+
+    s.data_loss = "convert".into();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert_eq!(pixel_format(&src), "yuv420p", "{log}");
 }
 
 #[test]
