@@ -303,7 +303,8 @@ pub async fn questions(
     for item in queue {
         let pending = matches!(item.status, crate::queue::QueueItemStatus::Pending);
         if pending && crate::losses::originals_at_stake(settings) {
-            let lost = crate::losses::predict(item, settings, encoders).await;
+            let quiet = (&crate::losses::Uninterrupted, &crate::losses::Quiet);
+            let lost = crate::losses::predict(item, settings, encoders, quiet.0, quiet.1).await;
             if !lost.is_empty() {
                 found.losses.push(FileLosses {
                     name: item.file_name.clone(),

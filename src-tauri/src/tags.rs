@@ -515,6 +515,9 @@ impl Tags {
                 track.flags.retain(|f| *f != "forced");
             }
         }
+        if accepted.contains(&Loss::Chapters) {
+            tags.chapters.clear();
+        }
         if accepted.contains(&Loss::Tags) {
             tags.file.clear();
             for track in &mut tags.tracks {

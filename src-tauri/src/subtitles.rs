@@ -127,7 +127,7 @@ pub fn every_line_shown(source: &[Cue], output: &[Cue]) -> Result<(), String> {
     Ok(())
 }
 
-fn overlap(cues: &[Cue]) -> bool {
+pub(crate) fn overlap(cues: &[Cue]) -> bool {
     let mut spans: Vec<(u64, u64)> = cues.iter().map(|c| (c.from, c.to)).collect();
     spans.sort_unstable();
     let mut end = 0;

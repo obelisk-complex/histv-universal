@@ -78,7 +78,7 @@ fn a_predicted_loss_keeps_the_original_and_writes_a_new_file_by_default() {
     let src = transparent(dir.path());
     let before = std::fs::read(&src).unwrap();
     let out = replace(home.path(), &src, &[]);
-    assert!(out.contains("would lose transparency"), "{out}");
+    assert!(out.contains("See-through areas turn solid"), "{out}");
     assert_eq!(std::fs::read(&src).unwrap(), before, "{out}");
     assert!(dir.path().join("output/film.mkv").is_file(), "{out}");
 }
@@ -225,4 +225,86 @@ fn an_accepted_dolby_vision_loss_leaves_no_record_behind() {
         assert!(std::fs::read(&new).unwrap() != p81(), "{out}");
         assert_eq!(dovi_profile(&new), "", "{container}: {out}");
     }
+}
+
+/// No second pass is made over Dolby Vision output, so neither a cover image
+/// nor a late first chapter is put back. Both are said before the batch.
+#[test]
+fn a_dolby_vision_cover_and_late_chapter_are_predicted() {
+    let Some((home, dir)) = case() else { return };
+    let plain = dir.path().join("plain.mkv");
+    std::fs::write(&plain, p81()).unwrap();
+    let cover = dir.path().join("cover.jpg");
+    ffmpeg(
+        &["-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"],
+        &cover,
+    );
+    let chapters = dir.path().join("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=200\nEND=900\ntitle=One\n",
+    )
+    .unwrap();
+    let src = dir.path().join("film.mkv");
+    let (plain, chapters, cover) = (
+        plain.to_str().unwrap(),
+        chapters.to_str().unwrap(),
+        cover.to_str().unwrap(),
+    );
+    ffmpeg(
+        &[
+            "-i",
+            plain,
+            "-f",
+            "ffmetadata",
+            "-i",
+            chapters,
+            "-map",
+            "0",
+            "-map_chapters",
+            "1",
+            "-c",
+            "copy",
+            "-attach",
+            cover,
+            "-metadata:s:t",
+            "mimetype=image/jpeg",
+            "-metadata:s:t",
+            "filename=cover.jpg",
+        ],
+        &src,
+    );
+    let before = std::fs::read(&src).unwrap();
+    let out = replace(
+        home.path(),
+        &src,
+        &["--data-loss", "convert", "--compat", "-b", "0.05"],
+    );
+    assert!(out.contains("The cover picture is gone"), "{out}");
+    assert!(out.contains("Chapter marks are gone or move"), "{out}");
+    assert!(std::fs::read(&src).ok().as_ref() != Some(&before), "{out}");
+    assert!(out.contains("Done: 1"), "{out}");
+}
+
+/// The packaged Dolby Vision file holds one video and one audio track, so a
+/// file with subtitles is converted without it. Said before the batch.
+#[test]
+fn dolby_vision_that_cannot_be_packaged_is_predicted() {
+    let Some((home, dir)) = case() else { return };
+    let src = dir.path().join("film.mkv");
+    let before: &[u8] = include_bytes!("fixtures/dovi81.mkv");
+    std::fs::write(&src, before).unwrap();
+    let out = replace(
+        home.path(),
+        &src,
+        &["--data-loss", "convert", "-e", "libx265", "-b", "0.05"],
+    );
+    assert!(out.contains("Dolby Vision brightness"), "{out}");
+    let mp4 = src.with_extension("mp4");
+    assert!(
+        mp4.is_file() || std::fs::read(&src).unwrap() != before,
+        "{out}"
+    );
+    assert!(out.contains("Done: 1"), "{out}");
+    assert!(!out.contains("Not converted"), "{out}");
 }
