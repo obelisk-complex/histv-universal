@@ -1242,6 +1242,148 @@ fn hdr_that_is_kept_is_not_listed_as_lost() {
     }
 }
 
+/// The mastering display and light levels of `path`'s video.
+fn hdr_static(path: &Path) -> histv_lib::hdr_static::HdrStatic {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(histv_lib::hdr_static::read(path)).unwrap()
+}
+
+/// A PQ source that states its mastering display and light levels.
+fn make_mastered(path: &Path) {
+    let params = "log-level=error:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:\
+                  master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)\
+                  L(10000000,1):max-cll=1000,400";
+    let args = [
+        "-pix_fmt",
+        "yuv420p10le",
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        params,
+        "-c:a",
+        "aac",
+    ];
+    make(path, VIDEO, &args);
+}
+
+/// Whichever builds of ffmpeg and encoder run, an original with static HDR
+/// metadata goes only if the new file has it too.
+#[test]
+fn hdr_brightness_limits_are_carried_or_the_original_stays() {
+    if !setup() {
+        return;
+    }
+    for (encoder, family) in [("libx265", "hevc"), ("libx264", "h264")] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("m.mkv");
+        make_mastered(&src);
+        let before = std::fs::read(&src).unwrap();
+        let had = hdr_static(&src);
+        assert!(had.mastering.is_some() && had.light == Some((1000, 400)));
+        let mut s = settings("replace", dir.path(), ENCODE);
+        (s.pix_fmt, s.video_encoder, s.codec_family) =
+            ("p010le".into(), encoder.into(), family.into());
+
+        let (item, log) = run(&src, &s, false);
+        if std::fs::read(&src).unwrap() == before {
+            assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+            only(dir.path(), &src);
+            s.data_loss = "keep".into();
+            let (_, log) = run(&src, &s, false);
+            assert!(log.contains("brightness limits"), "{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{log}");
+            // Every supported ffmpeg takes them for libx265.
+            assert_ne!(encoder, "libx265", "{log}");
+        } else {
+            assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+            assert!(had.kept_in(&hdr_static(&src)), "{encoder}: {log}");
+        }
+    }
+}
+
+#[test]
+fn an_output_without_the_hdr_brightness_limits_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("m.mkv"), dir.path().join("o.mkv"));
+    make_mastered(&src);
+    make_hdr(&out, "smpte2084");
+    let sink = Sink::default();
+    let control = Control(&sink);
+    let mut check = histv_lib::completeness::Check {
+        source: &src,
+        output: &out,
+        threads: 0,
+        low_priority: false,
+        webp: None,
+        compat: false,
+        may_lose_colour: false,
+        accepted: Default::default(),
+        duration_secs: 6.0,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let verify = |check: &histv_lib::completeness::Check| {
+        rt.block_on(histv_lib::completeness::verify(check, &control, &sink))
+    };
+    let why = verify(&check).unwrap_err();
+    assert!(why.contains("brightness limits"), "{why}");
+    check.accepted.insert(histv_lib::losses::Loss::HdrStatic);
+    verify(&check).unwrap();
+}
+
+/// AAC, which Compatibility mode writes, holds 96 kHz at most.
+#[test]
+fn sound_is_resampled_to_a_lower_rate_only_when_accepted() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.mkv");
+    let sound = |rate: &str| {
+        let args = [
+            "-c:v",
+            "libx264",
+            "-af",
+            "aresample",
+            "-ar",
+            rate,
+            "-c:a",
+            "flac",
+        ];
+        make(&src, VIDEO, &args);
+        std::fs::read(&src).unwrap()
+    };
+    let before = sound("192000");
+    let mut s = settings("replace", dir.path(), ENCODE);
+    s.compatibility_mode = true;
+
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    only(dir.path(), &src);
+
+    s.data_loss = "keep".into();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    assert!(log.contains("lower sample rate"), "{log}");
+    only(dir.path(), &src);
+
+    s.data_loss = "convert".into();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!src.exists(), "{log}");
+    only(dir.path(), &src);
+
+    sound("96000");
+    s.data_loss = "keep".into();
+    let (item, log) = run(&src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!src.exists() && !log.contains("lower sample rate"), "{log}");
+}
+
 #[test]
 fn a_small_mpeg4_video_is_copied_into_mp4() {
     if !setup() {

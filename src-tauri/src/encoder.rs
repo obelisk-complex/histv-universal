@@ -3538,6 +3538,13 @@ async fn encode_single_file(
         video_args.extend(["-bf".to_string(), "0".to_string()]);
     }
 
+    // HDR kept in a re-encode: give the encoder what ffmpeg would drop.
+    let keeps_hdr = item_is_hdr && tonemap_filter.is_none() && !is_copy && !is_image_source;
+    if keeps_hdr {
+        let plan = hdr_static_plan(&item_full_path, file_encoder, ext, batch_control).await;
+        video_args.extend(plan.args);
+    }
+
     // Build audio args (skipped for image sources like GIF)
     let (audio_map_args, audio_codec_args) = if is_image_source {
         (Vec::new(), Vec::new())
@@ -3977,6 +3984,11 @@ async fn encode_single_file(
                 #[cfg(feature = "dovi")]
                 if extracted_hdr10plus.is_some() {
                     sw_video_args.extend(["-bf".to_string(), "0".to_string()]);
+                }
+                if keeps_hdr {
+                    let plan =
+                        hdr_static_plan(&item_full_path, &sw_fallback, ext, batch_control).await;
+                    sw_video_args.extend(plan.args);
                 }
 
                 // Reuse audio args from the primary encode - inputs haven't changed
@@ -5398,6 +5410,106 @@ fn no_dovi_record_args(args: &mut Vec<String>) {
 fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
     let at = args.len().saturating_sub(1);
     args.splice(at..at, more.iter().cloned());
+}
+
+/// How an HDR re-encode of one file treats its static metadata.
+#[derive(Clone, Default)]
+pub(crate) struct HdrStaticPlan {
+    /// The options that carry it.
+    pub args: Vec<String>,
+    /// Whether the output has it all.
+    pub kept: bool,
+}
+
+/// Encodes a few pictures as the file itself would be, and reads them back:
+/// which encoder and muxer carry the metadata differs by build and card. A
+/// source without any has nothing to lose.
+pub(crate) async fn hdr_static_plan(
+    source: &str,
+    encoder: &str,
+    ext: &str,
+    control: &dyn BatchControl,
+) -> HdrStaticPlan {
+    let path = std::path::Path::new(source);
+    let what = format!("hdr static {encoder} {ext}");
+    let read = async {
+        let had = crate::hdr_static::read(path).await?;
+        if had.is_empty() {
+            return Ok(HdrStaticPlan {
+                kept: true,
+                ..Default::default()
+            });
+        }
+        let args = had.encoder_args(encoder);
+        Ok(match trial_encode(source, encoder, ext, &args).await {
+            Some(has) => HdrStaticPlan {
+                args,
+                kept: had.kept_in(&has),
+            },
+            // The encoder cannot run: its software stand-in is what would.
+            None => {
+                let family = encoder_family(encoder).unwrap_or("hevc");
+                let args = had.encoder_args(software_fallback(family));
+                let has = trial_encode(source, software_fallback(family), ext, &args).await;
+                HdrStaticPlan {
+                    args: Vec::new(),
+                    kept: has.is_some_and(|has| had.kept_in(&has)),
+                }
+            }
+        })
+    };
+    // Not read: nothing is claimed lost, and the check of the output decides.
+    crate::completeness::once(path, what, control, read)
+        .await
+        .unwrap_or(HdrStaticPlan {
+            kept: true,
+            ..Default::default()
+        })
+}
+
+/// The static metadata of a short 10-bit encode of `source`, or None when the
+/// encode fails.
+async fn trial_encode(
+    source: &str,
+    encoder: &str,
+    ext: &str,
+    args: &[String],
+) -> Option<crate::hdr_static::HdrStatic> {
+    let out = std::env::temp_dir().join(format!(
+        "{}.{ext}",
+        crate::output_install::unique_name("histv-hdr-trial")
+    ));
+    let _cleanup = RemoveOnDrop(Some(out.clone()));
+    let out_str = out.to_string_lossy().into_owned();
+    let mut video_args = vec!["-c:v", encoder];
+    video_args.extend(args.iter().map(String::as_str));
+    let mut command = assemble_ffmpeg_args(&FfmpegAssemblyParts {
+        input_path: source,
+        output_path: &out_str,
+        video_args: &video_args,
+        pix_fmt: "p010le",
+        audio_map_args: &[],
+        audio_codec_args: &[],
+        is_image_source: false,
+        threads: 0,
+        tonemap_filter: None,
+        codec_family: encoder_family(encoder).unwrap_or("hevc"),
+        colour_metadata: None,
+        vaapi_size_fix: None,
+        software_decode: false,
+        render_node: None,
+    });
+    insert_before_output(
+        &mut command,
+        &["-sn", "-dn", "-frames:v", "5"].map(String::from),
+    );
+    let mut cmd = ffbin::ffmpeg_command();
+    cmd.args(["-nostdin", "-v", "error"]).args(&command);
+    let done = output_with_timeout(cmd, std::time::Duration::from_secs(180)).await?;
+    if !done.status.success() {
+        return None;
+    }
+    crate::hdr_static::read(&out).await.ok()
 }
 
 /// Component parts for assembling an ffmpeg command line.

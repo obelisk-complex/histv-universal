@@ -136,7 +136,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--preserve-av1` | | Keep AV1 sources as AV1 instead of converting to HEVC. Conflicts with `--compat`. |
 | `--full-colour` | `preserve` | Full colour (4:4:4) source with a GPU encoder chosen. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. `fast` encodes on the GPU: fast, loses 75% of the colour data. |
 | `--interlaced` | `h264` | Interlaced source headed for HEVC or AV1, which drop the interlaced label. `h264`: stays interlaced, larger file. `keep-codec`: smaller file, but moving edges can show comb-shaped lines. `skip`: the file is not converted. |
-| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (HDR converted to SDR by `--no-hdr` or `--compat`, colour detail, captions, transparency, subtitle styling and forced marks, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
+| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (HDR converted to SDR by `--no-hdr` or `--compat`, the HDR brightness limits where the encoder cannot write them, Dolby Atmos or DTS:X on a re-encoded track, sound above 48 kHz on a track whose new format cannot hold it, colour detail, captions, transparency, subtitle styling and forced marks, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
 
 </details>
 

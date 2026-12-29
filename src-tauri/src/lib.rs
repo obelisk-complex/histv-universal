@@ -12,6 +12,7 @@ pub mod ffmpeg;
 pub mod fidelity;
 #[cfg(feature = "dovi")]
 pub mod hdr10plus_pipeline;
+pub mod hdr_static;
 pub mod hevc_utils;
 pub mod losses;
 pub mod mkv_tags;

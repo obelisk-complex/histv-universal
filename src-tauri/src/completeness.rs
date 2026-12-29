@@ -384,6 +384,14 @@ async fn picture_kept(
     {
         return Err("the output is not in HDR".into());
     }
+    let hdr_excused =
+        check.accepted.contains(&Loss::Hdr) || check.accepted.contains(&Loss::HdrStatic);
+    if is_hdr_transfer(&curve) && !hdr_excused {
+        let had = crate::hdr_static::read(check.source).await?;
+        if !had.is_empty() && !had.kept_in(&crate::hdr_static::read(check.output).await?) {
+            return Err("the output loses the HDR brightness limits".into());
+        }
+    }
     let (had, has) = (pix_fmt(source), pix_fmt(output));
     let full = crate::fidelity::full_colour;
     // A GIF, APNG or WebP animation is made into ordinary 4:2:0 video.
@@ -488,6 +496,8 @@ struct Stream {
     codec: String,
     pix_fmt: String,
     transfer: String,
+    profile: String,
+    sample_rate: u64,
     channels: u64,
     lfe: bool,
     /// Of an attached file.
@@ -588,6 +598,8 @@ impl Scan {
                 stream.codec = codec;
                 stream.pix_fmt = pix_fmt;
                 stream.transfer = field("color_transfer").unwrap_or_default().to_string();
+                stream.profile = field("profile").unwrap_or_default().to_string();
+                stream.sample_rate = index("sample_rate").unwrap_or(0);
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
@@ -1228,6 +1240,17 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
                 b.channels, a.channels
             ));
         }
+        let fewer_samples = a.sample_rate > 48_000 && b.sample_rate < a.sample_rate;
+        if fewer_samples && !accepted.contains(&Loss::AudioRate) {
+            return Err(format!(
+                "the output's sound is {} Hz, not {} Hz",
+                b.sample_rate, a.sample_rate
+            ));
+        }
+        let objects = crate::losses::object_audio(&a.profile);
+        if objects && b.profile != a.profile && !accepted.contains(&Loss::ObjectAudio) {
+            return Err(format!("the output loses the {}", a.profile));
+        }
     }
     let ass_to_text = converted_text_subtitles(source, output)
         .into_iter()
@@ -1283,7 +1306,7 @@ async fn scan(
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,color_transfer,codec_tag_string,channels,channel_layout,duration,start_time\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,color_transfer,profile,sample_rate,codec_tag_string,channels,channel_layout,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size\
              :format_tags=timecode:chapter=id",
@@ -1620,6 +1643,21 @@ mod tests {
         assert!(compare(&source, &whole, false, &Losses::new()).is_err());
         let silent = scan(&["stream|index=0|codec_type=video"]);
         assert!(compare(&source, &silent, false, &accepted).is_err());
+    }
+
+    #[test]
+    fn object_sound_that_goes_missing_keeps_the_original() {
+        let video = "stream|index=0|codec_name=hevc|codec_type=video";
+        let atmos = "stream|index=1|codec_name=truehd|codec_type=audio\
+                     |profile=Dolby TrueHD + Dolby Atmos|sample_rate=48000|channels=8";
+        let plain = "stream|index=1|codec_name=eac3|codec_type=audio\
+                     |profile=unknown|sample_rate=48000|channels=8";
+        let had = scan(&[video, atmos]);
+        assert!(compare(&had, &scan(&[video, atmos]), false, &Losses::new()).is_ok());
+        let lost = scan(&[video, plain]);
+        assert!(compare(&had, &lost, false, &Losses::new()).is_err());
+        let accepted = Losses::from([Loss::ObjectAudio]);
+        assert!(compare(&had, &lost, false, &accepted).is_ok());
     }
 
     #[test]

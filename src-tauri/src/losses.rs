@@ -18,6 +18,9 @@ pub enum Loss {
     PictureSubtitles,
     Tags,
     Hdr,
+    HdrStatic,
+    ObjectAudio,
+    AudioRate,
     DolbyVision,
     Hdr10Plus,
     Layout,
@@ -46,6 +49,9 @@ impl Loss {
             Loss::PictureSubtitles => "Picture subtitles are gone",
             Loss::Tags => "Some track names, languages or file details are gone",
             Loss::Hdr => "HDR brightness and colour are converted to standard range",
+            Loss::HdrStatic => "The HDR brightness limits that screens adjust to are gone",
+            Loss::ObjectAudio => "Dolby Atmos or DTS:X sound placement, such as overhead, is gone",
+            Loss::AudioRate => "High-resolution sound is converted to a lower sample rate",
             Loss::DolbyVision => "Dolby Vision brightness and colour adjustments are gone",
             Loss::Hdr10Plus => "HDR10+ scene-by-scene brightness is gone",
             Loss::Layout => "Players no longer show it as 3D or 360-degree",
@@ -182,7 +188,20 @@ pub async fn predict(
         }
     }
 
+    if probe.is_hdr && !tonemaps && encodes {
+        // The Dolby Vision pipeline writes HEVC.
+        let encoder = match codec {
+            _ if dovi_pipeline && codec != "hevc" => "libx265",
+            _ => resolved.encoder_name.as_str(),
+        };
+        let plan = crate::encoder::hdr_static_plan(&item.full_path, encoder, ext, control).await;
+        if !plan.kept {
+            found.insert(Loss::HdrStatic);
+        }
+    }
+
     let streams = streams(path).await;
+    foresee_sound(probe, &resolved.audio_strategy, ext, &streams, &mut found);
     foresee_dovi(path, probe, ext, &streams, &mut found).await;
     let audio = audio_plan(probe, &resolved.audio_strategy, ext, &streams);
     if mp4 && !compat {
@@ -283,6 +302,47 @@ async fn foresee_dovi(
     }
 }
 
+/// The highest sample rate an audio encoder writes, where it has a limit.
+fn highest_rate(encoder: &str) -> Option<u64> {
+    match encoder {
+        "aac" => Some(96_000),
+        "ac3" | "eac3" | "libopus" | "opus" | "mp3" | "libmp3lame" | "mp2" => Some(48_000),
+        _ => None,
+    }
+}
+
+/// Whether ffprobe's profile names sound placed by object: Dolby Atmos or
+/// DTS:X. ffmpeg before 6.1 names neither.
+pub(crate) fn object_audio(profile: &str) -> bool {
+    profile.contains("Atmos") || profile.contains("DTS:X")
+}
+
+/// What re-encoding a sound track drops of it.
+fn foresee_sound(
+    probe: &crate::probe::ProbeResult,
+    strategy: &crate::encoder::AudioStrategy,
+    ext: &str,
+    streams: &[serde_json::Value],
+    found: &mut Losses,
+) {
+    for track in audio_plan(probe, strategy, ext, streams) {
+        if track.to == "copy" {
+            continue;
+        }
+        let stream = streams
+            .iter()
+            .find(|s| s["index"].as_u64() == Some(track.index));
+        let of = |key: &str| stream.and_then(|s| s[key].as_str()).unwrap_or_default();
+        if object_audio(of("profile")) {
+            found.insert(Loss::ObjectAudio);
+        }
+        let rate: u64 = of("sample_rate").parse().unwrap_or(0);
+        if highest_rate(&track.to).is_some_and(|most| rate > most) {
+            found.insert(Loss::AudioRate);
+        }
+    }
+}
+
 /// How each audio track is written, as the encode itself decides it.
 fn audio_plan(
     probe: &crate::probe::ProbeResult,
@@ -357,7 +417,7 @@ async fn streams(path: &Path) -> Vec<serde_json::Value> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
-            "stream=index,codec_type,codec_name,codec_tag_string,closed_captions,channels,channel_layout\
+            "stream=index,codec_type,codec_name,codec_tag_string,closed_captions,channels,channel_layout,profile,sample_rate\
              :stream_disposition=forced,attached_pic",
         )
         .arg(path)
@@ -460,6 +520,32 @@ mod tests {
             "/v/added.mkv",
             &Losses::from([Loss::Tags])
         ));
+    }
+
+    #[test]
+    fn object_sound_is_lost_only_where_the_track_is_re_encoded() {
+        let mut probe = crate::test_helpers::synthetic_probe("hevc", 10.0, 60.0, false);
+        probe.audio_streams = vec![crate::queue::AudioStreamInfo {
+            index: 0,
+            codec: "eac3".into(),
+            bitrate_kbps: 768,
+            wide_lfe: false,
+        }];
+        let found = |cap_kbps, profile: &str| {
+            let streams = [serde_json::json!({
+                "index": 1, "codec_type": "audio", "codec_name": "eac3",
+                "profile": profile, "sample_rate": "48000", "channels": 8
+            })];
+            let strategy = crate::encoder::AudioStrategy::CopyCapped { cap_kbps };
+            let mut found = Losses::new();
+            foresee_sound(&probe, &strategy, "mkv", &streams, &mut found);
+            found
+        };
+        let atmos = "Dolby Digital Plus + Dolby Atmos";
+        assert_eq!(found(640, atmos), Losses::from([Loss::ObjectAudio]));
+        assert!(found(1024, atmos).is_empty());
+        assert!(found(640, "unknown").is_empty());
+        assert!(object_audio("DTS-HD MA + DTS:X") && !object_audio("DTS-HD MA"));
     }
 
     #[test]
