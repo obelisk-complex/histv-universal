@@ -307,7 +307,8 @@ pub async fn verify(
             .kind("video")
             .next()
             .map_or(0.0, |s| output.length(s));
-        return reaches("output video", length, webp.duration_secs);
+        reaches("output video", length, webp.duration_secs)?;
+        return output_decodes(check, control, sink).await;
     }
 
     let meter = Meter::new(check, sink, "Reading the original");
@@ -344,7 +345,7 @@ pub async fn verify(
     same_picture_changes(check, &source, control, sink).await?;
     same_channel_changes(check, &source, &output, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;
-    output_sound_decodes(check, &source, control, sink).await?;
+    output_decodes(check, control, sink).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -1146,18 +1147,15 @@ async fn same_sample_rates(
     Ok(())
 }
 
-/// `Err` when the output's audio does not decode. A copy can hold every packet
-/// and still be unreadable, as AAC is after its channel layout changes.
-async fn output_sound_decodes(
+/// `Err` when the output's picture or sound does not decode. A file can hold
+/// every packet and still be unreadable, as copied AAC is after its channel
+/// layout changes.
+async fn output_decodes(
     check: &Check<'_>,
-    source: &Scan,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
-    if source.kind("audio").next().is_none() {
-        return Ok(());
-    }
-    let mut meter = Meter::new(check, sink, "Checking the new file's sound");
+    let mut meter = Meter::new(check, sink, "Decoding the new file");
     let mut cmd = crate::ffmpeg::ffmpeg_command();
     cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
     if check.threads > 0 {
@@ -1165,7 +1163,7 @@ async fn output_sound_decodes(
     }
     cmd.arg("-i")
         .arg(check.output)
-        .args(["-map", "0:a", "-f", "null", "-"]);
+        .args(["-map", "0:V", "-map", "0:a?", "-f", "null", "-"]);
     below_normal(&mut cmd, check.low_priority);
     let each = |line: &str| meter.progress(line);
     let (status, error) = watch(
@@ -1178,7 +1176,7 @@ async fn output_sound_decodes(
     )
     .await?;
     match error {
-        Some(error) => Err(format!("the new file's sound does not decode: {error}")),
+        Some(error) => Err(format!("the new file does not decode: {error}")),
         None if !status.success() => Err(format!("the check could not run: {status}")),
         None => Ok(()),
     }

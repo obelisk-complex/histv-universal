@@ -129,8 +129,14 @@ fn hole(path: &Path) {
 
 /// Zero some audio packets only, leaving video and timestamps as they were.
 fn audio_hole(path: &Path) {
+    packet_hole(path, "a:0");
+}
+
+/// Zero some packets of one stream, leaving the others and every timestamp as
+/// they were.
+fn packet_hole(path: &Path, stream: &str) {
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-v", "error", "-select_streams", stream])
         .args(["-show_entries", "packet=pos,size", "-of", "csv=p=0"])
         .arg(path)
         .output()
@@ -2076,7 +2082,7 @@ fn copied_aac_that_changes_partway_keeps_the_original() {
     for (parts, why) in [
         (
             [("6", "48000"), ("2", "48000")],
-            "the new file's sound does not decode",
+            "the new file does not decode",
         ),
         ([("2", "48000"), ("2", "32000")], "changes sample rate"),
         // Decodes without an error, at the wrong speed.
@@ -2179,7 +2185,7 @@ fn the_check_reports_its_progress() {
         "Checking the original",
         "Checking the original's picture",
         "Checking the original's sound",
-        "Checking the new file's sound",
+        "Decoding the new file",
     ] {
         let percents: Vec<f64> = seen.iter().filter(|c| c.0 == step).map(|c| c.1).collect();
         assert!(percents.len() > 1, "{step}: {seen:?}");
@@ -2304,7 +2310,7 @@ fn accepted_changes_never_excuse_sound_that_does_not_decode() {
     changing_aac(&src, &[("6", "48000"), ("2", "48000")]);
     let mut s = settings("replace", dir.path(), COPY);
     s.data_loss = "convert".into();
-    assert_original_kept(&src, &s, "the new file's sound does not decode");
+    assert_original_kept(&src, &s, "the new file does not decode");
 }
 
 #[test]
@@ -2364,4 +2370,35 @@ fn more_than_six_channels_keep_the_bass_channel() {
         let written = written.trim().trim_end_matches(',');
         assert_eq!(written, "6,5.1(side)", "{layout}");
     }
+}
+
+/// Every packet is there, on time, and the pictures in them cannot be read.
+#[test]
+fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("a.mp4"), dir.path().join("o.mp4"));
+    plain(&src);
+    std::fs::copy(&src, &out).unwrap();
+    packet_hole(&out, "v:0");
+    let sink = Sink::default();
+    let control = Control(&sink);
+    let check = histv_lib::completeness::Check {
+        source: &src,
+        output: &out,
+        threads: 0,
+        low_priority: false,
+        webp: None,
+        compat: false,
+        may_lose_colour: false,
+        may_lose_fields: false,
+        accepted: Default::default(),
+        duration_secs: 6.0,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let why = rt.block_on(histv_lib::completeness::verify(&check, &control, &sink));
+    let why = why.unwrap_err();
+    assert!(why.contains("does not decode"), "{why}");
 }
