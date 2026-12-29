@@ -757,10 +757,11 @@ async fn pictures(
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "V:0"])
         .args(["-threads", &check.threads.to_string()])
+        // ffprobe 4.4 has no `frame_side_data` section.
         .args([
             "-show_entries",
             "frame=width,height,pix_fmt,sample_aspect_ratio,best_effort_timestamp_time\
-             :frame_side_data=side_data_type",
+             :frame_side_data_list",
         ])
         .args(["-of", "compact"])
         .arg(path);

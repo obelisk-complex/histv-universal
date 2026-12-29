@@ -171,22 +171,13 @@ pub async fn transparency_lost(
 
 /// Why the output may not stand for a 3D or spherical source.
 pub async fn layout_lost(source: &Path, output: &Path) -> Result<(), String> {
-    let had = probe(
-        source,
-        &["-show_entries", "stream_side_data=side_data_type"],
-    )
-    .await?;
+    // ffprobe 4.4 has no `stream_side_data` section.
+    let had = probe(source, &["-show_entries", "stream_side_data_list"]).await?;
     let mut has = None;
     for (kind, name) in [("Stereo 3D", "3D"), ("Spherical Mapping", "spherical")] {
         if had.contains(kind) {
             if has.is_none() {
-                has = Some(
-                    probe(
-                        output,
-                        &["-show_entries", "stream_side_data=side_data_type"],
-                    )
-                    .await?,
-                );
+                has = Some(probe(output, &["-show_entries", "stream_side_data_list"]).await?);
             }
             if !has.as_deref().unwrap_or_default().contains(kind) {
                 return Err(format!("the output loses the {name} layout"));

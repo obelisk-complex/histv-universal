@@ -99,7 +99,7 @@ fn frames_with(video: &Path, what: &str) -> usize {
     #[rustfmt::skip]
     let out = run("ffprobe", &[
         "-v", "error", "-select_streams", "v:0", "-show_entries",
-        "frame=interlaced_frame,top_field_first:frame_side_data=side_data_type",
+        "frame=interlaced_frame,top_field_first:frame_side_data_list",
         "-of", "compact", text(video),
     ]);
     out.lines().filter(|l| l.contains(what)).count()
@@ -141,11 +141,22 @@ fn captioned(c: &Case) -> PathBuf {
     src
 }
 
+/// ffmpeg 4.4's libx265 accepts `-a53cc` and writes no captions.
+fn x265_writes_captions(c: &Case, src: &Path) -> bool {
+    let trial = c.path("trial.mkv");
+    ffmpeg(&["-i", text(src), "-c:v", "libx265", "-a53cc", "1"], &trial);
+    frames_with(&trial, "Closed Captions") > 0
+}
+
 #[test]
 fn captions_go_into_hevc_and_h264() {
     for encoder in ["libx265", "libx264"] {
         let Some(c) = case() else { return };
         let src = captioned(&c);
+        if encoder == "libx265" && !x265_writes_captions(&c, &src) {
+            c.keeps(&src, &["-e", encoder], "closed captions");
+            continue;
+        }
         let (out, log) = c.converts(&src, &["-e", encoder], "mkv");
         assert_eq!(frames_with(&out, "Closed Captions"), 50, "{log}");
     }
@@ -212,7 +223,7 @@ fn a_transparent_animated_webp_keeps_the_original() {
 fn has_stereo(video: &Path) -> bool {
     #[rustfmt::skip]
     let out = run("ffprobe", &[
-        "-v", "error", "-show_entries", "stream_side_data=side_data_type", "-of", "compact",
+        "-v", "error", "-show_entries", "stream_side_data_list", "-of", "compact",
         text(video),
     ]);
     out.contains("Stereo 3D")
@@ -236,6 +247,26 @@ fn stereo_3d_survives_mp4_and_matroska() {
         );
         assert!(has_stereo(&out), "{log}");
     }
+}
+
+#[tokio::test]
+async fn a_lost_3d_layout_is_caught() {
+    let Some(c) = case() else { return };
+    let (stereo, flat) = (c.path("stereo.mkv"), c.path("flat.mkv"));
+    let picture = ["-f", "lavfi", "-i", "testsrc2=s=64x64:d=1", "-c:v", "mpeg4"];
+    ffmpeg(&picture, &flat);
+    ffmpeg(
+        &[&picture[..], &["-metadata:s:v:0", "stereo_mode=left_right"]].concat(),
+        &stereo,
+    );
+    assert_eq!(
+        histv_lib::fidelity::layout_lost(&stereo, &flat).await,
+        Err("the output loses the 3D layout".to_string())
+    );
+    assert_eq!(
+        histv_lib::fidelity::layout_lost(&stereo, &stereo).await,
+        Ok(())
+    );
 }
 
 #[test]
@@ -288,11 +319,28 @@ fn a_flag_or_track_tag_mp4_cannot_hold_keeps_the_original() {
     }
 }
 
+/// ffmpeg 4.4's MP4 muxer drops the commentary and hearing impaired marks.
+fn mp4_takes_commentary_marks(c: &Case, src: &Path) -> bool {
+    let trial = c.path("trial.mp4");
+    ffmpeg(&["-i", text(src), "-map", "0", "-c", "copy"], &trial);
+    #[rustfmt::skip]
+    let marks = run("ffprobe", &[
+        "-v", "error", "-select_streams", "a:0", "-show_entries",
+        "stream_disposition=comment,hearing_impaired", "-of", "csv=p=0", text(&trial),
+    ]);
+    marks.trim() == "1,1"
+}
+
 #[test]
 fn a_commentary_flag_goes_into_mp4() {
     let Some(c) = case() else { return };
     let src = with_track(&c, &["-disposition:a:0", "comment+hearing_impaired"]);
-    c.converts(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
+    let flags = ["-e", "libx265", "--container", "mp4"];
+    if mp4_takes_commentary_marks(&c, &src) {
+        c.converts(&src, &flags, "mp4");
+    } else {
+        c.keeps(&src, &flags, "track names");
+    }
 }
 
 fn probed(video: &Path, field: &str) -> String {
