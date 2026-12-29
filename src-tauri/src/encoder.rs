@@ -5873,6 +5873,16 @@ pub(crate) fn build_audio_args_from_probe(
             }
         }
 
+        // Given more than 5.1, ffmpeg 6.1 writes AC-3 and E-AC-3 as 5.0.
+        let holds_51 = codec_args
+            .iter()
+            .rev()
+            .take(4)
+            .any(|a| a == "ac3" || a == "eac3");
+        if holds_51 && stream.wide_lfe {
+            codec_args.extend([format!("-ac:a:{output_idx}"), "6".into()]);
+        }
+
         // Only increment after a stream is actually mapped (not skipped)
         output_idx += 1;
     }
@@ -6873,6 +6883,7 @@ mod tests {
             index: 0,
             codec: "ac3".to_string(),
             bitrate_kbps: 448,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6887,6 +6898,7 @@ mod tests {
             index: 0,
             codec: "ac3".to_string(),
             bitrate_kbps: 768,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6903,6 +6915,7 @@ mod tests {
             index: 0,
             codec: "eac3".to_string(),
             bitrate_kbps: 640,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6918,6 +6931,7 @@ mod tests {
             index: 0,
             codec: "opus".to_string(),
             bitrate_kbps: 768,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6932,6 +6946,7 @@ mod tests {
             index: 0,
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6945,6 +6960,7 @@ mod tests {
             index: 0,
             codec: "aac".to_string(),
             bitrate_kbps: 256,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6958,6 +6974,7 @@ mod tests {
             index: 0,
             codec: "aac".to_string(),
             bitrate_kbps: 768,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6973,6 +6990,7 @@ mod tests {
             index: 0,
             codec: "ac3".to_string(),
             bitrate_kbps: 448,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6988,6 +7006,7 @@ mod tests {
             index: 0,
             codec: "eac3".to_string(),
             bitrate_kbps: 768,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7012,6 +7031,7 @@ mod tests {
             index: 0,
             codec: "unknown".to_string(),
             bitrate_kbps: 0,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7028,11 +7048,13 @@ mod tests {
                 index: 0,
                 codec: "ac3".to_string(),
                 bitrate_kbps: 384,
+                wide_lfe: false,
             },
             AudioStreamInfo {
                 index: 1,
                 codec: "ac3".to_string(),
                 bitrate_kbps: 768,
+                wide_lfe: false,
             },
         ];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
@@ -7356,6 +7378,7 @@ mod tests {
             index: 0,
             codec: "opus".to_string(),
             bitrate_kbps: 200,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7371,6 +7394,7 @@ mod tests {
             index: 0,
             codec: "vorbis".to_string(),
             bitrate_kbps: 300,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7386,6 +7410,7 @@ mod tests {
             index: 0,
             codec: "aac".to_string(),
             bitrate_kbps: 200,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7401,6 +7426,7 @@ mod tests {
             index: 0,
             codec: "ac3".to_string(),
             bitrate_kbps: 800,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7739,6 +7765,7 @@ mod tests {
             index: 0,
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
+            wide_lfe: false,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7762,6 +7789,7 @@ mod tests {
             index: 0,
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
+            wide_lfe: false,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7785,6 +7813,7 @@ mod tests {
             index: 0,
             codec: "dts".to_string(),
             bitrate_kbps: 448,
+            wide_lfe: false,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7808,6 +7837,7 @@ mod tests {
             index: 0,
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7824,6 +7854,7 @@ mod tests {
             index: 0,
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7839,6 +7870,7 @@ mod tests {
             index: 0,
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7853,6 +7885,7 @@ mod tests {
             index: 0,
             codec: "aac".to_string(),
             bitrate_kbps: 256,
+            wide_lfe: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7868,11 +7901,13 @@ mod tests {
                 index: 0,
                 codec: "aac".to_string(),
                 bitrate_kbps: 256,
+                wide_lfe: false,
             },
             AudioStreamInfo {
                 index: 1,
                 codec: "dts".to_string(),
                 bitrate_kbps: 1509,
+                wide_lfe: false,
             },
         ];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };

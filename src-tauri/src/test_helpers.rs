@@ -300,6 +300,7 @@ pub fn synthetic_probe(
             index: 0,
             codec: "aac".to_string(),
             bitrate_kbps: 128,
+            wide_lfe: false,
         }],
         duration_secs,
         dovi_profile: None,

@@ -71,6 +71,9 @@ pub struct AudioStreamInfo {
     pub index: u32,
     pub codec: String,
     pub bitrate_kbps: u32,
+    /// More than six channels, a bass channel among them.
+    #[serde(default)]
+    pub wide_lfe: bool,
 }
 
 /// Batch control state, shared between the UI thread and the encoding task.

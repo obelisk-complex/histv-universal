@@ -525,10 +525,15 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                     .and_then(|v| u32::try_from(v / 1000).ok())
                     .unwrap_or(0);
 
+                let channels = s["channels"].as_u64().unwrap_or(0);
+                let layout = s["channel_layout"].as_str().unwrap_or("");
+                let wide_lfe = channels > 6 && has_lfe(layout, channels);
+
                 audio_streams.push(AudioStreamInfo {
                     index: audio_index,
                     codec,
                     bitrate_kbps: br_kbps,
+                    wide_lfe,
                 });
                 audio_index += 1;
             }
@@ -855,6 +860,15 @@ async fn packet_count_bitrate(file_path: &str, sink: &dyn EventSink) -> f64 {
         (total_bytes * 8.0) / duration
     } else {
         0.0
+    }
+}
+
+/// Whether a layout ffprobe names has a bass channel. An unnamed one is taken
+/// as ffmpeg's default for its count, which has one from six channels up.
+pub(crate) fn has_lfe(layout: &str, channels: u64) -> bool {
+    match layout {
+        "" | "unknown" => channels >= 6,
+        _ => layout.contains(".1") || layout.contains("LFE") || layout == "22.2",
     }
 }
 

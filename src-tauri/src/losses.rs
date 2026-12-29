@@ -281,6 +281,10 @@ fn audio_plan(
             n,
             index: stream["index"].as_u64().unwrap_or_default(),
             channels: stream["channels"].as_u64().unwrap_or_default(),
+            lfe: crate::probe::has_lfe(
+                stream["channel_layout"].as_str().unwrap_or(""),
+                stream["channels"].as_u64().unwrap_or_default(),
+            ),
             aac: stream["codec_name"] == "aac",
             to: pair[1].clone(),
         })
@@ -334,7 +338,7 @@ async fn streams(path: &Path) -> Vec<serde_json::Value> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
-            "stream=index,codec_type,codec_name,codec_tag_string,closed_captions,channels\
+            "stream=index,codec_type,codec_name,codec_tag_string,closed_captions,channels,channel_layout\
              :stream_disposition=forced,attached_pic",
         )
         .arg(path)

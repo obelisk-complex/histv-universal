@@ -251,6 +251,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
                 index: 0,
                 codec: "aac".into(),
                 bitrate_kbps: 128,
+                wide_lfe: false,
             }],
             duration_secs: 1.0,
             dovi_profile: matches!(meta, Meta::Dovi).then_some(8),
