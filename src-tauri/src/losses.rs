@@ -207,7 +207,12 @@ pub async fn predict(
                     found.insert(Loss::SubtitleStyle);
                 }
                 let caps = crate::dovi_tools::capabilities();
-                if mp4 && !bitmap && set("forced") && !caps.can_package_dovi_mp4 {
+                if mp4
+                    && !bitmap
+                    && set("forced")
+                    && !caps.can_package_dovi_mp4
+                    && !crate::subtitles::ffmpeg_writes_forced_mark().await
+                {
                     found.insert(Loss::ForcedMarks);
                 }
             }
