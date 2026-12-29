@@ -359,7 +359,12 @@ pub async fn verify(
     Ok(())
 }
 
-/// Colour detail, transparency and 3D layout.
+/// Whether `transfer` is one of the two HDR curves, PQ and HLG.
+pub(crate) fn is_hdr_transfer(transfer: &str) -> bool {
+    matches!(transfer, "smpte2084" | "arib-std-b67")
+}
+
+/// HDR, colour detail, transparency and 3D layout.
 async fn picture_kept(
     check: &Check<'_>,
     source: &Scan,
@@ -370,6 +375,15 @@ async fn picture_kept(
         let video = scan.kind("video").find(|s| !s.cover_art);
         video.map_or_else(String::new, |s| s.pix_fmt.clone())
     };
+    let transfer = |scan: &Scan| {
+        let video = scan.kind("video").find(|s| !s.cover_art);
+        video.map_or_else(String::new, |s| s.transfer.clone())
+    };
+    let curve = transfer(source);
+    if is_hdr_transfer(&curve) && transfer(output) != curve && !check.accepted.contains(&Loss::Hdr)
+    {
+        return Err("the output is not in HDR".into());
+    }
     let (had, has) = (pix_fmt(source), pix_fmt(output));
     let full = crate::fidelity::full_colour;
     // A GIF, APNG or WebP animation is made into ordinary 4:2:0 video.
@@ -473,6 +487,7 @@ struct Stream {
     cover_art: bool,
     codec: String,
     pix_fmt: String,
+    transfer: String,
     channels: u64,
     lfe: bool,
     /// Of an attached file.
@@ -572,6 +587,7 @@ impl Scan {
                 stream.mimetype = mimetype;
                 stream.codec = codec;
                 stream.pix_fmt = pix_fmt;
+                stream.transfer = field("color_transfer").unwrap_or_default().to_string();
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
@@ -1267,7 +1283,7 @@ async fn scan(
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,codec_tag_string,channels,channel_layout,duration,start_time\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,color_transfer,codec_tag_string,channels,channel_layout,duration,start_time\
              :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size\
              :format_tags=timecode:chapter=id",

@@ -489,7 +489,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 
                 // HDR detection via colour metadata
                 let ct = s["color_transfer"].as_str().unwrap_or("");
-                if ct == "smpte2084" || ct == "arib-std-b67" {
+                if crate::completeness::is_hdr_transfer(ct) {
                     is_hdr = true;
                     color_transfer = ct.to_string();
                 }

@@ -1166,6 +1166,82 @@ fn compatibility_mode_replaces_styled_subtitles_and_fonts_only_when_accepted() {
     );
 }
 
+/// PQ (HDR10) or HLG, by its transfer name.
+fn make_hdr(path: &Path, transfer: &str) {
+    let params =
+        format!("log-level=error:colorprim=bt2020:transfer={transfer}:colormatrix=bt2020nc");
+    let args = [
+        "-pix_fmt",
+        "yuv420p10le",
+        "-c:v",
+        "libx265",
+        "-x265-params",
+        &params,
+        "-c:a",
+        "aac",
+    ];
+    make(path, VIDEO, &args);
+}
+
+#[test]
+fn hdr_becomes_standard_range_only_when_accepted() {
+    if !setup() {
+        return;
+    }
+    for transfer in ["smpte2084", "arib-std-b67"] {
+        // Compatibility mode, then HDR unticked.
+        for (compat, pix_fmt) in [(true, "p010le"), (false, "yuv420p")] {
+            let case = format!("{transfer} compat={compat}");
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("h.mkv");
+            make_hdr(&src, transfer);
+            let before = std::fs::read(&src).unwrap();
+            let mut s = settings("replace", dir.path(), ENCODE);
+            (s.compatibility_mode, s.pix_fmt) = (compat, pix_fmt.into());
+
+            // Unanswered, as for a file added after the question.
+            let (item, log) = run(&src, &s, false);
+            assert_eq!(item.status, QueueItemStatus::OriginalKept, "{case}\n{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{case}\n{log}");
+            only(dir.path(), &src);
+
+            s.data_loss = "keep".into();
+            let (item, log) = run(&src, &s, false);
+            assert_eq!(item.status, QueueItemStatus::Done, "{case}\n{log}");
+            assert!(std::fs::read(&src).unwrap() == before, "{case}\n{log}");
+            assert!(log.contains("standard range"), "{case}\n{log}");
+            only(dir.path(), &src);
+
+            s.data_loss = "convert".into();
+            let (item, log) = run(&src, &s, false);
+            assert_eq!(item.status, QueueItemStatus::Done, "{case}\n{log}");
+            let out = dir.path().join(if compat { "h.mp4" } else { "h.mkv" });
+            assert!(std::fs::read(out).unwrap() != before, "{case}\n{log}");
+        }
+    }
+}
+
+#[test]
+fn hdr_that_is_kept_is_not_listed_as_lost() {
+    if !setup() {
+        return;
+    }
+    for transfer in ["smpte2084", "arib-std-b67"] {
+        for threshold in [ENCODE, COPY] {
+            let case = format!("{transfer} {threshold}");
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("h.mkv");
+            make_hdr(&src, transfer);
+            let mut s = settings("replace", dir.path(), threshold);
+            (s.pix_fmt, s.data_loss) = ("p010le".into(), "keep".into());
+            let (item, log) = run(&src, &s, false);
+            assert_eq!(item.status, QueueItemStatus::Done, "{case}\n{log}");
+            assert!(!log.contains("standard range"), "{case}\n{log}");
+            assert_eq!(video_files(dir.path()), ["h.mkv"], "{case}\n{log}");
+        }
+    }
+}
+
 #[test]
 fn a_small_mpeg4_video_is_copied_into_mp4() {
     if !setup() {

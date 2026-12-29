@@ -71,7 +71,7 @@ The target codec is resolved per-file from the source:
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
 | With `--compat` | H.264 (all sources) |
 
-`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video. With replace or delete source, styling, fonts, colour detail and depth count as lost data: `--data-loss` decides, and its default `keep` keeps the original. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video. With replace or delete source, HDR, styling, fonts, colour detail and depth count as lost data: `--data-loss` decides, and its default `keep` keeps the original. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
 
 Then the encoding decision:
 
@@ -136,7 +136,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--preserve-av1` | | Keep AV1 sources as AV1 instead of converting to HEVC. Conflicts with `--compat`. |
 | `--full-colour` | `preserve` | Full colour (4:4:4) source with a GPU encoder chosen. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. `fast` encodes on the GPU: fast, loses 75% of the colour data. |
 | `--interlaced` | `h264` | Interlaced source headed for HEVC or AV1, which drop the interlaced label. `h264`: stays interlaced, larger file. `keep-codec`: smaller file, but moving edges can show comb-shaped lines. `skip`: the file is not converted. |
-| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (colour detail, captions, transparency, subtitle styling and forced marks, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
+| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (HDR converted to SDR by `--no-hdr` or `--compat`, colour detail, captions, transparency, subtitle styling and forced marks, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
 
 </details>
 

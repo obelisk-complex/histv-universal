@@ -593,6 +593,9 @@ fn interlaced_hdr_is_tonemapped_one_field_at_a_time() {
         "-c",
         "h264",
         "--no-hdr",
+        // Replacing an HDR original with standard range is a choice.
+        "--data-loss",
+        "convert",
         "--container",
         "mkv",
         "-b",

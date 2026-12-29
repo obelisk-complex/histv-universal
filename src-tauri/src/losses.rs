@@ -17,6 +17,7 @@ pub enum Loss {
     ForcedMarks,
     PictureSubtitles,
     Tags,
+    Hdr,
     DolbyVision,
     Hdr10Plus,
     Layout,
@@ -44,6 +45,7 @@ impl Loss {
             Loss::ForcedMarks => "Subtitles for foreign speech no longer show on their own",
             Loss::PictureSubtitles => "Picture subtitles are gone",
             Loss::Tags => "Some track names, languages or file details are gone",
+            Loss::Hdr => "HDR brightness and colour are converted to standard range",
             Loss::DolbyVision => "Dolby Vision brightness and colour adjustments are gone",
             Loss::Hdr10Plus => "HDR10+ scene-by-scene brightness is gone",
             Loss::Layout => "Players no longer show it as 3D or 360-degree",
@@ -148,6 +150,16 @@ pub async fn predict(
         resolved.encoder_name = crate::encoder::software_fallback(&resolved.codec_family).into();
     }
     let codec = resolved.codec_family.as_str();
+
+    // The Dolby Vision pipeline keeps HDR whatever else is set.
+    let caps = crate::dovi_tools::capabilities();
+    let dovi_pipeline = probe.dovi_profile.is_some()
+        && caps.can_process_dovi
+        && caps.can_package_dovi_mp4
+        && preserve_hdr;
+    if tonemaps && !dovi_pipeline {
+        found.insert(Loss::Hdr);
+    }
 
     if encodes {
         let caps = crate::dovi_tools::capabilities();
