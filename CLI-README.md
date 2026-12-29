@@ -71,7 +71,7 @@ The target codec is resolved per-file from the source:
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
 | With `--compat` | H.264 (all sources) |
 
-`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video. With replace or delete source, HDR, styling, fonts, colour detail and depth count as lost data: `--data-loss` decides, and its default `keep` keeps the original. With `--container mp4` alone, a file with ASS/SSA subtitles or attached fonts keeps its original.
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video. With replace or delete source, HDR, styling, positions, fonts, colour detail and depth count as lost data: `--data-loss` decides, and its default `keep` keeps the original. With `--container mp4` alone, a file with attached fonts, ASS/SSA subtitles, or SRT or WebVTT lines that set a position, colour or font keeps its original.
 
 Then the encoding decision:
 
@@ -134,9 +134,9 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--no-hdr` | | Convert HDR to SDR with proper tonemapping |
 | `--compat` | | Force H.264/MP4/AC3 for maximum device compatibility. Conflicts with `--preserve-av1`. |
 | `--preserve-av1` | | Keep AV1 sources as AV1 instead of converting to HEVC. Conflicts with `--compat`. |
-| `--full-colour` | `preserve` | Full colour (4:4:4) source with a GPU encoder chosen. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. `fast` encodes on the GPU: fast, loses 75% of the colour data. |
+| `--full-colour` | `preserve` | Source with more colour detail than 4:2:0 (4:2:2, 4:4:4, RGB) and a GPU encoder chosen. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. `fast` encodes on the GPU: fast, loses half to 75% of the colour data. |
 | `--interlaced` | `h264` | Interlaced source headed for HEVC or AV1, which drop the interlaced label. `h264`: stays interlaced, larger file. `keep-codec`: smaller file, but moving edges can show comb-shaped lines. `skip`: the file is not converted. |
-| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (HDR converted to SDR by `--no-hdr` or `--compat`, the HDR brightness limits where the encoder cannot write them, Dolby Atmos or DTS:X on a re-encoded track, sound above 48 kHz on a track whose new format cannot hold it, colour detail, captions, transparency, subtitle styling and forced marks, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
+| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (HDR converted to SDR by `--no-hdr` or `--compat`, the HDR brightness limits where the encoder cannot write them, Dolby Atmos or DTS:X on a re-encoded track, sound above 48 kHz on a track whose new format cannot hold it, colour detail, captions, transparency, subtitle styling, positions, colours and forced marks, a field order that changes partway, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
 
 </details>
 

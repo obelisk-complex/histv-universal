@@ -185,6 +185,90 @@ fn merge(cues: &[Cue]) -> Vec<Cue> {
     merged
 }
 
+/// Whether a SubRip or WebVTT line says where it goes or what it looks like,
+/// beyond the bold, italic and underline that MP4 timed text holds.
+fn markup_styles(text: &str) -> bool {
+    let override_tags = text
+        .split('{')
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .filter(|(block, _)| block.starts_with('\\'))
+        .flat_map(|(block, _)| block.split('\\'));
+    let styles = |tag: &str| {
+        let at = |name: &str| tag.strip_prefix(name);
+        // \an2 and \a2 are the bottom centre, where a plain line goes.
+        if let Some(place) = at("an").or_else(|| at("a")) {
+            return place.starts_with(|c: char| c.is_ascii_digit()) && place.trim_end() != "2";
+        }
+        [
+            "pos(", "move(", "org(", "fn", "c&", "1c&", "2c&", "3c&", "4c&",
+        ]
+        .iter()
+        .any(|name| tag.starts_with(name))
+    };
+    let font = text.split('<').skip(1).any(|rest| {
+        let tag = rest
+            .split('>')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        tag.starts_with("font") && (tag.contains("color") || tag.contains("face"))
+            || tag.starts_with("c.")
+    });
+    font || override_tags.into_iter().any(styles)
+}
+
+/// Whether any of `tracks`, numbered among the subtitle tracks of `path` and
+/// named by codec, places or colours a line in a way MP4 timed text drops. ASS
+/// is judged by its codec alone.
+pub(crate) async fn styled(
+    path: &Path,
+    tracks: &[(usize, String)],
+    control: &dyn BatchControl,
+) -> Result<bool, String> {
+    let marked: Vec<&(usize, String)> = tracks
+        .iter()
+        .filter(|(_, codec)| matches!(codec.as_str(), "subrip" | "srt" | "text" | "webvtt"))
+        .collect();
+    if marked.is_empty() {
+        return Ok(false);
+    }
+    let dir = tempfile::tempdir().map_err(|e| format!("the check could not run: {e}"))?;
+    let file = |n: usize| dir.path().join(format!("{n}.txt"));
+    // The lines as stored: a decoder passes over some of what they say.
+    let mut cmd = crate::ffmpeg::ffmpeg_command();
+    cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(path);
+    for (n, _) in &marked {
+        cmd.args(["-map", &format!("0:s:{n}"), "-c", "copy", "-f", "data"])
+            .arg(file(*n));
+    }
+    if let Some(error) = run(cmd, false, control, |_| {}).await? {
+        return Err(format!("read errors in the subtitles: {error}"));
+    }
+    for (n, codec) in &marked {
+        let bytes = std::fs::read(file(*n)).map_err(|e| format!("the check could not run: {e}"))?;
+        if markup_styles(&String::from_utf8_lossy(&bytes)) {
+            return Ok(true);
+        }
+        if codec == "webvtt" {
+            // A cue's settings travel beside its text.
+            let mut cmd = crate::ffmpeg::ffprobe_command();
+            cmd.args(["-v", "error", "-select_streams", &format!("s:{n}")])
+                .args(["-show_packets", "-of", "compact"])
+                .arg(path);
+            let mut placed = false;
+            run(cmd, false, control, |line| {
+                placed |= line.contains("WebVTT Settings");
+            })
+            .await?;
+            if placed {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The subtitle tracks of `path` numbered `tracks`, as ffmpeg writes them in
 /// SRT. Times count from the start of the file.
 pub async fn extract(
@@ -699,6 +783,32 @@ mod tests {
             from,
             to,
             text: text.into(),
+        }
+    }
+
+    #[test]
+    fn placing_and_colouring_markup_is_told_from_the_rest() {
+        for styled in [
+            "{\\an8}top",
+            "{\\a6}top",
+            "{\\i1\\pos(1,2)}x",
+            "{\\c&HFF&}x",
+            "{\\fnArial}x",
+            "<FONT COLOR=\"red\">x</font>",
+            "<c.yellow>x</c>",
+        ] {
+            assert!(markup_styles(styled), "{styled}");
+        }
+        for plain in [
+            "x",
+            "<i>x</i>",
+            "{\\an2}x",
+            "{\\i1}x{\\i0}",
+            "<font size=\"30\">x</font>",
+            "{an8} <3 color",
+            "{\\alpha&H80&}x",
+        ] {
+            assert!(!markup_styles(plain), "{plain}");
         }
     }
 

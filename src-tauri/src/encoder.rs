@@ -72,10 +72,6 @@ const AUDIO_ENCODERS: &[&str] = &["ac3", "eac3", "aac"];
 const TONEMAP_HABLE: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p";
 /// The same conversion for a source whose output stays above 8 bits.
-const TONEMAP_HABLE_444: &str =
-    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv444p";
-const TONEMAP_HABLE_444_10BIT: &str =
-    "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv444p10le";
 const TONEMAP_HABLE_10BIT: &str =
     "zscale=t=linear,tonemap=hable:desat=0,zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
 
@@ -1890,6 +1886,8 @@ async fn handle_post_encode(
     webp: Option<Option<String>>,
     // The user chose speed over full colour for this file.
     may_lose_colour: bool,
+    // The user chose a codec that drops the interlacing.
+    may_lose_fields: bool,
     // The animated source is transparent somewhere.
     see_through: bool,
     batch_control: &dyn BatchControl,
@@ -2380,6 +2378,7 @@ async fn handle_post_encode(
                         low_priority: settings.low_priority,
                         compat: settings.compatibility_mode,
                         may_lose_colour,
+                        may_lose_fields,
                         accepted: loss.accepted.clone(),
                         duration_secs: item_duration_secs,
                         webp: webp
@@ -2850,7 +2849,34 @@ async fn encode_single_file(
     let fields = if copied || is_image_source {
         None
     } else {
-        match crate::fidelity::fields(std::path::Path::new(&item_full_path)).await {
+        let source = std::path::Path::new(&item_full_path);
+        // Interlacing can begin after the opening frames. Where the original
+        // goes, every frame is looked at.
+        let read = if settings.output_mode == "replace" || settings.delete_source {
+            let step = format!("Reading {item_file_name}");
+            crate::fidelity::fields_throughout(
+                source,
+                settings.threads,
+                settings.low_priority,
+                item_duration_secs,
+                &step,
+                batch_control,
+                sink,
+            )
+            .await
+        } else {
+            crate::fidelity::fields(source).await
+        };
+        if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
+            queue[idx].status = QueueItemStatus::Cancelled;
+            sink.queue_item_updated(idx, "Cancelled");
+            return if batch_control.should_cancel_all() {
+                EncodeFileResult::CancelledAll
+            } else {
+                EncodeFileResult::CancelledCurrent
+            };
+        }
+        match read {
             Ok(fields) => fields,
             // The original stays whatever happens, so encode and say so.
             Err(why) if settings.output_mode != "replace" && !settings.delete_source => {
@@ -2899,26 +2925,30 @@ async fn encode_single_file(
         sink.log("  Interlaced: using libx264, which keeps it interlaced");
         resolved.encoder_name = software_fallback("h264").to_string();
     }
+    let may_lose_fields = interlaced && codec != "H.264" && settings.interlaced == "keep-codec";
     let mut keeps_colour = false;
     let mut may_lose_colour = false;
-    if encodes && crate::fidelity::full_colour(&item_pix_fmt) {
+    if encodes && crate::fidelity::more_colour_than_420(&item_pix_fmt) {
+        let share = crate::fidelity::colour_share_lost(&item_pix_fmt);
         let card = !resolved.encoder_name.starts_with("lib");
         if card && settings.full_colour == "fast" {
             may_lose_colour = true;
-            sink.log(
-                "  Full colour: encoding on the GPU for speed, which loses 75% of the colour data",
-            );
+            sink.log(&format!(
+                "  Extra colour detail: encoding on the GPU for speed, which loses {share} of the colour data"
+            ));
         } else if crate::fidelity::codec_of(&resolved) == "AV1" {
-            sink.log("  WARNING: Full colour: AV1 encoding here loses 75% of the colour data");
+            sink.log(&format!(
+                "  WARNING: Extra colour detail: AV1 encoding here loses {share} of the colour data"
+            ));
         } else if card && stays(&resolved.encoder_name) {
             unable = Some(format!(
-                "{} would lose 75% of the colour data",
+                "{} would lose {share} of the colour data",
                 resolved.encoder_name
             ));
         } else {
             keeps_colour = true;
             if card {
-                sink.log("  Full colour: encoding on the CPU to preserve all colour data, which takes longer than the GPU. --full-colour fast changes this");
+                sink.log("  Extra colour detail: encoding on the CPU to preserve all colour data, which takes longer than the GPU. --full-colour fast changes this");
                 resolved.encoder_name = software_fallback(&resolved.codec_family).to_string();
             }
         }
@@ -2953,41 +2983,26 @@ async fn encode_single_file(
     };
 
     let (file_pix_fmt, tonemap_filter) = if keeps_colour {
-        (
-            match file_pix_fmt {
-                "p010le" => "yuv444p10le",
-                _ => "yuv444p",
-            },
-            tonemap_filter.map(|f| match f {
-                TONEMAP_HABLE => TONEMAP_HABLE_444,
-                _ => TONEMAP_HABLE_444_10BIT,
-            }),
-        )
+        let kept = crate::fidelity::keeping_colour(&item_pix_fmt, file_pix_fmt);
+        let filter = tonemap_filter.map(|f| {
+            let end = f.rfind("format=").map_or(f.len(), |i| i + "format=".len());
+            std::borrow::Cow::from(format!("{}{kept}", &f[..end]))
+        });
+        (kept, filter)
     } else {
-        (file_pix_fmt, tonemap_filter)
+        (file_pix_fmt, tonemap_filter.map(std::borrow::Cow::from))
     };
 
-    // libx264 codes interlaced 4:2:0 two line pairs at a time. 4:2:2 has no
-    // such limit, so a source with that much colour can still be converted.
-    let mut file_pix_fmt = file_pix_fmt;
+    // libx264 codes interlaced 4:2:0 two line pairs at a time. A source with
+    // more colour than that is written as 4:2:2 or 4:4:4, which has no limit.
     if interlaced
         && resolved.encoder_name == "libx264"
         && !shown_size(&queue[idx].probe).1.is_multiple_of(4)
-        && !crate::fidelity::full_colour(file_pix_fmt)
+        && !crate::fidelity::more_colour_than_420(file_pix_fmt)
     {
-        let rich = item_pix_fmt.contains("422") || crate::fidelity::full_colour(&item_pix_fmt);
-        if rich && !settings.compatibility_mode && tonemap_filter.is_none() {
-            sink.log("  Interlaced: keeping 4:2:2 colour, as this height does not divide by 4");
-            file_pix_fmt = if file_pix_fmt == "p010le" {
-                "yuv422p10le"
-            } else {
-                "yuv422p"
-            };
-        } else {
-            let why = "interlaced 4:2:0 H.264 needs a height divisible by 4";
-            refuse_copy(idx, queue, why, log_writer, write_log, sink);
-            return EncodeFileResult::Failed;
-        }
+        let why = "interlaced 4:2:0 H.264 needs a height divisible by 4";
+        refuse_copy(idx, queue, why, log_writer, write_log, sink);
+        return EncodeFileResult::Failed;
     }
 
     let orientation = queue[idx].probe.orientation;
@@ -3723,7 +3738,7 @@ async fn encode_single_file(
             audio_codec_args: &audio_codec_args,
             is_image_source,
             threads: settings.threads,
-            tonemap_filter,
+            tonemap_filter: tonemap_filter.as_deref(),
             // What the output's video will be, which a copy takes from the source.
             codec_family: if is_copy {
                 &item_video_codec
@@ -4012,7 +4027,7 @@ async fn encode_single_file(
                     audio_codec_args: &audio_codec_args,
                     is_image_source,
                     threads: settings.threads,
-                    tonemap_filter,
+                    tonemap_filter: tonemap_filter.as_deref(),
                     codec_family: target_codec,
                     colour_metadata: None, // SW encode propagates from input
                     vaapi_size_fix: None,
@@ -4145,6 +4160,7 @@ async fn encode_single_file(
         &sources[idx],
         webp,
         may_lose_colour,
+        may_lose_fields,
         see_through,
         batch_control,
         &extracted_rpus,
@@ -5436,7 +5452,6 @@ pub(crate) struct HdrStaticPlan {
 pub(crate) fn hdr_encode_as(
     probe: &crate::probe::ProbeResult,
     resolved: &ResolvedFileSettings,
-    interlaced: bool,
     full_colour: &str,
 ) -> (String, &'static str) {
     let mut encoder = resolved.encoder_name.clone();
@@ -5444,22 +5459,19 @@ pub(crate) fn hdr_encode_as(
         encoder = software_fallback("h264").into();
     }
     let software = encoder.starts_with("lib");
-    if crate::fidelity::full_colour(&probe.pix_fmt)
+    if crate::fidelity::more_colour_than_420(&probe.pix_fmt)
         && resolved.codec_family != "av1"
         && (software || full_colour != "fast")
     {
         if !software {
             encoder = software_fallback(&resolved.codec_family).into();
         }
-        return (encoder, "yuv444p10le");
+        return (
+            encoder,
+            crate::fidelity::keeping_colour(&probe.pix_fmt, "p010le"),
+        );
     }
-    let half_height = interlaced && !shown_size(probe).1.is_multiple_of(4);
-    let pix_fmt = if half_height && encoder == "libx264" && probe.pix_fmt.contains("422") {
-        "yuv422p10le"
-    } else {
-        "p010le"
-    };
-    (encoder, pix_fmt)
+    (encoder, "p010le")
 }
 
 /// How one file is encoded, as far as a trial needs to repeat it.

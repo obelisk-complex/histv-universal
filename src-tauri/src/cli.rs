@@ -171,9 +171,10 @@ pub struct CliArgs {
     #[arg(long = "deep-repair")]
     pub deep_repair: bool,
 
-    /// Full colour (4:4:4) source with a GPU encoder chosen. "preserve" encodes
-    /// on the CPU: preserves all colour data, takes longer than the GPU. "fast"
-    /// encodes on the GPU: fast, loses 75% of the colour data.
+    /// Source with more colour detail than 4:2:0 (4:2:2, 4:4:4, RGB) and a GPU
+    /// encoder chosen. "preserve" encodes on the CPU: preserves all colour data,
+    /// takes longer than the GPU. "fast" encodes on the GPU: fast, loses half to
+    /// 75% of the colour data.
     #[arg(long = "full-colour", default_value = "preserve", value_name = "CHOICE",
           value_parser = ["preserve", "fast"])]
     pub full_colour: String,

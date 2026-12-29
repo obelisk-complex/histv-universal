@@ -196,3 +196,73 @@ fn losses_wait_for_the_answer_that_changes_them() {
     assert!(!found.losses_pending);
     assert!(!steps.is_empty());
 }
+
+/// 4:2:2 has more colour than a graphics card keeps here, as 4:4:4 does.
+#[test]
+fn a_422_file_is_asked_about() {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let queue = queued(dir.path(), "camera.mkv", "yuv422p10le");
+    let encoders = [EncoderInfo {
+        name: "h264_nvenc".into(),
+        codec_family: "h264".into(),
+        is_hardware: true,
+        pads_sizes: false,
+    }];
+    let mut unanswered = settings("ask", "ask");
+    unanswered.video_encoder = "h264_nvenc".into();
+    let (found, _) = ask(&queue, &unanswered, &encoders, false);
+    assert_eq!(found.colour_files, 1);
+}
+
+/// Interlacing that begins late is asked about before the batch too.
+#[test]
+fn a_file_interlaced_later_on_is_asked_about() {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut all = Vec::new();
+    for (n, order) in ["prog", "tff"].iter().enumerate() {
+        let part = dir.path().join(format!("part{n}.ts"));
+        let done = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=320x240:r=25:d=4")
+            .args(["-vf", &format!("setfield={order}"), "-c:v", "mpeg2video"])
+            .args(["-flags", if n == 0 { "+low_delay" } else { "+ildct+ilme" }])
+            .args([
+                "-b:v",
+                "4M",
+                "-bf",
+                "0",
+                "-output_ts_offset",
+                &(n * 4).to_string(),
+            ])
+            .arg(&part)
+            .status()
+            .unwrap();
+        assert!(done.success());
+        all.extend(std::fs::read(&part).unwrap());
+    }
+    let path = dir.path().join("late.ts");
+    std::fs::write(&path, all).unwrap();
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[path.to_string_lossy().into_owned()]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    queue[0].probe = rt
+        .block_on(histv_lib::probe::probe_file(
+            &queue[0].full_path,
+            &Sink::default(),
+        ))
+        .unwrap();
+    let mut unanswered = settings("ask", "");
+    unanswered.interlaced = "ask".into();
+    unanswered.video_encoder = "libx265".into();
+    unanswered.codec_family = "hevc".into();
+    let (found, _) = ask(&queue, &unanswered, &[], false);
+    assert_eq!(found.interlaced_files, 1);
+}

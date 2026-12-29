@@ -508,13 +508,20 @@ fn field_colour(video: &Path) -> Vec<f64> {
 /// the colour is subsampled.
 #[test]
 fn interlaced_colour_stays_in_its_field() {
-    for (pix_fmt, flags) in [
-        ("yuv422p", &["-e", "libx264", "-c", "h264"][..]),
+    // Compatibility mode writes 4:2:0; otherwise 4:2:2 stays 4:2:2.
+    for (flags, ext, kept) in [
         (
+            &["--compat", "--data-loss", "convert"][..],
+            "mp4",
+            "yuv420p",
+        ),
+        (
+            &["-e", "libx264", "--container", "mkv"][..],
+            "mkv",
             "yuv422p",
-            &["-e", "libx265", "--interlaced", "keep-codec"][..],
         ),
     ] {
+        let pix_fmt = "yuv422p";
         let Some(c) = case() else { return };
         let src = c.path("film.mkv");
         let filter = format!(
@@ -529,9 +536,9 @@ fn interlaced_colour_stays_in_its_field() {
         let had = field_colour(&src);
         assert!((had[0] - had[1]).abs() > 100.0, "{had:?}");
         // Enough bitrate that only the scaling can change the colour.
-        let flags = [flags, &["--container", "mkv", "-b", "4"]].concat();
-        let (out, log) = c.converts(&src, &flags, "mkv");
-        assert_eq!(probed(&out, "pix_fmt"), "yuv420p", "{log}");
+        let flags = [flags, &["-b", "4"]].concat();
+        let (out, log) = c.converts(&src, &flags, ext);
+        assert_eq!(probed(&out, "pix_fmt"), kept, "{log}");
         let has = field_colour(&out);
         for (had, has) in had.iter().zip(&has) {
             assert!((had - has).abs() < 8.0, "{had} became {has}: {log}");
@@ -708,4 +715,374 @@ fn interlaced_486_lines_keep_422_or_the_original() {
     let src = c.path("film.mkv");
     make("yuv420p", &src);
     c.keeps(&src, &flags, "divisible by 4");
+}
+
+/// Camera and editing footage has a colour sample for every second pixel, or in
+/// a layout 4:2:0 cannot hold either.
+#[test]
+fn colour_beyond_420_is_kept() {
+    for (name, codec, pix_fmt, encoder, kept) in [
+        (
+            "film.mkv",
+            "libx264",
+            "yuv422p10le",
+            "libx264",
+            "yuv422p10le",
+        ),
+        ("film.mkv", "libx264", "yuv422p", "libx265", "yuv422p"),
+        (
+            "film.mov",
+            "prores_ks",
+            "yuv422p10le",
+            "libx265",
+            "yuv422p10le",
+        ),
+        ("film.mov", "mjpeg", "yuvj422p", "libx265", "yuv422p"),
+        ("film.mkv", "ffv1", "yuv440p", "libx265", "yuv444p"),
+        ("film.mkv", "ffv1", "yuv411p", "libx265", "yuv422p"),
+    ] {
+        let Some(c) = case() else { return };
+        let src = c.path(name);
+        #[rustfmt::skip]
+        ffmpeg(&[
+            "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1", "-pix_fmt", pix_fmt, "-c:v", codec,
+        ], &src);
+        assert_eq!(probed(&src, "pix_fmt"), pix_fmt);
+        let ext = src.extension().unwrap().to_str().unwrap();
+        let original = std::fs::read(&src).unwrap();
+        let log = c.replace(&src, &["-e", encoder, "--container", "mkv"]);
+        let out = src.with_extension("mkv");
+        assert!(
+            std::fs::read(&out).is_ok_and(|o| o != original),
+            "{ext} {pix_fmt}: {log}"
+        );
+        assert_eq!(probed(&out, "pix_fmt"), kept, "{log}");
+    }
+}
+
+/// 4:2:2 of `size`, ten bits.
+fn rich_source(c: &Case, size: &str) -> PathBuf {
+    let src = c.path("film.mkv");
+    let input = format!("testsrc2=s={size}:d=1");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", &input, "-pix_fmt", "yuv422p10le", "-c:v", "ffv1",
+    ], &src);
+    src
+}
+
+#[test]
+fn colour_an_encode_cannot_keep_leaves_a_422_original() {
+    let why = "Coloured text and sharp coloured edges";
+    let Some(c) = case() else { return };
+    let src = rich_source(&c, "320x240");
+    c.keeps(&src, &["--compat"], why);
+    if !common::has_encoder("libsvtav1") {
+        return common::skipped("no libsvtav1");
+    }
+    let Some(c) = case() else { return };
+    let src = rich_source(&c, "320x240");
+    c.keeps(&src, &["-e", "libsvtav1"], why);
+}
+
+/// 4:2:2 needs an even width only.
+#[test]
+fn a_422_picture_of_odd_height_is_not_padded_down() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.avi");
+    odd_motion_jpeg(&src, "yuvj422p");
+    let had = size(&src);
+    let (out, log) = c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
+    let even_width = had.replace("321x", "322x");
+    assert_eq!(size(&out), even_width, "{log}");
+}
+
+#[test]
+fn tonemapped_422_stays_422() {
+    let Some(c) = case() else { return };
+    let src = c.path("film.mkv");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1", "-vf",
+        "format=yuv422p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+        "-c:v", "ffv1",
+    ], &src);
+    let flags = [
+        "-e",
+        "libx265",
+        "--no-hdr",
+        "--data-loss",
+        "convert",
+        "--container",
+        "mkv",
+    ];
+    let (out, log) = c.converts(&src, &flags, "mkv");
+    assert!(log.contains("tonemap"), "{log}");
+    assert_eq!(probed(&out, "pix_fmt"), "yuv422p10le", "{log}");
+}
+
+/// MPEG-2 transport streams one after another: each part is 100 frames,
+/// progressive ("prog") or with the given field order.
+fn joined_source(c: &Case, parts: &[&str]) -> PathBuf {
+    let src = c.path("film.ts");
+    let mut all = Vec::new();
+    for (n, order) in parts.iter().enumerate() {
+        let part = c.path(&format!("part{n}.ts"));
+        let filter = format!("setfield={order}");
+        let offset = (n * 4).to_string();
+        let flags = if *order == "prog" {
+            "+low_delay"
+        } else {
+            "+ildct+ilme"
+        };
+        #[rustfmt::skip]
+        ffmpeg(&[
+            "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=4", "-vf", &filter,
+            "-c:v", "mpeg2video", "-flags", flags, "-b:v", "4M", "-bf", "0",
+            "-output_ts_offset", &offset,
+        ], &part);
+        all.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(part).unwrap();
+    }
+    std::fs::write(&src, all).unwrap();
+    src
+}
+
+fn field_counts(video: &Path) -> (usize, usize) {
+    (
+        frames_with(video, "interlaced_frame=1|top_field_first=1"),
+        frames_with(video, "interlaced_frame=1|top_field_first=0"),
+    )
+}
+
+#[test]
+fn interlacing_that_begins_late_is_kept() {
+    for (encoder, order) in [("libx264", "tff"), ("libx265", "tff"), ("libx265", "bff")] {
+        let Some(c) = case() else { return };
+        let src = joined_source(&c, &["prog", order]);
+        let (tff, bff) = field_counts(&src);
+        assert_eq!(tff + bff, 100);
+        let (out, log) = c.converts(&src, &["-e", encoder, "--container", "mkv"], "mkv");
+        assert_eq!(probed(&out, "codec_name"), "h264", "{log}");
+        let (has_tff, has_bff) = field_counts(&out);
+        let has = if order == "tff" { has_tff } else { has_bff };
+        assert!(has >= 100, "{order}: {has_tff} {has_bff}: {log}");
+    }
+}
+
+/// One order is written throughout, so changing it is the user's choice.
+#[test]
+fn a_field_order_that_changes_keeps_the_original_unless_accepted() {
+    let flags = ["-e", "libx264", "--container", "mkv"];
+    let Some(c) = case() else { return };
+    let src = joined_source(&c, &["tff", "bff"]);
+    assert_eq!(field_counts(&src), (100, 100));
+    c.keeps(&src, &flags, "field order changes");
+
+    let Some(c) = case() else { return };
+    let src = joined_source(&c, &["tff", "bff"]);
+    let accepted = [&flags[..], &["--data-loss", "convert"]].concat();
+    let (out, log) = c.converts(&src, &accepted, "mkv");
+    let (tff, bff) = field_counts(&out);
+    assert_eq!(tff + bff, 200, "{log}");
+}
+
+#[test]
+fn late_interlacing_follows_the_interlaced_choice() {
+    let Some(c) = case() else { return };
+    let src = joined_source(&c, &["prog", "tff"]);
+    c.keeps(
+        &src,
+        &["-e", "libx265", "--interlaced", "skip"],
+        "Skipped (interlaced)",
+    );
+    let Some(c) = case() else { return };
+    let src = joined_source(&c, &["prog", "tff"]);
+    let flags = [
+        "-e",
+        "libx265",
+        "--interlaced",
+        "keep-codec",
+        "--container",
+        "mkv",
+    ];
+    let (out, log) = c.converts(&src, &flags, "mkv");
+    assert_eq!(probed(&out, "codec_name"), "hevc", "{log}");
+    assert!(log.contains("comb-shaped"), "{log}");
+}
+
+/// The check after the encode, on its own.
+#[tokio::test]
+async fn an_output_without_the_interlacing_is_refused() {
+    let Some(c) = case() else { return };
+    let src = joined_source(&c, &["prog", "tff"]);
+    let out = c.path("out.mkv");
+    ffmpeg(
+        &["-i", text(&src), "-vf", "setfield=prog", "-c:v", "libx264"],
+        &out,
+    );
+    let why = verified(&src, &out).await;
+    assert_eq!(
+        why,
+        Err("the output loses the interlacing or its field order".to_string())
+    );
+}
+
+async fn verified(source: &Path, output: &Path) -> Result<(), String> {
+    let check = histv_lib::completeness::Check {
+        source,
+        output,
+        threads: 0,
+        low_priority: false,
+        compat: false,
+        may_lose_colour: false,
+        may_lose_fields: false,
+        accepted: Default::default(),
+        duration_secs: 0.0,
+        webp: None,
+    };
+    histv_lib::completeness::verify(&check, &Quiet, &Quiet).await
+}
+
+/// A batch nothing stops, and whose log nobody reads.
+struct Quiet;
+
+impl histv_lib::events::BatchControl for Quiet {
+    fn should_cancel_current(&self) -> bool {
+        false
+    }
+    fn should_cancel_all(&self) -> bool {
+        false
+    }
+    fn is_paused(&self) -> bool {
+        false
+    }
+    fn clear_cancel_current(&self) {}
+    fn overwrite_always(&self) -> bool {
+        false
+    }
+    fn set_overwrite_always(&self) {}
+    fn overwrite_prompt(&self, _: &str) -> String {
+        "no".into()
+    }
+    fn hw_fallback_offered(&self) -> bool {
+        false
+    }
+    fn set_hw_fallback_offered(&self) {}
+    fn fallback_prompt(&self, _: &str) -> String {
+        "no".into()
+    }
+}
+
+impl histv_lib::events::EventSink for Quiet {
+    fn log(&self, _: &str) {}
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &histv_lib::queue::QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
+}
+
+/// An MKV with one SubRip track of `lines`.
+fn subtitled(c: &Case, lines: &str) -> PathBuf {
+    let srt = c.path("lines.srt");
+    std::fs::write(&srt, format!("1\n00:00:00,000 --> 00:00:00,900\n{lines}\n")).unwrap();
+    let src = c.path("film.mkv");
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1", "-i", text(&srt),
+        "-c:v", "libx264", "-c:s", "copy",
+    ], &src);
+    std::fs::remove_file(srt).unwrap();
+    src
+}
+
+const STYLED: &str = "fonts, colours and positions";
+
+#[test]
+fn positioned_or_coloured_subtitles_keep_the_original_from_mp4() {
+    for lines in [
+        "{\\an8}Top",
+        "{\\pos(10,20)}Placed",
+        "{\\move(1,2,3,4)}Moving",
+        "{\\a6}Top",
+        "<font color=\"#ff0000\">Red</font>",
+        "<font face=\"Courier\">Typed</font>",
+    ] {
+        let flags = ["-e", "libx265", "--container", "mp4"];
+        let Some(c) = case() else { return };
+        let src = subtitled(&c, lines);
+        c.keeps(&src, &flags, STYLED);
+        let Some(c) = case() else { return };
+        let src = subtitled(&c, lines);
+        c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
+    }
+}
+
+#[test]
+fn plain_and_italic_subtitles_go_into_mp4() {
+    for lines in [
+        "Plain",
+        "<i>it</i> <b>b</b>",
+        "{\\an2}Bottom",
+        "X {brace} <3",
+    ] {
+        let Some(c) = case() else { return };
+        let src = subtitled(&c, lines);
+        c.converts(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
+    }
+}
+
+/// The check after the encode, on its own.
+#[tokio::test]
+async fn an_output_without_the_positions_is_refused() {
+    let Some(c) = case() else { return };
+    let src = subtitled(&c, "{\\an8}Top");
+    let out = c.path("out.mp4");
+    ffmpeg(
+        &["-i", text(&src), "-c:v", "copy", "-c:s", "mov_text"],
+        &out,
+    );
+    let why = verified(&src, &out).await.unwrap_err();
+    assert!(why.contains("positioning"), "{why}");
+}
+
+/// A WebVTT cue's settings and classes say where and how it shows.
+#[test]
+fn positioned_or_coloured_webvtt_keeps_the_original_from_mp4() {
+    for (cue, settings) in [("Top", " line:0"), ("<c.yellow>Yellow</c>", "")] {
+        let Some(c) = case() else { return };
+        let vtt = c.path("lines.vtt");
+        let text_of = format!("WEBVTT\n\n00:00.000 --> 00:00.900{settings}\n{cue}\n");
+        std::fs::write(&vtt, text_of).unwrap();
+        let src = c.path("film.mkv");
+        #[rustfmt::skip]
+        ffmpeg(&[
+            "-f", "lavfi", "-i", "testsrc2=s=320x240:d=1", "-i", text(&vtt),
+            "-c:v", "libx264", "-c:s", "copy",
+        ], &src);
+        // ffmpeg 6.1 and older write WebVTT into Matroska without its settings,
+        // or cannot write it readably.
+        #[rustfmt::skip]
+        let had = Command::new("ffprobe")
+            .args([
+                "-v", "error", "-select_streams", "s:0", "-show_entries",
+                "packet_side_data_list:stream=codec_name", "-of", "compact", text(&src),
+            ])
+            .output()
+            .unwrap();
+        let had = String::from_utf8_lossy(&had.stdout).into_owned();
+        if !had.contains("codec_name=webvtt") || !settings.is_empty() && !had.contains("WebVTT") {
+            common::skipped("this ffmpeg does not write WebVTT into Matroska");
+            continue;
+        }
+        c.keeps(&src, &["-e", "libx265", "--container", "mp4"], STYLED);
+    }
 }

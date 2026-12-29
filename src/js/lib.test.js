@@ -459,13 +459,13 @@ describe('choiceDialogs', () => {
     const [colour, interlaced] = choiceDialogs(found, saved);
     assert.deepEqual(colour, {
       key: 'fullColour',
-      title: '3 files have full colour detail',
+      title: '3 files have extra colour detail',
       body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
       options: [
         { value: 'preserve', label: 'Preserve colour (CPU)',
           why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
         { value: 'fast', label: 'Encode fast (GPU)',
-          why: 'Fast encoding, loses 75% of colour data.' },
+          why: 'Fast encoding, loses half to 75% of colour data.' },
       ],
     });
     assert.deepEqual(interlaced, {
@@ -485,7 +485,7 @@ describe('choiceDialogs', () => {
   it('writes one file in the singular', () => {
     const [colour, interlaced] = choiceDialogs(
       { ...found, colourFiles: 1, interlacedFiles: 1 }, saved);
-    assert.equal(colour.title, '1 file has full colour detail');
+    assert.equal(colour.title, '1 file has extra colour detail');
     assert.equal(interlaced.title, '1 file is interlaced');
     assert.equal(interlaced.options[2].label, 'Skip this file');
   });

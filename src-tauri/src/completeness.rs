@@ -45,6 +45,8 @@ pub struct Check<'a> {
     pub compat: bool,
     /// The user chose speed over full colour for this file.
     pub may_lose_colour: bool,
+    /// The user chose a codec that drops the interlacing.
+    pub may_lose_fields: bool,
     /// Extra data the user accepted losing for this file. Nothing else is
     /// excused by it.
     pub accepted: crate::losses::Losses,
@@ -212,6 +214,7 @@ impl Foresee<'_> {
             webp: None,
             compat: self.compat,
             may_lose_colour: false,
+            may_lose_fields: false,
             accepted: Losses::new(),
             duration_secs: self.duration_secs,
         };
@@ -347,6 +350,17 @@ pub async fn verify(
         return Ok(());
     }
     sink.check_progress("Checking the subtitles", 0.0);
+    if !check.accepted.contains(&Loss::SubtitleStyle) {
+        let codecs = source.subtitles();
+        let tracks: Vec<(usize, String)> = converted
+            .iter()
+            .map(|&(n, _)| (n, codecs[n].codec.clone()))
+            .collect();
+        let into_mp4 = output.format.contains("mp4");
+        if into_mp4 && crate::subtitles::styled(check.source, &tracks, control).await? {
+            return Err("MP4 cannot keep the styling and positioning of the subtitles".into());
+        }
+    }
     let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
     let had = crate::subtitles::extract(check.source, &from, control).await?;
     let has = crate::subtitles::extract(check.output, &to, control).await?;
@@ -393,19 +407,18 @@ async fn picture_kept(
         }
     }
     let (had, has) = (pix_fmt(source), pix_fmt(output));
-    let full = crate::fidelity::full_colour;
     // A GIF, APNG or WebP animation is made into ordinary 4:2:0 video.
     let animation = source
         .kind("video")
         .next()
         .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
-    if full(&had)
-        && !full(&has)
+    if crate::fidelity::colour_reduced(&had, &has)
         && !animation
         && !check.may_lose_colour
         && !check.accepted.contains(&Loss::Colour)
     {
-        return Err("the output loses 75% of the colour data".into());
+        let share = crate::fidelity::colour_share_lost(&had);
+        return Err(format!("the output loses {share} of the colour data"));
     }
     if !check.accepted.contains(&Loss::Transparency) {
         crate::fidelity::transparency_lost(
@@ -752,8 +765,9 @@ async fn sizes(
     Ok(found)
 }
 
-/// A decoded picture: width, height, pixel aspect and bit depth.
-type Picture = (u32, u32, (u32, u32), u32);
+/// A decoded picture: width, height, pixel aspect, bit depth and, for an
+/// interlaced one, its field order.
+type Picture = (u32, u32, (u32, u32), u32, crate::fidelity::Fields);
 
 /// A frame on a line of ffprobe's `-of compact` output. An aspect that is not
 /// given is square.
@@ -765,7 +779,49 @@ fn picture(line: &str) -> Option<Picture> {
         Some((x.parse().ok()?, y.parse().ok()?)).filter(|&(x, y)| x > 0 && y > 0)
     });
     let depth = crate::probe::bit_depth(field(line, "pix_fmt").unwrap_or_default());
-    Some((width, height, aspect.unwrap_or((1, 1)), depth))
+    let order = (field(line, "interlaced_frame") == Some("1")).then(|| {
+        if field(line, "top_field_first") == Some("1") {
+            "tff"
+        } else {
+            "bff"
+        }
+    });
+    Some((width, height, aspect.unwrap_or((1, 1)), depth, order))
+}
+
+/// Each field order among the interlaced pictures of `pictures`.
+fn orders(pictures: &[Picture]) -> Vec<&'static str> {
+    let mut found: Vec<&str> = pictures.iter().filter_map(|p| p.4).collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Each field order `path`'s pictures have. Every frame is read, once.
+pub(crate) async fn field_orders(
+    path: &Path,
+    threads: u32,
+    low_priority: bool,
+    duration_secs: f64,
+    step: &str,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<Vec<&'static str>, String> {
+    let check = Check {
+        source: path,
+        output: path,
+        threads,
+        low_priority,
+        webp: None,
+        compat: false,
+        may_lose_colour: false,
+        may_lose_fields: false,
+        accepted: Losses::new(),
+        duration_secs,
+    };
+    let read = async { pictures(&check, path, control, Meter::new(&check, sink, step)).await };
+    let (found, _) = once(path, "pictures".into(), control, read).await?;
+    Ok(orders(&found))
 }
 
 /// Each picture `path` decodes to, listed once. Every frame is read: a new size
@@ -782,8 +838,8 @@ async fn pictures(
         // ffprobe 4.4 has no `frame_side_data` section.
         .args([
             "-show_entries",
-            "frame=width,height,pix_fmt,sample_aspect_ratio,best_effort_timestamp_time\
-             :frame_side_data_list",
+            "frame=width,height,pix_fmt,sample_aspect_ratio,best_effort_timestamp_time,\
+             interlaced_frame,top_field_first:frame_side_data_list",
         ])
         .args(["-of", "compact"])
         .arg(path);
@@ -839,7 +895,7 @@ async fn coded_aspects(
     let mut found = Vec::new();
     run_fed(cmd, stream, check.low_priority, control, |line| {
         meter.frame(line);
-        if let Some((_, _, aspect, _)) = picture(line) {
+        if let Some((_, _, aspect, _, _)) = picture(line) {
             if !found.contains(&aspect) {
                 found.push(aspect);
             }
@@ -868,11 +924,24 @@ async fn same_picture_changes(
     };
     let meter = Meter::new(check, sink, "Checking the original's picture");
     let (had, had_captions) = pictures(check, check.source, control, meter).await?;
-    if had.len() > 1 || had_captions > 0 {
+    let had_orders = orders(&had);
+    if had.len() > 1 || had_captions > 0 || !had_orders.is_empty() {
         let meter = Meter::new(check, sink, "Checking the new file's picture");
         let (has, has_captions) = pictures(check, check.output, control, meter).await?;
         if has_captions < had_captions && !accepted(Loss::Captions) {
             return Err("the output loses the closed captions".into());
+        }
+        if !check.may_lose_fields {
+            let has_orders = orders(&has);
+            // Accepting one order for both still leaves it interlaced.
+            let lost = if accepted(Loss::FieldOrder) {
+                !had_orders.is_empty() && has_orders.is_empty()
+            } else {
+                had_orders.iter().any(|o| !has_orders.contains(o))
+            };
+            if lost {
+                return Err("the output loses the interlacing or its field order".into());
+            }
         }
         if !accepted(Loss::PictureSize)
             && had
@@ -1157,10 +1226,9 @@ async fn same_picture_size(
     let turned = crate::probe::read_layout(source)
         .await
         .is_some_and(|layout| layout.orientation.swaps_axes());
-    let fits = |w: u32, h: u32| {
-        (ow, oh) == (w, h)
-            || animation && (ow, oh) == (w.next_multiple_of(2), h.next_multiple_of(2))
-    };
+    // 4:2:2 pads an odd width and not an odd height.
+    let side = |out: u32, had: u32| out == had || animation && out == had.next_multiple_of(2);
+    let fits = |w: u32, h: u32| side(ow, w) && side(oh, h);
     if fits(w, h) || turned && fits(h, w) {
         Ok(())
     } else {
@@ -1256,7 +1324,7 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
         .into_iter()
         .any(|(n, _)| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
     if ass_to_text && !accepted.contains(&Loss::SubtitleStyle) {
-        return Err("MP4 cannot keep the styling and positioning of the ASS subtitles".into());
+        return Err("MP4 cannot keep the styling and positioning of the subtitles".into());
     }
     Ok(())
 }

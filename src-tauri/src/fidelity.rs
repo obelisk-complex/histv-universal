@@ -18,6 +18,72 @@ pub fn full_colour(pix_fmt: &str) -> bool {
     .any(|p| pix_fmt.starts_with(p))
 }
 
+/// How many pixels share one colour sample, across and down: (2, 2) is 4:2:0.
+/// A format with no colour, or one not listed, counts as 4:2:0.
+pub fn chroma(pix_fmt: &str) -> (u8, u8) {
+    let is = |names: &[&str]| names.iter().any(|p| pix_fmt.starts_with(p));
+    if full_colour(pix_fmt) {
+        (1, 1)
+    } else if is(&[
+        "yuv422", "yuvj422", "yuva422", "yuyv422", "uyvy422", "yvyu422", "y210", "y212", "y216",
+        "nv16", "nv20", "p210", "p212", "p216",
+    ]) {
+        (2, 1)
+    } else if is(&["yuv440", "yuvj440"]) {
+        (1, 2)
+    } else if is(&["yuv411", "yuvj411", "uyyvyy411"]) {
+        (4, 1)
+    } else {
+        (2, 2)
+    }
+}
+
+/// Whether 4:2:0 would drop colour the format has.
+pub fn more_colour_than_420(pix_fmt: &str) -> bool {
+    let (across, down) = chroma(pix_fmt);
+    across < 2 || down < 2
+}
+
+/// Whether writing `has` for a source of `had` drops colour, across or down.
+pub fn colour_reduced(had: &str, has: &str) -> bool {
+    let ((across, down), (has_across, has_down)) = (chroma(had), chroma(has));
+    has_across > across || has_down > down
+}
+
+/// The share of the colour data that writing 4:2:0 drops.
+pub fn colour_share_lost(pix_fmt: &str) -> &'static str {
+    if full_colour(pix_fmt) {
+        "75%"
+    } else {
+        "half"
+    }
+}
+
+/// The pixel format that keeps all the colour of `source` at the depth of
+/// `written`, which is "yuv420p" or "p010le"; `written` itself where 4:2:0
+/// already does.
+pub(crate) fn keeping_colour(source: &str, written: &'static str) -> &'static str {
+    let ten = written == "p010le" || written.ends_with("p10le");
+    match chroma(source) {
+        (across, down) if across >= 2 && down >= 2 => written,
+        // 4:1:1 has as many lines of colour as 4:2:2, which holds it.
+        (across, 1) if across >= 2 => {
+            if ten {
+                "yuv422p10le"
+            } else {
+                "yuv422p"
+            }
+        }
+        _ => {
+            if ten {
+                "yuv444p10le"
+            } else {
+                "yuv444p"
+            }
+        }
+    }
+}
+
 /// The codec a file will be encoded as. A forced encoder says more than the
 /// family, which may still be the source's.
 pub fn codec_of(resolved: &crate::encoder::ResolvedFileSettings) -> &'static str {
@@ -93,6 +159,37 @@ pub async fn fields(path: &Path) -> Result<Fields, String> {
         Some("bff")
     } else {
         None
+    })
+}
+
+/// `fields`, going by every frame as well: interlacing can begin, or its field
+/// order change, after the opening ones. Reads the whole file, once.
+pub(crate) async fn fields_throughout(
+    path: &Path,
+    threads: u32,
+    low_priority: bool,
+    duration_secs: f64,
+    step: &str,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<Fields, String> {
+    let opening = fields(path).await?;
+    let orders = crate::completeness::field_orders(
+        path,
+        threads,
+        low_priority,
+        duration_secs,
+        step,
+        control,
+        sink,
+    )
+    .await?;
+    Ok(match orders[..] {
+        // Only the file's header says it is interlaced, if anything does.
+        [] => opening,
+        [only] => Some(only),
+        // One order is written throughout: `Loss::FieldOrder`.
+        _ => opening.or(Some("tff")),
     })
 }
 
@@ -210,14 +307,17 @@ pub fn keep_args(args: &mut Vec<String>, fields: Fields) {
     args.splice(at..at, add.into_iter().map(String::from));
 }
 
-/// Makes odd sides even, as 4:2:0 needs, ahead of any upload to the card.
+/// Makes odd sides even where the colour sampling needs it, ahead of any upload
+/// to the card.
 pub fn pad_even(args: &mut Vec<String>) {
-    let pad = "pad=ceil(iw/2)*2:ceil(ih/2)*2";
-    // 4:4:4 and RGB take any size.
     let after = |flag: &str| args.iter().position(|a| a == flag).map(|i| i + 1);
-    if after("-pix_fmt").is_some_and(|i| args.get(i).is_some_and(|p| full_colour(p))) {
-        return;
-    }
+    let written = after("-pix_fmt").and_then(|i| args.get(i));
+    let pad = match written.map(|p| chroma(p)) {
+        // 4:4:4 and RGB take any size.
+        Some((1, 1)) => return,
+        Some((_, 1)) => "pad=ceil(iw/2)*2:ih",
+        _ => "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    };
     match args.iter().position(|a| a == "-vf") {
         Some(i) => args[i + 1] = format!("{pad},{}", args[i + 1]),
         None => {
@@ -318,12 +418,31 @@ pub async fn questions(
             continue;
         }
         let codec = codec_of(&resolved);
-        if codec != "H.264" && matches!(fields(path).await, Ok(Some(_))) {
-            found.interlaced_files += 1;
-            codecs.insert(codec);
+        if codec != "H.264" {
+            // Where the original stays, the opening frames are enough to ask on.
+            let interlaced =
+                if settings.interlaced == "ask" && crate::losses::originals_at_stake(settings) {
+                    let step = format!("Reading {}", item.file_name);
+                    fields_throughout(
+                        path,
+                        settings.threads,
+                        settings.low_priority,
+                        probe.duration_secs,
+                        &step,
+                        control,
+                        sink,
+                    )
+                    .await
+                } else {
+                    fields(path).await
+                };
+            if matches!(interlaced, Ok(Some(_))) {
+                found.interlaced_files += 1;
+                codecs.insert(codec);
+            }
         }
         // No AV1 processor encoder here keeps full colour, so there is no choice.
-        if full_colour(&probe.pix_fmt)
+        if more_colour_than_420(&probe.pix_fmt)
             && !resolved.encoder_name.starts_with("lib")
             && codec != "AV1"
         {

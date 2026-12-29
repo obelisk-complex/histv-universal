@@ -303,7 +303,7 @@ async fn ten_bit_sdr_stays_ten_bit() {
     }
     converts(HEVC, REPLACE, &software(), "hevc,yuv420p10le").await;
     converts(H264, REPLACE, &software(), "h264,yuv420p10le").await;
-    converts(FFV1, REPLACE, &software(), "hevc,yuv420p10le").await;
+    converts(FFV1, REPLACE, &software(), "hevc,yuv422p10le").await;
 }
 
 #[tokio::test]
@@ -399,7 +399,7 @@ async fn vaapi_keeps_ten_bit() {
     converts(HEVC, REPLACE, &encoders, "hevc,yuv420p10le").await;
     // H.264 hardware encoders write 8-bit only.
     converts(H264, REPLACE, &encoders, "h264,yuv420p10le").await;
-    converts(FFV1, REPLACE, &encoders, "hevc,yuv420p10le").await;
+    converts(FFV1, REPLACE, &encoders, "hevc,yuv422p10le").await;
     let tonemapped = Options {
         preserve_hdr: false,
         ..REPLACE

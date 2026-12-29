@@ -35,6 +35,7 @@ pub enum Loss {
     Resampled,
     BitDepth,
     SubtitleLines,
+    FieldOrder,
 }
 
 impl Loss {
@@ -74,6 +75,7 @@ impl Loss {
             }
             Loss::BitDepth => "Smooth colour gradients may show bands",
             Loss::SubtitleLines => "Some subtitle lines disappear early or do not show",
+            Loss::FieldOrder => "Where the field order changes, movement judders",
         }
     }
 }
@@ -152,7 +154,20 @@ pub async fn predict(
     let encodes = !crate::encoder::copies_video(&item.full_path, probe, family, settings);
 
     // The answers about interlaced and full colour files change the encoder.
-    let interlaced = encodes && matches!(crate::fidelity::fields(path).await, Ok(Some(_)));
+    let interlaced = encodes
+        && matches!(
+            crate::fidelity::fields_throughout(
+                path,
+                settings.threads,
+                settings.low_priority,
+                probe.duration_secs,
+                step,
+                control,
+                sink,
+            )
+            .await,
+            Ok(Some(_))
+        );
     if interlaced && resolved.codec_family != "h264" && settings.interlaced != "keep-codec" {
         if settings.interlaced == "skip" {
             return found;
@@ -161,12 +176,30 @@ pub async fn predict(
         resolved.encoder_name = crate::encoder::software_fallback("h264").into();
     }
     if settings.full_colour == "preserve"
-        && crate::fidelity::full_colour(&probe.pix_fmt)
+        && crate::fidelity::more_colour_than_420(&probe.pix_fmt)
         && resolved.codec_family != "av1"
     {
         resolved.encoder_name = crate::encoder::software_fallback(&resolved.codec_family).into();
     }
     let codec = resolved.codec_family.as_str();
+
+    // The encode writes one field order throughout. A codec that drops the
+    // interlacing altogether has been chosen over that.
+    if interlaced && (codec == "h264" || settings.interlaced != "keep-codec") {
+        let orders = crate::completeness::field_orders(
+            path,
+            settings.threads,
+            settings.low_priority,
+            probe.duration_secs,
+            step,
+            control,
+            sink,
+        )
+        .await;
+        if orders.is_ok_and(|o| o.len() > 1) {
+            found.insert(Loss::FieldOrder);
+        }
+    }
 
     if tonemaps && !dovi_pipeline {
         found.insert(Loss::Hdr);
@@ -193,7 +226,7 @@ pub async fn predict(
 
     if probe.is_hdr && !tonemaps && encodes {
         let (mut encoder, pix_fmt) =
-            crate::encoder::hdr_encode_as(probe, &resolved, interlaced, &settings.full_colour);
+            crate::encoder::hdr_encode_as(probe, &resolved, &settings.full_colour);
         // The Dolby Vision pipeline writes HEVC.
         if dovi_pipeline && codec != "hevc" {
             encoder = "libx265".into();
@@ -215,8 +248,11 @@ pub async fn predict(
     foresee_sound(probe, &resolved.audio_strategy, ext, &streams, &mut found);
     foresee_dovi(path, probe, ext, &streams, &mut found).await;
     let audio = audio_plan(probe, &resolved.audio_strategy, ext, &streams);
-    if mp4 && !compat {
-        subtitle_lines(path, &streams, control, &mut found).await;
+    if mp4 {
+        if !compat {
+            subtitle_lines(path, &streams, control, &mut found).await;
+        }
+        subtitle_styles(path, &streams, control, &mut found).await;
     }
     let scan = crate::completeness::Foresee {
         path,
@@ -275,7 +311,7 @@ pub async fn predict(
     }
     // Compatibility mode writes 4:2:0, and no processor encoder here keeps
     // full colour in AV1.
-    if (compat || codec == "av1") && crate::fidelity::full_colour(&probe.pix_fmt) {
+    if (compat || codec == "av1") && crate::fidelity::more_colour_than_420(&probe.pix_fmt) {
         found.insert(Loss::Colour);
     }
     let see_through =
@@ -408,6 +444,26 @@ async fn subtitle_lines(
     let cut = crate::completeness::once(path, "overlap".into(), control, cut);
     if cut.await.unwrap_or(false) {
         found.insert(Loss::SubtitleLines);
+    }
+}
+
+/// MP4 timed text has no place for where a line goes, or what colour it is.
+async fn subtitle_styles(
+    path: &Path,
+    streams: &[serde_json::Value],
+    control: &dyn BatchControl,
+    found: &mut Losses,
+) {
+    let text: Vec<(usize, String)> = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "subtitle")
+        .map(|s| s["codec_name"].as_str().unwrap_or_default().to_string())
+        .enumerate()
+        .collect();
+    let styled = async { crate::subtitles::styled(path, &text, control).await };
+    let styled = crate::completeness::once(path, "styled".into(), control, styled);
+    if styled.await.unwrap_or(false) {
+        found.insert(Loss::SubtitleStyle);
     }
 }
 

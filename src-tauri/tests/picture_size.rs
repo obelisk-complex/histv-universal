@@ -121,6 +121,7 @@ async fn check(source: &Path, output: &Path) -> Result<(), String> {
         webp: None,
         compat: false,
         may_lose_colour: false,
+        may_lose_fields: false,
         duration_secs: 0.0,
     };
     verify(&check, &Control, &Sink::default()).await

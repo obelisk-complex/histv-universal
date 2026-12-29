@@ -1356,6 +1356,7 @@ fn an_output_without_the_hdr_brightness_limits_keeps_the_original() {
         webp: None,
         compat: false,
         may_lose_colour: false,
+        may_lose_fields: false,
         accepted: Default::default(),
         duration_secs: 6.0,
     };

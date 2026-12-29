@@ -159,13 +159,13 @@ function choiceDialogs(found, saved, replacing) {
   if (colour > 0 && saved.fullColour === 'ask') {
     dialogs.push({
       key: 'fullColour',
-      title: colour === 1 ? '1 file has full colour detail' : `${colour} files have full colour detail`,
+      title: colour === 1 ? '1 file has extra colour detail' : `${colour} files have extra colour detail`,
       body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
       options: [
         { value: 'preserve', label: 'Preserve colour (CPU)',
           why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
         { value: 'fast', label: 'Encode fast (GPU)',
-          why: 'Fast encoding, loses 75% of colour data.' },
+          why: 'Fast encoding, loses half to 75% of colour data.' },
       ],
     });
   }
