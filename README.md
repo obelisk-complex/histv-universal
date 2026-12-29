@@ -294,7 +294,7 @@ People with a pile of video files at different sizes and formats who want to shr
 
 ### Repository history
 
-This repository's history was rewritten on 28 December 2026 to correct commit authors: some commits carried the wrong name, including another GitHub user's. File contents are unchanged and commit IDs are new, so clone again if you have an older copy.
+This repository's history was rewritten on 28 December 2026 to correct commit authors: some commits carried the wrong name, including another GitHub user's. The code is unchanged and commit IDs are new, so clone again if you have an older copy.
 
 ### Licence
 
