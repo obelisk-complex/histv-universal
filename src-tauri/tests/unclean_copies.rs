@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use histv_lib::copy_faults::{of, to_ask, CopyFault};
+use histv_lib::copy_faults::{of, to_ask, to_start, CopyFault};
 use histv_lib::encoder::BatchRequest;
 use histv_lib::events::EventSink;
 use histv_lib::queue::{add_paths_to_queue, QueueItem};
@@ -637,6 +637,39 @@ fn a_staged_file_that_delete_source_keeps_is_not_asked_about() {
     assert_eq!(asked("folder", false), 1);
     assert_eq!(asked("folder", true), 0);
     assert_eq!(asked("replace", true), 1);
+}
+
+/// Added during a batch, a file with a fault waits to be asked about.
+#[test]
+fn a_file_nobody_was_asked_about_waits_and_the_others_start() {
+    let Some((_home, dir)) = case() else { return };
+    let faulty = reordered(dir.path(), "avi");
+    let clean = film(dir.path(), "clean.mp4", &["-c:v", "libx264", "-bf", "0"]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut queue = Vec::new();
+    for src in [&faulty, &clean] {
+        add_paths_to_queue(&mut queue, &[src.to_string_lossy().into_owned()]);
+    }
+    for item in &mut queue {
+        item.probe = rt
+            .block_on(histv_lib::probe::probe_file(&item.full_path, &Quiet))
+            .unwrap();
+    }
+    let starts = |mode: &str, choice: &str| {
+        let request = serde_json::json!({
+            "outputFolder": dir.path(), "outputMode": mode, "compatibilityMode": true,
+            "targetBitrate": 100.0, "uncleanCopies": choice,
+        });
+        let settings: BatchRequest = serde_json::from_value(request).unwrap();
+        let settings = settings.into_batch_settings();
+        rt.block_on(to_start(&queue, &settings, |_| false))
+    };
+    assert_eq!(starts("replace", "ask"), [1]);
+    for choice in ["keep", "copy", "transcode", "unchecked"] {
+        assert_eq!(starts("replace", choice), [0, 1], "{choice}");
+    }
+    // Nothing is removed, so there is nothing to ask.
+    assert_eq!(starts("folder", "ask"), [0, 1]);
 }
 
 /// "ask" reaches the encoder from the window for a file nobody was asked about,

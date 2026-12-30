@@ -2468,8 +2468,10 @@
       return saved && saved !== 'ask' ? saved : uncleanAnswer || 'ask';
     }
 
-    // False when the dialog was closed without a choice.
-    async function settleUncleanCopies() {
+    // False when the dialog was closed without a choice. `continuing` asks only
+    // once nothing but files with a fault is waiting; until then the others
+    // start, and the backend holds those back.
+    async function settleUncleanCopies(continuing) {
       const removes = getOutputMode() === 'replace' || chkDeleteSource.checked;
       if (!removes || uncleanChoice() !== 'ask') return true;
       let files;
@@ -2482,6 +2484,8 @@
         return true;
       }
       if (!files || files.length === 0) return true;
+      const pending = queueData.filter(i => (i.status || '').toLowerCase() === 'pending');
+      if (continuing && files.length < pending.length) return true;
       const answer = await showUncleanDialog(files);
       if (!answer) return false;
       uncleanAnswer = answer.choice;
@@ -2507,6 +2511,7 @@
     function setStartPending(pending) {
       if (pending) startHadFocus = document.activeElement === btnStart;
       startPending = pending;
+      if (!pending) releaseHeld();
       updateBatchButtons();
       if (!pending) returnFocus(btnStart);
     }
@@ -2523,12 +2528,31 @@
     }
 
     // ── Start batch (§10.1) ──
+    // What follows a finished batch, held while files added during it may still
+    // be started. A batch that starts sends its own post-batch action.
+    let held = null;
+    let continuingBatch = false;
+
+    function afterBatch(kind, run) {
+      if (held) held.push({ kind, run });
+      else run();
+    }
+
+    function releaseHeld(started = false) {
+      const waiting = held || [];
+      held = null;
+      for (const { kind, run } of waiting) {
+        if (!started || kind === 'toast') run();
+      }
+    }
+
     // Only one start attempt runs at a time.
     // `continuing` carries on a batch with files added while it ran: no
     // pre-flight, and Replace mode relies on what was agreed, as nobody may be
     // at the screen to ask.
     async function startBatch(skipDeleteConfirm = false, continuing = false) {
       if (startPending || batchRunning) return;
+      continuingBatch = continuing;
       setStartPending(true);
       let handedOn = false;
       try {
@@ -2586,13 +2610,9 @@
         }
       }
 
-      // Files added while a batch ran start without a question: the others are
-      // not held up, and the backend keeps the originals nobody was asked about.
-      if (continuing) {
-        if (uncleanAnswer === 'unchecked') uncleanAnswer = null;
-      } else if (!await settleUncleanCopies()) {
-        return false;
-      }
+      // A look-up that failed for an earlier batch says nothing about this one.
+      if (uncleanAnswer === 'unchecked') uncleanAnswer = null;
+      if (!await settleUncleanCopies(continuing)) return false;
 
       // Check for unknown/empty codecs in pending items
       const knownCodecs = ['h264', 'hevc', 'h265', 'av1', 'mpeg2video', 'mpeg4', 'vc1',
@@ -2625,6 +2645,7 @@
     async function doStartBatch() {
       try {
         const settings = batchSettings();
+        settings.holdUnanswered = continuingBatch;
         // The box can be ticked while the pre-flight check is still running.
         settings.deleteSource = settings.deleteSource && deleteSourceConfirmed;
         // Replace source can be picked while the pre-flight check is running.
@@ -3249,6 +3270,7 @@
       listen('batch-started', () => {
         batchRunning = true;
         startPending = false;
+        releaseHeld(true);
         btnPause.textContent = 'Pause';
         setStatus('Encoding...');
         announceStatus('Encoding started');
@@ -3342,6 +3364,8 @@
       // batch-finished fires. Re-fetch to pick up the authoritative state,
       // then auto-continue if new files were added during the batch.
       listen('queue-sync-complete', async () => {
+        // The notification and the post-batch action arrive right behind this.
+        held = batchWasCancelled ? null : [];
         await fetchQueue();
         renderQueue();
 
@@ -3352,7 +3376,11 @@
           const hasPending = queueData.some(i => (i.status || '').toLowerCase() === 'pending');
           if (hasPending) {
             startBatch(deleteSourceConfirmed, true);
+          } else {
+            releaseHeld();
           }
+        } else {
+          releaseHeld();
         }
         batchWasCancelled = false;
       });
@@ -3379,7 +3407,7 @@
       });
 
       // Toast notification (§7.7)
-      listen('toast', async (event) => {
+      listen('toast', (event) => afterBatch('toast', async () => {
         try {
           // Tauri v2 notification plugin
           const permitted = await invoke('plugin:notification|is_permission_granted');
@@ -3393,12 +3421,12 @@
         } catch (e) {
           console.warn('Notification error:', e);
         }
-      });
+      }));
 
       // Post-batch action (§7.6)
       listen('post-batch', (event) => {
         const { action, countdown } = event.payload;
-        startCountdown(action, countdown);
+        afterBatch('post-batch', () => startCountdown(action, countdown));
       });
 
       // Log lines sent before this listener is in place are lost.

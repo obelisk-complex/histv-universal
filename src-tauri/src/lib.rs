@@ -532,6 +532,13 @@ mod gui_commands {
         Ok(warnings)
     }
 
+    /// Whether an item is staged, as the batch's wave plan decides it.
+    fn staged(settings: &encoder::BatchSettings) -> impl FnMut(&queue::QueueItem) -> bool {
+        let force_local = settings.force_local;
+        let mut mounts = remote::MountCache::new();
+        move |item| !force_local && mounts.is_remote(std::path::Path::new(&item.full_path))
+    }
+
     /// The pending files whose copy is known to come out wrong, when the
     /// settings would then remove the original.
     #[tauri::command]
@@ -541,12 +548,7 @@ mod gui_commands {
     ) -> Result<Vec<UncleanCopy>, String> {
         let settings = settings.into_batch_settings();
         let items = state.queue.read().await.clone();
-        // Whether an item is staged, as the batch's wave plan decides it.
-        let mut mounts = remote::MountCache::new();
-        let staged = |item: &queue::QueueItem| {
-            !settings.force_local && mounts.is_remote(std::path::Path::new(&item.full_path))
-        };
-        let found = copy_faults::to_ask(&items, &settings, staged)
+        let found = copy_faults::to_ask(&items, &settings, staged(&settings))
             .await
             .into_iter()
             .map(|(item, fault)| UncleanCopy {
@@ -578,6 +580,7 @@ mod gui_commands {
         let post_action = settings.post_action.clone();
         let post_countdown = settings.post_countdown;
         let overwrite = settings.overwrite;
+        let hold_unanswered = settings.hold_unanswered;
 
         // Convert the validated request into BatchSettings (applies clamping)
         let mut batch_settings = settings.into_batch_settings();
@@ -609,18 +612,23 @@ mod gui_commands {
         // vec of just the pending items plus an index map so the encoder
         // works with local indices 0..N while the sink translates them
         // back to original queue positions for the frontend.
-        let (mut pending_items, index_map): (Vec<queue::QueueItem>, Vec<usize>) = {
-            let q = state_arc.queue.read().await;
-            let mut items = Vec::new();
-            let mut map = Vec::new();
-            for (i, item) in q.iter().enumerate() {
-                if item.status == queue::QueueItemStatus::Pending {
-                    items.push(item.clone());
-                    map.push(i); // map[local_idx] == original_queue_idx
-                }
+        let queued = state_arc.queue.read().await.clone();
+        let mut index_map: Vec<usize> = (0..queued.len())
+            .filter(|&i| queued[i].status == queue::QueueItemStatus::Pending)
+            .collect();
+        if hold_unanswered {
+            let starting = copy_faults::to_start(&queued, &batch_settings, staged(&batch_settings));
+            let starting = starting.await;
+            for &i in index_map.iter().filter(|i| !starting.contains(i)) {
+                sink.log(&format!(
+                    "[batch] {}: waits for a choice, as it does not copy cleanly",
+                    queued[i].file_name
+                ));
             }
-            (items, map)
-        };
+            index_map = starting;
+        }
+        let mut pending_items: Vec<queue::QueueItem> =
+            index_map.iter().map(|&i| queued[i].clone()).collect();
 
         if pending_items.is_empty() {
             let mut b = state_arc.batch.lock().await;

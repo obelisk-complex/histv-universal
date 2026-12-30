@@ -410,3 +410,24 @@ pub async fn to_ask<'a>(
     }
     found
 }
+
+/// The places in `items` of the pending files to start while nobody can be
+/// asked: one that `to_ask` would list waits.
+pub async fn to_start(
+    items: &[QueueItem],
+    settings: &BatchSettings,
+    staged: impl FnMut(&QueueItem) -> bool,
+) -> Vec<usize> {
+    let waiting = if settings.choice == CopyChoice::NoAnswer && settings.removes_originals() {
+        to_ask(items, settings, staged).await
+    } else {
+        Vec::new()
+    };
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.status == QueueItemStatus::Pending)
+        .filter(|(_, item)| !waiting.iter().any(|(w, _)| std::ptr::eq(*w, *item)))
+        .map(|(at, _)| at)
+        .collect()
+}
