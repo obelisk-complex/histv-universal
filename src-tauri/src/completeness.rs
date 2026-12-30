@@ -12,6 +12,7 @@
 //! - each forced subtitle track is forced in the output (`subtitles::keep_forced`);
 //! - each video and audio track of the output is as long as the source's;
 //! - each picture runs as long as the source's, with the same longest gap;
+//! - where the source's clock jumps, it has as many pictures;
 //! - each text subtitle line is shown;
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
@@ -175,7 +176,8 @@ pub async fn verify(
             .map_or(0.0, |s| output.length(s));
         reaches("output video", length, webp.duration_secs)?;
         runs_no_longer(&output, webp.duration_secs)?;
-        return output_decodes(check, control, sink).await;
+        output_decodes(check, control, sink).await?;
+        return Ok(());
     }
 
     let meter = Meter::new(check, sink, "Reading the original");
@@ -199,7 +201,7 @@ pub async fn verify(
     // Ahead of the decode, which fails on a track ffmpeg cannot read and would
     // not say which was lost.
     holds(&output, "audio", source.sound().count())?;
-    decode(check, &source, &output, control, sink).await?;
+    let had_pictures = decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.encoded_video, check.encoded_audio)?;
     let all = crate::late_tracks::all_tracks(check.source, control).await;
     if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
@@ -228,7 +230,12 @@ pub async fn verify(
     same_sample_rates(check, &source, &output, control, sink).await?;
     // After the checks that name what else is wrong with such a picture.
     same_timings(&source, &output, check.encoded_video, check.encoded_audio)?;
-    output_decodes(check, control, sink).await?;
+    let has_pictures = output_decodes(check, control, sink).await?;
+    let jumps = source
+        .kind("video")
+        .next()
+        .map_or(0, |s| timing(&s.timed, source.clock_can_jump()).jumps);
+    same_picture_count(jumps, had_pictures, has_pictures)?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -1090,12 +1097,12 @@ async fn same_sample_rates(
 
 /// `Err` when the output's picture or sound does not decode. A file can hold
 /// every packet and still be unreadable, as copied AAC is after its channel
-/// layout changes.
+/// layout changes. Returns how many pictures it decodes to.
 async fn output_decodes(
     check: &Check<'_>,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let mut meter = Meter::new(check, sink, "Decoding the new file");
     let mut cmd = crate::ffmpeg::ffmpeg_command();
     cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
@@ -1106,7 +1113,11 @@ async fn output_decodes(
         .arg(check.output)
         .args(["-map", "0:V", "-map", "0:a?", "-f", "null", "-"]);
     below_normal(&mut cmd, check.low_priority);
-    let each = |line: &str| meter.progress(line);
+    let mut pictures = 0;
+    let each = |line: &str| {
+        pictures = count(line).unwrap_or(pictures);
+        meter.progress(line);
+    };
     let (status, error) = watch(
         cmd,
         Stdio::null(),
@@ -1119,7 +1130,7 @@ async fn output_decodes(
     match error {
         Some(error) => Err(format!("the new file does not decode: {error}")),
         None if !status.success() => Err(format!("the check could not run: {status}")),
-        None => Ok(()),
+        None => Ok(pictures),
     }
 }
 
@@ -1284,6 +1295,26 @@ fn compare(
 /// ffmpeg judges it.
 const JUMP_BACK_SECS: f64 = 0.1;
 const JUMP_AHEAD_SECS: f64 = 10.0;
+
+/// Pictures each jump of the clock may cost: a constant frame rate drops one
+/// that lands on another's time.
+const PICTURES_PER_JUMP: u64 = 2;
+
+/// The picture count on a line of ffmpeg's `-progress` output.
+fn count(line: &str) -> Option<u64> {
+    line.strip_prefix("frame=")?.trim().parse().ok()
+}
+
+/// `Err` when a source whose clock jumps decodes to more pictures than its
+/// output does. Its length and gaps are judged too loosely to show them lost.
+fn same_picture_count(jumps: usize, had: u64, has: u64) -> Result<(), String> {
+    if jumps > 0 && has + jumps as u64 * PICTURES_PER_JUMP < had {
+        return Err(format!(
+            "the new file has {has} pictures and the original {had}"
+        ));
+    }
+    Ok(())
+}
 
 /// Seconds a picture may run longer or shorter than the source's.
 const SPAN_TOLERANCE_SECS: f64 = 0.5;
@@ -1476,7 +1507,7 @@ async fn decode(
     output: &Scan,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let mut cmd = crate::ffmpeg::ffmpeg_command();
     cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
     if check.threads > 0 {
@@ -1494,13 +1525,15 @@ async fn decode(
     cmd.args(["-f", "null", "-"]);
     below_normal(&mut cmd, check.low_priority);
     let mut meter = Meter::new(check, sink, "Checking the original");
+    let mut pictures = 0;
     let error = run(cmd, check.low_priority, control, |line| {
+        pictures = count(line).unwrap_or(pictures);
         meter.progress(line)
     })
     .await?;
     match error {
         Some(error) => Err(format!("read errors in the original: {error}")),
-        None => Ok(()),
+        None => Ok(pictures),
     }
 }
 

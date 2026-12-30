@@ -175,7 +175,7 @@ async fn has_b_pictures(path: &Path) -> Result<bool, String> {
     Ok(frames.is_some_and(|f| f.iter().any(|f| f["pict_type"] == "B")))
 }
 
-async fn probe(path: &Path, how: &[&str]) -> Result<serde_json::Value, String> {
+pub(crate) async fn probe(path: &Path, how: &[&str]) -> Result<serde_json::Value, String> {
     let unread = |e: String| format!("ffprobe could not read it ({e})");
     let mut probe = crate::ffmpeg::ffprobe_command();
     probe

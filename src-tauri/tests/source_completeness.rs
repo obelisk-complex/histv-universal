@@ -2588,8 +2588,14 @@ fn rate_change(path: &Path, rates: [&str; 2]) {
 
 /// The same, with the sound `late` seconds behind the picture.
 fn rate_change_late(path: &Path, rates: [&str; 2], late: &str) {
+    // From ten seconds, so that sound ahead of the picture moves neither part.
+    rate_parts(path, &[(rates[0], "10"), (rates[1], "14")], late);
+}
+
+/// Four seconds for each sample rate and the second its clock starts at.
+fn rate_parts(path: &Path, parts: &[(&str, &str)], late: &str) {
     let mut whole = Vec::new();
-    for (rate, offset) in rates.iter().zip(["0", "4"]) {
+    for (rate, offset) in parts {
         let part = path.with_file_name("part.ts");
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -2606,6 +2612,79 @@ fn rate_change_late(path: &Path, rates: [&str; 2], late: &str) {
         std::fs::remove_file(part).unwrap();
     }
     std::fs::write(path, whole).unwrap();
+}
+
+/// A recording whose clock steps back, restarts or wraps cannot have its sound
+/// read apart: ffmpeg then no longer closes the jump, and pictures go missing.
+#[test]
+fn a_change_of_sample_rate_with_a_clock_that_jumps_loses_no_picture() {
+    if !setup() {
+        return;
+    }
+    let back: &[(&str, &str)] = &[("48000", "0"), ("44100", "3"), ("48000", "6")];
+    let restart: &[(&str, &str)] = &[("48000", "1000"), ("44100", "10")];
+    // The clock wraps after 95443.7 seconds.
+    let wrap: &[(&str, &str)] = &[("48000", "95438"), ("44100", "95442")];
+    for (name, parts) in [("back", back), ("restart", restart), ("wrap", wrap)] {
+        for (ext, threshold) in [("mkv", ENCODE), ("mp4", COPY)] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("r.ts");
+            rate_parts(&src, parts, "0");
+            let before = std::fs::read(&src).unwrap();
+            let mut s = settings("replace", dir.path(), threshold);
+            s.output_container = ext.to_string();
+            let (item, log) = run(&src, &s, false);
+            let case = format!("{name} {ext}\n{log}");
+            assert!(!log.contains("+noparse"), "{case}");
+            let out = src.with_extension(ext);
+            let replaced = !src.exists();
+            // A wrap is a single clock, and converted as it was.
+            assert!(replaced || name != "wrap", "{case}");
+            if replaced {
+                assert_eq!(picture_times(&out).len(), 100 * parts.len(), "{case}");
+            } else {
+                assert!(std::fs::read(&src).unwrap() == before, "{item:?} {case}");
+            }
+        }
+    }
+}
+
+/// Where the clock jumps, the length of the picture is judged loosely, so the
+/// pictures are counted.
+#[test]
+fn pictures_lost_where_the_clock_jumps_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.ts");
+    rate_parts(&src, &[("48000", "0"), ("48000", "3")], "0");
+    for ext in ["mkv", "mp4"] {
+        let whole = dir.path().join("whole").with_extension(ext);
+        let args = ["-c:v", "libx264", "-bf", "0", "-c:a", "aac"];
+        converted(&src, &args, &whole);
+        assert_eq!(checked(&src, &whole), Ok(()), "{ext}");
+        let short = dir.path().join("short").with_extension(ext);
+        let args = [
+            "-vf",
+            "select='not(between(n,40,54))'",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-c:a",
+            "aac",
+            // Or a constant rate fills the hole with repeats.
+            "-vsync",
+            "vfr",
+        ];
+        converted(&src, &args, &short);
+        let refused = checked(&src, &short);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("pictures")),
+            "{ext}: {refused:?}"
+        );
+    }
 }
 
 /// ffmpeg times AAC by one sample rate, and moves the picture to fit.

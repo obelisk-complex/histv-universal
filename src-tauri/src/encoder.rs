@@ -2298,7 +2298,8 @@ async fn handle_post_encode(
             remux_args.push(output_str.into());
             keep_picture_times(&mut remux_args, item_full_path).await;
             let sound = &queue[idx].probe.audio_streams;
-            read_rate_changing_sound_apart(&mut remux_args, item_full_path, sound).await;
+            read_rate_changing_sound_apart(&mut remux_args, item_full_path, sound, batch_control)
+                .await;
             if ext == "mp4" {
                 if let Ok(pictures) = crate::subtitles::picture_tracks(
                     std::path::Path::new(item_full_path),
@@ -3984,7 +3985,8 @@ async fn encode_single_file(
         }
         keep_picture_times(&mut ffmpeg_args, &item_full_path).await;
         let sound = &queue[idx].probe.audio_streams;
-        read_rate_changing_sound_apart(&mut ffmpeg_args, &item_full_path, sound).await;
+        read_rate_changing_sound_apart(&mut ffmpeg_args, &item_full_path, sound, batch_control)
+            .await;
         if vaapi_hevc && ext == "mp4" {
             let tag = vaapi_hevc_tag(ffmpeg_major().await);
             if let Some(hvc1) = ffmpeg_args.iter_mut().find(|a| *a == "hvc1") {
@@ -4272,7 +4274,8 @@ async fn encode_single_file(
                     crate::fidelity::pad_even(&mut sw_args);
                 }
                 let sound = &queue[idx].probe.audio_streams;
-                read_rate_changing_sound_apart(&mut sw_args, &item_full_path, sound).await;
+                read_rate_changing_sound_apart(&mut sw_args, &item_full_path, sound, batch_control)
+                    .await;
                 crate::fidelity::keep_args(&mut sw_args, fields);
                 convert_rgb(&mut sw_args, &queue[idx].probe);
                 if drops_dovi {
@@ -5636,11 +5639,14 @@ pub(crate) fn marked_packed(path: &std::path::Path) -> bool {
 /// ffmpeg times every AAC frame of a transport stream by one sample rate, takes
 /// the steps back that follows for jumps of the clock, and moves the picture to
 /// close them. A track that changes rate is read a second time without the
-/// parser that does this, both inputs on the source's own clock.
+/// parser that does this, both inputs on the source's own clock. That also
+/// stops ffmpeg closing up a clock that jumps, so only a source whose clock
+/// runs on throughout is read so. Any other is left to the check.
 async fn read_rate_changing_sound_apart(
     args: &mut Vec<String>,
     source: &str,
     sound: &[crate::queue::AudioStreamInfo],
+    control: &dyn BatchControl,
 ) {
     let path = std::path::Path::new(source);
     let maps: Vec<String> = sound
@@ -5651,13 +5657,51 @@ async fn read_rate_changing_sound_apart(
     if maps.is_empty() || !is_transport_stream(path) {
         return;
     }
-    let how = ["-show_entries", "format=start_time"];
-    let found = crate::probe::picture_json(path, &how).await.ok();
-    let start = found.and_then(|f| f["format"]["start_time"].as_str()?.parse::<f64>().ok());
-    // Without it the check after the encode keeps the original.
-    if let Some(start) = start {
+    let how = ["-show_entries", "format=start_time:stream=codec_type,id"];
+    // Without this the check after the encode keeps the original.
+    let Ok(found) = crate::copy_faults::probe(path, &how).await else {
+        return;
+    };
+    let start = found["format"]["start_time"].as_str();
+    let Some(start) = start.and_then(|s| s.parse::<f64>().ok()) else {
+        return;
+    };
+    let tracks = transport_tracks(&found["streams"], &maps);
+    let read = async { Ok(crate::transport::reads_apart(path, &tracks, control).await) };
+    let what = format!("read apart {maps:?}");
+    let apart = crate::completeness::once(path, what, control, read).await;
+    if apart == Ok(true) {
         read_apart(args, source, &maps, start);
     }
+}
+
+/// The picture and sound tracks of ffprobe's list of streams, by PID. `maps`
+/// names the sound tracks that are to be read without a parser.
+fn transport_tracks(
+    streams: &serde_json::Value,
+    maps: &[String],
+) -> Vec<(u16, crate::transport::Track)> {
+    use crate::transport::Track;
+    let mut sounds = 0;
+    let streams = streams.as_array().into_iter().flatten();
+    streams
+        .filter_map(|s| {
+            let track = match s["codec_type"].as_str()? {
+                "video" => Track::Picture,
+                "audio" => {
+                    sounds += 1;
+                    if maps.contains(&format!("0:a:{}", sounds - 1)) {
+                        Track::Framed
+                    } else {
+                        Track::Sound
+                    }
+                }
+                _ => return None,
+            };
+            let id = s["id"].as_str()?.strip_prefix("0x")?;
+            Some((u16::from_str_radix(id, 16).ok()?, track))
+        })
+        .collect()
 }
 
 fn is_transport_stream(path: &std::path::Path) -> bool {
