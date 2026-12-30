@@ -80,10 +80,7 @@ pub async fn of(path: &Path, ext: &str) -> Result<Option<CopyFault>, String> {
     let how = [
         "-show_entries",
         "format=format_name:stream=index,codec_type,codec_name,has_b_frames\
-         :stream_disposition=attached_pic:packet=stream_index,pts_time,flags",
-        // As far as the first shown picture of a long hidden start.
-        "-read_intervals",
-        "%+#4000",
+         :stream_disposition=attached_pic",
     ];
     let found = probe(path, &how).await?;
     let format = found["format"]["format_name"].as_str().unwrap_or_default();
@@ -107,7 +104,16 @@ pub async fn of(path: &Path, ext: &str) -> Result<Option<CopyFault>, String> {
     if ext != "mkv" || !format.contains("mov") {
         return Ok(None);
     }
-    let packets = found["packets"].as_array().cloned().unwrap_or_default();
+    // Read only now: most files cannot have either fault.
+    let how = [
+        "-show_entries",
+        "packet=stream_index,pts_time,flags",
+        // As far as the first shown picture of a long hidden start.
+        "-read_intervals",
+        "%+#4000",
+    ];
+    let packets = probe(path, &how).await?;
+    let packets = packets["packets"].as_array().cloned().unwrap_or_default();
     let mut longest: f64 = 0.0;
     let mut sound = Vec::new();
     let mut sounds = 0;

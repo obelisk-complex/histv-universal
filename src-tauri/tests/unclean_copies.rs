@@ -479,6 +479,52 @@ fn a_kept_original_with_the_outputs_name_is_not_written_over() {
     assert!(log.contains("Original kept: you chose"), "{log}");
 }
 
+/// An ffprobe that cannot read packets: only a file that could have a fault is
+/// looked at that far.
+#[test]
+fn a_file_that_cannot_be_looked_at_keeps_its_original() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some((home, dir)) = case() else { return };
+    let src = trimmed(dir.path(), 25);
+    let before = std::fs::read(&src).unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let real = |name| {
+        let mut found = std::env::split_paths(&path).map(|d| d.join(name));
+        found.find(|p| p.is_file()).unwrap()
+    };
+    let bin = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cli = bin.path().join("histv-cli");
+    std::fs::hard_link(env!("CARGO_BIN_EXE_histv-cli"), &cli).unwrap();
+    std::os::unix::fs::symlink(real("ffmpeg"), bin.path().join("ffmpeg")).unwrap();
+    let stub = bin.path().join("ffprobe");
+    let body = format!(
+        "#!/bin/sh\ncase \"$*\" in *packet=stream_index,pts_time,flags*) exit 1 ;; esac\n\
+         exec \"{}\" \"$@\"\n",
+        real("ffprobe").display()
+    );
+    std::fs::write(&stub, body).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(cli)
+        .args([
+            "--output-mode",
+            "replace",
+            "--container",
+            "mkv",
+            "-b",
+            "100",
+        ])
+        .args(["--save-log", "false", "--unclean-copies", "copy"])
+        .arg(&src)
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    assert!(log.contains("Could not be checked"), "{log}");
+    assert!(log.contains("Done: 0, Failed: 1"), "{log}");
+}
+
 /// With nothing to remove there is no choice to make.
 #[test]
 fn a_run_that_removes_nothing_says_nothing_of_it() {

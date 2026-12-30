@@ -1665,6 +1665,11 @@ impl BatchSettings {
         }
     }
 
+    /// This file could not be looked at for a fault.
+    fn unread(&self) -> bool {
+        matches!(self.fault, Some(CopyFault::Unread(_)))
+    }
+
     /// This file is encoded to avoid its fault.
     fn avoids_fault(&self) -> bool {
         self.fault.is_some() && self.choice == CopyChoice::Transcode
@@ -2748,7 +2753,8 @@ async fn handle_post_encode(
             queue[idx].status = QueueItemStatus::MetadataLost;
             sink.queue_item_updated(idx, "MetadataLost");
         }
-        true
+        // A file that could not be checked counts as failed.
+        !settings.unread()
     } else {
         sink.log("  ERROR: Output file not found after encode");
         write_log(log_writer, "  ERROR: Output file not found");
@@ -4987,7 +4993,10 @@ async fn run_encode_loop_impl(
                         QueueItemStatus::OriginalKept
                     }
                     Delivery::Delivered => {
-                        done_count += 1;
+                        match settings.unread() {
+                            true => fail_count += 1,
+                            false => done_count += 1,
+                        }
                         let sole_copy_name = destination.to_string_lossy().into_owned();
                         let kept =
                             kept_by_choice_message(&queue[idx].file_name, &settings, &destination);
