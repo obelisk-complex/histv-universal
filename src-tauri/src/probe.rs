@@ -197,7 +197,10 @@ const NO_HEADER_LABEL: [&str; 17] = [
 ];
 
 /// One ffprobe run over the first picture track of `path`, as JSON.
-async fn picture_json(path: &std::path::Path, how: &[&str]) -> Result<serde_json::Value, String> {
+pub(crate) async fn picture_json(
+    path: &std::path::Path,
+    how: &[&str],
+) -> Result<serde_json::Value, String> {
     let mut cmd = ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "V:0", "-of", "json"])
         .args(how)

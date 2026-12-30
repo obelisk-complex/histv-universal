@@ -2194,6 +2194,7 @@ async fn handle_post_encode(
             ));
             remux_args.extend(tag_args(item_full_path, ext).await);
             remux_args.push(output_str.into());
+            keep_picture_times(&mut remux_args, item_full_path).await;
             if ext == "mp4" {
                 if let Ok(pictures) = crate::subtitles::picture_tracks(
                     std::path::Path::new(item_full_path),
@@ -3837,6 +3838,7 @@ async fn encode_single_file(
         if !is_copy {
             label_pictures(&mut ffmpeg_args, &queue[idx].probe);
         }
+        keep_picture_times(&mut ffmpeg_args, &item_full_path).await;
         if vaapi_hevc && ext == "mp4" {
             let tag = vaapi_hevc_tag(ffmpeg_major().await);
             if let Some(hvc1) = ffmpeg_args.iter_mut().find(|a| *a == "hvc1") {
@@ -5424,6 +5426,49 @@ pub async fn probe_crf_viability(
     }
 }
 
+/// AVI and MPEG program streams give some pictures no display time, and a copy
+/// of those needs ffmpeg to work it out, seen on ffmpeg 4.4 to 8.1.
+///
+/// MPEG-1, MPEG-2 and MPEG-4 only: on 4.4 to 8.1 H.264 in AVI loses a
+/// picture's length of sync with it, and packed B-frames come out of order.
+async fn keep_picture_times(args: &mut Vec<String>, source: &str) {
+    if !args.windows(2).any(|w| w == ["-c:v", "copy"]) {
+        return;
+    }
+    let path = std::path::Path::new(source);
+    let how = ["-show_entries", "format=format_name:stream=codec_name"];
+    let Ok(found) = crate::probe::picture_json(path, &how).await else {
+        return;
+    };
+    let format = found["format"]["format_name"].as_str();
+    let container = matches!(format, Some("avi" | "mpeg"));
+    let codec = match found["streams"][0]["codec_name"].as_str() {
+        Some("mpeg1video" | "mpeg2video") => true,
+        Some("mpeg4") => !marked_packed(path),
+        _ => false,
+    };
+    let input = args.iter().position(|a| a == "-i");
+    if let Some(at) = input.filter(|_| container && codec) {
+        args.splice(at..at, ["-fflags".into(), "+genpts".into()]);
+    }
+}
+
+/// Whether the opening of `path` holds the mark DivX and Xvid leave on packed
+/// B-frames: "DivX", a version and build, then "p". A file that cannot be read
+/// counts as marked.
+fn marked_packed(path: &std::path::Path) -> bool {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(1 << 20).read_to_end(&mut head));
+    if read.is_err() {
+        return true;
+    }
+    head.windows(4).enumerate().any(|(at, w)| {
+        let mark = head[at..].iter().take_while(|b| b.is_ascii_alphanumeric());
+        w == b"DivX" && mark.last() == Some(&b'p')
+    })
+}
+
 /// The arguments that carry the tags of `source` into an output of `ext`, and
 /// for Matroska those that convert its timed text. A source whose tags cannot
 /// be read gets none, and the completeness check reads it again.
@@ -6496,6 +6541,20 @@ pub async fn stop_batch(task: tokio::task::JoinHandle<()>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_packed_mark_is_told_from_other_encoder_marks() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        for (mark, packed) in [
+            ("DivX503b1393p", true),
+            ("DivX503Build1393p", true),
+            ("DivX503b1393", false),
+            ("Lavc62.28.100", false),
+        ] {
+            std::fs::write(file.path(), format!("\0\0\x01\u{b2}{mark}\0\0")).unwrap();
+            assert_eq!(super::marked_packed(file.path()), packed, "{mark}");
+        }
+    }
+
     use super::*;
     use crate::queue::AudioStreamInfo;
     use crate::test_helpers::RecordingSink;

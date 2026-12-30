@@ -1104,3 +1104,97 @@ fn an_unlabelled_stretch_or_another_name_for_a_matrix_does_not_keep_the_original
         assert!(!src.exists(), "{first:?} {second:?}: {out}");
     }
 }
+
+/// An MPEG-4 AVI with B-frames, or an MPEG-2 program stream whose sound starts
+/// late: neither container gives every picture a display time.
+fn untimed(dir: &Path, ext: &str, video: &str) -> PathBuf {
+    let src = dir.join(format!("film.{ext}"));
+    let sound = if ext == "avi" { "0" } else { "0.7" };
+    #[rustfmt::skip]
+    ffmpeg(&[
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4",
+        "-itsoffset", sound, "-f", "lavfi", "-i", "sine=duration=4",
+        "-c:v", video, "-bf", if video == "libx264" { "0" } else { "2" },
+        "-c:a", "ac3",
+    ], &src);
+    src
+}
+
+/// Each picture's time as a player shows them, in order.
+fn picture_times(path: &Path, stream: &str) -> Vec<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream, "-show_entries"])
+        .args(["frame=best_effort_timestamp_time", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split(',').next()?.parse().ok())
+        .collect()
+}
+
+/// The first sound against the first picture, and each picture against the first.
+fn timing(path: &Path) -> (f64, Vec<f64>) {
+    let pictures = picture_times(path, "v:0");
+    let offset = picture_times(path, "a:0")[0] - pictures[0];
+    (offset, pictures.iter().map(|t| t - pictures[0]).collect())
+}
+
+#[test]
+fn a_copy_from_avi_or_a_program_stream_keeps_its_picture_times() {
+    for (ext, video) in [
+        ("avi", "mpeg4"),
+        ("vob", "mpeg2video"),
+        ("mpg", "mpeg1video"),
+    ] {
+        for container in ["mp4", "mkv"] {
+            let Some((home, dir)) = case() else { return };
+            let src = untimed(dir.path(), ext, video);
+            let (offset, _) = timing(&src);
+            let log = replace(home.path(), &src, &["-b", "100", "--container", container]);
+            assert!(!src.exists() && log.contains("-c:v copy"), "{log}");
+            let (has, pictures) = timing(&src.with_extension(container));
+            assert_eq!(pictures.len(), 100, "{log}");
+            let steps = pictures.windows(2).map(|w| w[1] - w[0]);
+            assert!(steps.clone().all(|s| (s - 0.04).abs() < 0.002), "{log}");
+            assert!((offset - has).abs() < 0.02, "{offset} {has}: {log}");
+        }
+    }
+}
+
+/// ffmpeg 4.4 to 8.1 do not time these right with the times worked out: H.264
+/// loses a picture's length of sync, and packed B-frames come out of order.
+#[test]
+fn a_copy_that_worked_out_times_would_spoil_is_left_as_it_was() {
+    let Some((home, dir)) = case() else { return };
+    let src = untimed(dir.path(), "avi", "libx264");
+    let (offset, _) = timing(&src);
+    let log = replace(home.path(), &src, &["-b", "100", "--container", "mp4"]);
+    assert!(!src.exists() && !log.contains("+genpts"), "{log}");
+    let (has, _) = timing(&src.with_extension("mp4"));
+    assert!((offset - has).abs() < 0.02, "{offset} {has}: {log}");
+
+    // Marked as holding packed B-frames.
+    let src = untimed(dir.path(), "avi", "mpeg4");
+    let mut file = std::fs::read(&src).unwrap();
+    let marks: Vec<usize> = (0..file.len() - 13)
+        .filter(|&i| file[i..].starts_with(b"Lavc") && file[i - 4..i] == [0, 0, 1, 0xB2])
+        .collect();
+    assert!(!marks.is_empty(), "no encoder mark in the pictures");
+    for at in marks {
+        // "Lavc58.134.100" on ffmpeg 4.4 is one byte longer than the mark.
+        let length = file[at..]
+            .iter()
+            .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'.')
+            .count();
+        file[at..at + length].fill(0);
+        file[at..at + 13].copy_from_slice(b"DivX503b1393p");
+    }
+    std::fs::write(&src, &file).unwrap();
+    let log = replace(home.path(), &src, &["-b", "100", "--container", "mkv"]);
+    assert!(
+        log.contains("-c:v copy") && !log.contains("+genpts"),
+        "{log}"
+    );
+}
