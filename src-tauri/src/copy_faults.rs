@@ -287,9 +287,13 @@ fn boxes<'a>(data: &'a [u8], kind: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
 fn read(data: &[u8], at: usize, width: usize) -> Option<i64> {
     let bytes = data.get(at..at + width)?;
     let value = bytes.iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
-    // Sign extended: an empty edit starts at -1.
+    Some(value as i64)
+}
+
+/// The same for a number that may be negative.
+fn read_signed(data: &[u8], at: usize, width: usize) -> Option<i64> {
     let spare = 64 - 8 * width as u32;
-    Some((value << spare) as i64 >> spare)
+    Some(read(data, at, width)? << spare >> spare)
 }
 
 fn may_hide(moov: &[u8]) -> Option<bool> {
@@ -326,7 +330,11 @@ fn may_hide(moov: &[u8]) -> Option<bool> {
         let mut edits = Vec::new();
         for n in 0..read(elst, 4, 4)? as usize {
             let at = 8 + n * (2 * width + 4);
-            let edit = (read(elst, at, width)?, read(elst, at + width, width)?);
+            // An empty edit starts at -1.
+            let edit = (
+                read(elst, at, width)?,
+                read_signed(elst, at + width, width)?,
+            );
             if edit.1 >= 0 {
                 edits.push(edit);
             }
@@ -438,4 +446,45 @@ pub async fn to_start(
         .filter(|(_, item)| !waiting.iter().any(|(w, _)| std::ptr::eq(*w, *item)))
         .map(|(at, _)| at)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_hide;
+
+    fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = (body.len() as u32 + 8).to_be_bytes();
+        [&size[..], &kind[..], body].concat()
+    }
+
+    fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    /// A header of one picture track, its single edit playing `plays`
+    /// thousandths of a second from the start of `length` millionths.
+    fn header(plays: u32, length: u32) -> Vec<u8> {
+        let mvhd = boxed(b"mvhd", &words(&[0, 0, 0, 1000, plays]));
+        let mdhd = boxed(b"mdhd", &words(&[0, 0, 0, 1_000_000, length]));
+        let hdlr = boxed(b"hdlr", &[&words(&[0, 0])[..], b"vide"].concat());
+        let elst = boxed(b"elst", &words(&[0, 1, plays, 0, 0x0001_0000]));
+        let mdia = boxed(b"mdia", &[mdhd, hdlr].concat());
+        let trak = boxed(b"trak", &[boxed(b"edts", &elst), mdia].concat());
+        [mvhd, trak].concat()
+    }
+
+    #[test]
+    fn a_cut_is_seen_past_2_to_the_31_ticks() {
+        for (plays, length) in [
+            (2_000_000, 2_100_000_000),
+            (2_199_000, 2_200_000_000),
+            (4_000_000, 4_100_000_000),
+        ] {
+            assert_eq!(may_hide(&header(plays, length)), Some(true), "{length}");
+        }
+        // Past 2^31 and played to the end.
+        assert_eq!(may_hide(&header(2_200_000, 2_200_000_000)), Some(false));
+        // An edit longer than 2^31 thousandths.
+        assert_eq!(may_hide(&header(3_000_000_000, 1000)), Some(false));
+    }
 }
