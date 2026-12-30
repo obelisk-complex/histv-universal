@@ -22,6 +22,7 @@ env:
 
 jobs:
   test:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-22.04
 
     steps:
@@ -169,6 +170,7 @@ jobs:
   # Scan the locked dependency tree for known RustSec advisories. Runs in
   # parallel with the test/check jobs so it doesn't add to the critical path.
   audit:
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -217,3 +219,49 @@ jobs:
       - name: Audit dependencies (fails on known vulnerabilities)
         working-directory: src-tauri
         run: cargo audit
+
+  # Temporary: finds what the macOS tests wait for. To be reverted.
+  macos-timing:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - name: Put ffmpeg on PATH
+        run: |
+          curl -fsSL --retry 3 -o ffmpeg.zip "https://github.com/${GITHUB_REPOSITORY}/releases/download/ffmpeg-n8.1.4-histv.1/histv-ffmpeg-macos-arm64.zip"
+          echo "dc3697ec16479edddb7220df20d2d5c2f01c996805c6921a4acf213c0c97d6a7  ffmpeg.zip" | shasum -a 256 -c -
+          unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
+          chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
+          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
+      - name: Build the tests
+        working-directory: src-tauri
+        run: cargo test --no-default-features --features cli,dovi,downloader --no-run
+      - name: Time each hardware encoder
+        timeout-minutes: 5
+        run: |
+          sysctl -n hw.ncpu hw.memsize
+          for round in 1 2 3; do for enc in hevc_videotoolbox h264_videotoolbox; do
+            s=$(date +%s)
+            perl -e 'alarm 25; exec @ARGV' ffmpeg -nostdin -v error -y -f lavfi -i color=black:s=1280x720:d=0.04:r=25 -frames:v 1 -pix_fmt nv12 -c:v $enc "$RUNNER_TEMP/t.mp4" && r=ok || r="exit $?"
+            echo "round $round $enc: $r, $(( $(date +%s) - s )) s"
+          done; done
+      - name: Run the slow tests and list what is running
+        timeout-minutes: 15
+        working-directory: src-tauri
+        run: |
+          ( while sleep 5; do
+              echo "== $(date +%T) load $(sysctl -n vm.loadavg) swap $(sysctl -n vm.swapusage)"
+              ps -axo pid,etime,time,stat,command | grep -E 'histv-cli|ff(mpeg|probe) |VTEncoder' | grep -v grep | cut -c1-420
+            done ) > "$RUNNER_TEMP/ps.log" 2>&1 &
+          run() { s=$(date +%s); perl -e 'alarm shift; exec @ARGV' "$@" || echo "exit $?"; echo "== took $(( $(date +%s) - s )) s: $*"; }
+          features="--no-default-features --features cli,dovi,downloader"
+          run 240 cargo test $features --test data_loss rgb_video
+          HISTV_DETECT_SECS=3 run 240 cargo test $features --test data_loss rgb_video
+          run 300 cargo test $features --test fidelity -- a_
+      - name: What was running
+        if: always()
+        run: cat "$RUNNER_TEMP/ps.log"
