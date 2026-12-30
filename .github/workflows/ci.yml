@@ -22,7 +22,6 @@ env:
 
 jobs:
   test:
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-22.04
 
     steps:
@@ -170,7 +169,6 @@ jobs:
   # Scan the locked dependency tree for known RustSec advisories. Runs in
   # parallel with the test/check jobs so it doesn't add to the critical path.
   audit:
-    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -219,47 +217,3 @@ jobs:
       - name: Audit dependencies (fails on known vulnerabilities)
         working-directory: src-tauri
         run: cargo audit
-
-  # Temporary: finds what the macOS tests wait for. To be reverted.
-  macos-timing:
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537
-        with:
-          toolchain: ${{ env.RUST_VERSION }}
-      - name: Put ffmpeg on PATH
-        run: |
-          curl -fsSL --retry 3 -o ffmpeg.zip "https://github.com/${GITHUB_REPOSITORY}/releases/download/ffmpeg-n8.1.4-histv.1/histv-ffmpeg-macos-arm64.zip"
-          echo "dc3697ec16479edddb7220df20d2d5c2f01c996805c6921a4acf213c0c97d6a7  ffmpeg.zip" | shasum -a 256 -c -
-          unzip -q ffmpeg.zip -d "$RUNNER_TEMP/ffmpeg"
-          chmod +x "$RUNNER_TEMP"/ffmpeg/ff*
-          echo "$RUNNER_TEMP/ffmpeg" >> "$GITHUB_PATH"
-      - name: Build the tests
-        working-directory: src-tauri
-        run: cargo test --no-default-features --features cli,dovi,downloader --no-run
-      - name: Run the tests in CI's order and look at what waits
-        timeout-minutes: 25
-        working-directory: src-tauri
-        run: |
-          log="$RUNNER_TEMP/waits.log"; : > "$log"
-          ( seen=" "
-            while sleep 5; do
-              echo "== $(date +%T) load $(sysctl -n vm.loadavg) $(sysctl -n vm.swapusage)"
-              ps -axo pid=,ppid=,etime=,time=,stat=,command= | grep -E ' [^ ]*(histv-cli|ffmpeg|ffprobe|VTEncoder[^ ]*)( |$)' | grep -v grep |
-              while read -r pid ppid etime rest; do
-                case "$etime" in 00:0?) continue ;; esac
-                echo "$pid $ppid $etime $rest" | cut -c1-600
-              done
-              for pid in $(ps -axo pid=,etime=,command= | grep -E '/(ffmpeg|ffprobe)( |$)' | awk '$2 !~ /^00:0/ {print $1}'); do
-                case "$seen" in *" $pid "*) continue ;; esac
-                seen="$seen$pid "
-                echo "-- stack of $pid"; sudo sample "$pid" 1 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -60
-              done
-            done ) > "$log" 2>&1 &
-          cargo test --no-default-features --features cli,dovi,downloader --no-fail-fast
-      - name: What waited
-        if: always()
-        run: head -c 3000000 "$RUNNER_TEMP/waits.log"
