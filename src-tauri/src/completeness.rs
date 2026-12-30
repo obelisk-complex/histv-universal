@@ -50,6 +50,8 @@ pub struct Check<'a> {
     pub tonemapped: bool,
     /// The user chose a codec that drops the interlacing.
     pub may_lose_fields: bool,
+    /// The audio tracks of the source that were encoded and not copied.
+    pub encoded_audio: &'a [usize],
     /// The source's length as probed, for progress. Zero when not known.
     pub duration_secs: f64,
 }
@@ -572,6 +574,7 @@ pub(crate) async fn field_orders(
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_audio: &[],
         duration_secs,
     };
     let read = async { pictures(&check, path, control, Meter::new(&check, sink, step)).await };
@@ -784,6 +787,34 @@ async fn sample_rates(
     Ok(found)
 }
 
+/// Each sample rate audio track `n` of `path` decodes to, read once.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn audio_rates(
+    path: &Path,
+    n: usize,
+    threads: u32,
+    low_priority: bool,
+    duration_secs: f64,
+    step: &str,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<Vec<u32>, String> {
+    let check = Check {
+        source: path,
+        output: path,
+        threads,
+        low_priority,
+        webp: None,
+        tonemapped: false,
+        may_lose_fields: false,
+        encoded_audio: &[],
+        duration_secs,
+    };
+    let read =
+        async { sample_rates(&check, path, n, control, Meter::new(&check, sink, step)).await };
+    once(path, format!("rates {n}"), control, read).await
+}
+
 /// `Err` when a track of AAC changes sample rate partway and its copy does not.
 /// The copy keeps every packet but states one rate over them all, and between
 /// close rates such as 48 and 44.1 kHz it decodes without an error.
@@ -796,11 +827,13 @@ async fn same_sample_rates(
 ) -> Result<(), String> {
     let tracks = source.kind("audio").zip(output.kind("audio"));
     for (n, (a, b)) in tracks.enumerate() {
-        if !(a.codec.starts_with("aac") && a.codec == b.codec) {
+        let copied = !check.encoded_audio.contains(&n);
+        if !(copied && a.codec.starts_with("aac") && a.codec == b.codec) {
             continue;
         }
         let meter = Meter::new(check, sink, "Checking the original's sample rate");
-        let had = sample_rates(check, check.source, n, control, meter).await?;
+        let read = sample_rates(check, check.source, n, control, meter);
+        let had = once(check.source, format!("rates {n}"), control, read).await?;
         if had.len() < 2 {
             continue;
         }

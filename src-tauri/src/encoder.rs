@@ -2286,6 +2286,13 @@ async fn handle_post_encode(
             } else if let Some(why) = forced_lost {
                 Some(why)
             } else {
+                let encoded_audio: Vec<usize> = queue[idx]
+                    .probe
+                    .audio_streams
+                    .iter()
+                    .filter(|s| !copies_audio(s, audio_strategy, ext))
+                    .map(|s| s.index as usize)
+                    .collect();
                 crate::completeness::verify(
                     &crate::completeness::Check {
                         source: std::path::Path::new(item_full_path),
@@ -2294,6 +2301,7 @@ async fn handle_post_encode(
                         low_priority: settings.low_priority,
                         tonemapped: tonemaps && !copied,
                         may_lose_fields,
+                        encoded_audio: &encoded_audio,
                         duration_secs: item_duration_secs,
                         webp: webp
                             .as_ref()
@@ -3444,6 +3452,52 @@ async fn encode_single_file(
     let keeps_hdr = item_is_hdr && tonemap_filter.is_none() && !is_copy && !is_image_source;
     if keeps_hdr {
         video_args.extend(hdr_static_args(&item_full_path, file_encoder, batch_control).await);
+    }
+
+    // Where the original goes, AAC is read for a change of sample rate, which a
+    // copy does not keep.
+    if !is_image_source && (settings.output_mode == "replace" || settings.delete_source) {
+        for n in 0..queue[idx].probe.audio_streams.len() {
+            let stream = &queue[idx].probe.audio_streams[n];
+            if !stream.codec.starts_with("aac") {
+                continue;
+            }
+            let track = stream.index;
+            let step = format!("Reading {item_file_name}");
+            let read = crate::completeness::audio_rates(
+                std::path::Path::new(&item_full_path),
+                track as usize,
+                settings.threads,
+                settings.low_priority,
+                item_duration_secs,
+                &step,
+                batch_control,
+                sink,
+            )
+            .await;
+            if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                return if batch_control.should_cancel_all() {
+                    EncodeFileResult::CancelledAll
+                } else {
+                    EncodeFileResult::CancelledCurrent
+                };
+            }
+            match read {
+                Ok(rates) if rates.len() > 1 => {
+                    let msg = format!("  Audio {track} : changes sample rate partway");
+                    sink.log(&msg);
+                    write_log(log_writer, &msg);
+                    queue[idx].probe.audio_streams[n].resample_to = rates.into_iter().max();
+                }
+                Ok(_) => {}
+                Err(why) => {
+                    refuse_copy(idx, queue, &why, log_writer, write_log, sink);
+                    return EncodeFileResult::Failed;
+                }
+            }
+        }
     }
 
     // Build audio args (skipped for image sources like GIF)
@@ -5639,6 +5693,24 @@ fn is_mp4_compatible_audio(codec: &str) -> bool {
     )
 }
 
+/// Whether the output takes `stream` as it is.
+fn copies_audio(
+    stream: &crate::queue::AudioStreamInfo,
+    strategy: &AudioStrategy,
+    container_ext: &str,
+) -> bool {
+    stream.resample_to.is_none()
+        && match strategy {
+            AudioStrategy::CopyCapped { cap_kbps } => {
+                stream.bitrate_kbps <= *cap_kbps
+                    && (container_ext != "mp4" || is_mp4_compatible_audio(&stream.codec))
+            }
+            AudioStrategy::CompatCapped { cap_kbps } => {
+                stream.codec == "aac" && stream.bitrate_kbps <= *cap_kbps
+            }
+        }
+}
+
 /// Build per-stream audio arguments from pre-probed audio stream data (§6.2).
 /// Uses AudioStrategy to determine copy/re-encode behaviour per stream.
 /// `container_ext` is used to prevent MP4-incompatible codecs from being
@@ -5672,12 +5744,12 @@ pub(crate) fn build_audio_args_from_probe(
         map_args.extend(["-map".into(), format!("0:a:{}", stream.index)]);
 
         // Check if copying this codec into the output container would be valid.
-        let is_mp4 = container_ext == "mp4";
-        let copy_safe = !is_mp4 || is_mp4_compatible_audio(&stream.codec);
+        let copy_safe = container_ext != "mp4" || is_mp4_compatible_audio(&stream.codec);
+        let copies = copies_audio(stream, strategy, container_ext);
 
         match strategy {
             AudioStrategy::CopyCapped { cap_kbps } => {
-                if stream.bitrate_kbps <= *cap_kbps && copy_safe {
+                if copies {
                     codec_args.extend([format!("-c:a:{output_idx}"), "copy".into()]);
                     sink.log(&format!(
                         "  Audio {} : {} @ {}kbps - copying",
@@ -5708,6 +5780,11 @@ pub(crate) fn build_audio_args_from_probe(
                             }
                             (fallback.to_string(), *cap_kbps)
                         };
+                    // A track encoded for its rate is not raised to the cap.
+                    let target_br = match stream.bitrate_kbps {
+                        had @ 1.. if stream.resample_to.is_some() => target_br.min(had),
+                        _ => target_br,
+                    };
                     codec_args.extend([
                         format!("-c:a:{output_idx}"),
                         target_codec.clone(),
@@ -5721,7 +5798,7 @@ pub(crate) fn build_audio_args_from_probe(
                 }
             }
             AudioStrategy::CompatCapped { cap_kbps } => {
-                if stream.codec == "aac" && stream.bitrate_kbps <= *cap_kbps {
+                if copies {
                     codec_args.extend([format!("-c:a:{output_idx}"), "copy".into()]);
                     sink.log(&format!(
                         "  Audio {} : AAC @ {}kbps - copying",
@@ -5747,11 +5824,18 @@ pub(crate) fn build_audio_args_from_probe(
             }
         }
 
+        if let Some(rate) = stream.resample_to {
+            // AC-3, E-AC-3 and the rest stop at 48 kHz.
+            let aac = codec_args.iter().rev().nth(2).is_some_and(|c| c == "aac");
+            let rate = if aac { rate } else { rate.min(48_000) };
+            codec_args.extend([format!("-ar:a:{output_idx}"), rate.to_string()]);
+        }
+
         // Given more than 5.1, ffmpeg 6.1 writes AC-3 and E-AC-3 as 5.0.
         let holds_51 = codec_args
             .iter()
             .rev()
-            .take(4)
+            .take(6)
             .any(|a| a == "ac3" || a == "eac3");
         if holds_51 && stream.wide_lfe {
             codec_args.extend([format!("-ac:a:{output_idx}"), "6".into()]);
@@ -6761,6 +6845,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 448,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6776,6 +6861,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 768,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6793,6 +6879,7 @@ mod tests {
             codec: "eac3".to_string(),
             bitrate_kbps: 640,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6809,6 +6896,7 @@ mod tests {
             codec: "opus".to_string(),
             bitrate_kbps: 768,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6824,6 +6912,7 @@ mod tests {
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6838,6 +6927,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 256,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6852,6 +6942,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 768,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6868,6 +6959,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 448,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6884,6 +6976,7 @@ mod tests {
             codec: "eac3".to_string(),
             bitrate_kbps: 768,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6909,6 +7002,7 @@ mod tests {
             codec: "unknown".to_string(),
             bitrate_kbps: 0,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -6926,12 +7020,14 @@ mod tests {
                 codec: "ac3".to_string(),
                 bitrate_kbps: 384,
                 wide_lfe: false,
+                resample_to: None,
             },
             AudioStreamInfo {
                 index: 1,
                 codec: "ac3".to_string(),
                 bitrate_kbps: 768,
                 wide_lfe: false,
+                resample_to: None,
             },
         ];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
@@ -7256,6 +7352,7 @@ mod tests {
             codec: "opus".to_string(),
             bitrate_kbps: 200,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7272,6 +7369,7 @@ mod tests {
             codec: "vorbis".to_string(),
             bitrate_kbps: 300,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7288,6 +7386,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 200,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7304,6 +7403,7 @@ mod tests {
             codec: "ac3".to_string(),
             bitrate_kbps: 800,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7643,6 +7743,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
             wide_lfe: false,
+            resample_to: None,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7667,6 +7768,7 @@ mod tests {
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
             wide_lfe: false,
+            resample_to: None,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7691,6 +7793,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 448,
             wide_lfe: false,
+            resample_to: None,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -7715,6 +7818,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7732,6 +7836,7 @@ mod tests {
             codec: "truehd".to_string(),
             bitrate_kbps: 4000,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7748,6 +7853,7 @@ mod tests {
             codec: "dts".to_string(),
             bitrate_kbps: 1509,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7763,6 +7869,7 @@ mod tests {
             codec: "aac".to_string(),
             bitrate_kbps: 256,
             wide_lfe: false,
+            resample_to: None,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7779,12 +7886,14 @@ mod tests {
                 codec: "aac".to_string(),
                 bitrate_kbps: 256,
                 wide_lfe: false,
+                resample_to: None,
             },
             AudioStreamInfo {
                 index: 1,
                 codec: "dts".to_string(),
                 bitrate_kbps: 1509,
                 wide_lfe: false,
+                resample_to: None,
             },
         ];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };

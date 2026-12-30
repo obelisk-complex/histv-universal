@@ -1269,6 +1269,7 @@ fn missing_hdr_brightness_limits_do_not_keep_the_original() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_audio: &[],
         duration_secs: 6.0,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -1976,23 +1977,153 @@ fn copied_aac_that_changes_partway_keeps_the_original() {
     if !setup() {
         return;
     }
-    for (parts, why) in [
-        (
-            [("6", "48000"), ("2", "48000")],
-            "the new file does not decode",
-        ),
-        ([("2", "48000"), ("2", "32000")], "changes sample rate"),
-        // Decodes without an error, at the wrong speed.
-        ([("2", "48000"), ("2", "44100")], "changes sample rate"),
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_aac(&src, &[("6", "48000"), ("2", "48000")]);
+        let s = settings("replace", dir.path(), threshold);
+        assert_original_kept(&src, &s, "the new file does not decode");
+    }
+}
+
+/// How long the first sound track of `path` plays, and its tone in cycles a
+/// second between each pair of seconds.
+fn tone(path: &Path, between: &[(f64, f64)]) -> (f64, Vec<f64>) {
+    let rate = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=sample_rate", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let rate: f64 = String::from_utf8_lossy(&rate.stdout)
+        .lines()
+        .next()
+        .and_then(|l| l.trim_end_matches(',').parse().ok())
+        .unwrap();
+    let out = Command::new("ffmpeg")
+        .args(["-v", "quiet", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    let samples: Vec<i16> = out
+        .stdout
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let tones = between
+        .iter()
+        .map(|&(from, to)| {
+            let part = &samples[(from * rate) as usize..(to * rate) as usize];
+            let cycles = part.windows(2).filter(|w| w[0] < 0 && w[1] >= 0).count();
+            cycles as f64 / (to - from)
+        })
+        .collect();
+    (samples.len() as f64 / rate, tones)
+}
+
+/// Encoded, the sound keeps its speed through the change of rate. A copy
+/// decodes without an error at the wrong one.
+#[test]
+fn aac_that_changes_sample_rate_partway_is_encoded() {
+    if !setup() {
+        return;
+    }
+    for (rates, threshold) in [
+        (["48000", "44100"], ENCODE),
+        (["48000", "44100"], COPY),
+        (["44100", "48000"], COPY),
+        (["48000", "32000"], COPY),
     ] {
-        for threshold in [ENCODE, COPY] {
-            let dir = tempfile::tempdir().unwrap();
-            let src = dir.path().join("r.ts");
-            changing_aac(&src, &parts);
-            let s = settings("replace", dir.path(), threshold);
-            assert_original_kept(&src, &s, why);
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_aac(&src, &[("2", rates[0]), ("2", rates[1])]);
+        let folder = assert_converted(&src, settings("replace", dir.path(), threshold));
+        for out in [folder.path().join("r.mkv"), dir.path().join("r.mkv")] {
+            let (length, tones) = tone(&out, &[(2.0, 4.0), (8.0, 10.0)]);
+            assert!((length - 12.0).abs() < 0.5, "{rates:?}: {length}");
+            assert!(
+                tones.iter().all(|t| (t - 440.0).abs() < 5.0),
+                "{rates:?} {threshold}: {tones:?}"
+            );
         }
     }
+}
+
+/// The check after the encode still refuses a copy.
+#[test]
+fn a_copy_of_aac_that_changes_sample_rate_is_refused() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("r.ts"), dir.path().join("o.mkv"));
+    changing_aac(&src, &[("2", "48000"), ("2", "44100")]);
+    let copy = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&src)
+        .args(["-c", "copy"])
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(copy.success());
+    let sink = Sink::default();
+    let control = Control(&sink);
+    let check = histv_lib::completeness::Check {
+        source: &src,
+        output: &out,
+        threads: 0,
+        low_priority: false,
+        webp: None,
+        tonemapped: false,
+        may_lose_fields: false,
+        encoded_audio: &[],
+        duration_secs: 12.0,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let why = rt.block_on(histv_lib::completeness::verify(&check, &control, &sink));
+    assert!(why.unwrap_err().contains("changes sample rate"));
+}
+
+/// The remux that stands in for a larger encode takes the sound from the
+/// source again.
+#[test]
+fn aac_that_changes_sample_rate_is_encoded_on_the_larger_output_remux() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("r.ts");
+    let parts: Vec<[&str; 10]> = ["48000", "44100"]
+        .iter()
+        .map(|r| {
+            [
+                "-c:v",
+                "mpeg2video",
+                "-q:v",
+                "31",
+                "-c:a",
+                "aac",
+                "-ac",
+                "2",
+                "-ar",
+                r,
+            ]
+        })
+        .collect();
+    let parts: Vec<(&str, &[&str], u32)> = parts.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+    spliced(&made, &parts);
+    // Named .webm so that its stated bitrate is not corrected from the file.
+    let src = dir.path().join("r.webm");
+    std::fs::rename(made, &src).unwrap();
+    let mut s = settings("replace", dir.path(), 50.0);
+    s.output_container = "mkv".to_string();
+    let (item, log) = run_as(&src, &s, false, Some(1000.0));
+    assert!(log.contains("remuxing"), "{log}");
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    let (length, tones) = tone(&dir.path().join("r.mkv"), &[(2.0, 4.0), (8.0, 10.0)]);
+    assert!((length - 12.0).abs() < 0.5, "{length}");
+    assert!(tones.iter().all(|t| (t - 440.0).abs() < 5.0), "{tones:?}");
 }
 
 /// Every common audio codec, copied or converted as the defaults have it.
@@ -2202,6 +2333,7 @@ fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_audio: &[],
         duration_secs: 6.0,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

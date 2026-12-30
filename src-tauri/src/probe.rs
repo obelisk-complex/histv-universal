@@ -534,6 +534,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                     codec,
                     bitrate_kbps: br_kbps,
                     wide_lfe,
+                    resample_to: None,
                 });
                 audio_index += 1;
             }

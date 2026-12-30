@@ -205,6 +205,7 @@ fn source(path: &Path) -> QueueItem {
                 codec: "aac".into(),
                 bitrate_kbps: 128,
                 wide_lfe: false,
+                resample_to: None,
             }],
             duration_secs: 1.0,
             dovi_profile: None,

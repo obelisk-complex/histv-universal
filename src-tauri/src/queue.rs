@@ -74,6 +74,10 @@ pub struct AudioStreamInfo {
     /// More than six channels, a bass channel among them.
     #[serde(default)]
     pub wide_lfe: bool,
+    /// The highest rate of an AAC track that changes sample rate partway. A
+    /// copy states one rate over all of it, so it is encoded at this one.
+    #[serde(default)]
+    pub resample_to: Option<u32>,
 }
 
 /// Batch control state, shared between the UI thread and the encoding task.
