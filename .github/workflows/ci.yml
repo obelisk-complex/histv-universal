@@ -161,9 +161,9 @@ jobs:
       - name: Run tests (library, integration, CLI binary)
         working-directory: src-tauri
         env:
-          # Each command-line run tries the hardware encoders again, and one
-          # that hangs would cost every run the full 30 seconds.
-          HISTV_DETECT_SECS: "3"
+          # A VideoToolbox encode can hang on the macOS runners. macOS's
+          # encoder service then stops answering, and every later run waits.
+          HISTV_SOFTWARE_ONLY: "1"
         run: cargo test --no-default-features --features cli,dovi,downloader --no-fail-fast
 
   # Scan the locked dependency tree for known RustSec advisories. Runs in
