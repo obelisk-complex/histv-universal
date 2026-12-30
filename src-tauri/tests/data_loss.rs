@@ -47,7 +47,7 @@ fn run(home: &Path, src: &Path, flags: &[&str]) -> String {
     };
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
         .args(["--overwrite", "yes"])
-        .args(["--fallback", "yes", "--save-log", "false"])
+        .args(["--fallback", "yes"])
         .args(bitrate)
         .args(flags)
         .arg(src)

@@ -24,7 +24,7 @@ fn ffmpeg(args: &[&str], out: &Path) {
 fn run(home: &Path, src: &Path, flags: &[&str], container: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
         .args(["--overwrite", "yes", "--fallback", "yes"])
-        .args(["--save-log", "false", "--output-mode", "replace"])
+        .args(["--output-mode", "replace"])
         .args(["--container", container])
         .args(flags)
         .arg(src)

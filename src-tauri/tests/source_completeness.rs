@@ -2502,7 +2502,7 @@ fn a_cut_file_with_a_long_hidden_lead_in_is_replaced() {
     std::fs::remove_file(&whole).unwrap();
     let before = std::fs::read(&src).unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_histv-cli"))
-        .args(["--overwrite", "yes", "--save-log", "false"])
+        .args(["--overwrite", "yes"])
         .args(["--output-mode", "replace", "--container", "mp4"])
         .args(["-e", "libx265", "-b", "0.05", "--audio-cap", "64"])
         .arg(&src)
