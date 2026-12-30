@@ -709,6 +709,23 @@ fn a_picture_that_changes_label_partway_is_not_converted_under_one() {
     }
 }
 
+/// Advertisements and programmes often name different standard range curves,
+/// which players show alike.
+#[test]
+fn a_change_between_standard_range_labels_does_not_keep_the_original() {
+    let bt709 = ["bt709", "bt709", "bt709"];
+    for other in [
+        ["bt709", "smpte170m", "bt709"],
+        ["bt709", "unknown", "bt709"],
+    ] {
+        let Some((home, dir)) = case() else { return };
+        let src = label_change(dir.path(), other, bt709);
+        let out = replace(home.path(), &src, ENCODE);
+        assert!(!src.exists(), "{other:?}: {out}");
+        assert!(dir.path().join("film.mkv").exists(), "{other:?}: {out}");
+    }
+}
+
 /// Seconds of a film with `tracks` sound tracks, starting at `start`.
 fn part(dir: &Path, start: &str, seconds: &str, tracks: usize) -> Vec<u8> {
     let video = format!("testsrc=size=320x240:rate=25:duration={seconds}");

@@ -13,7 +13,7 @@
 //! - each video and audio track of the output is as long as the source's;
 //! - each text subtitle line is shown;
 //! - the output states the source's HDR curve, gamut and matrix;
-//! - the picture keeps its size, shape, field order and changes of transfer;
+//! - the picture keeps its size, shape, field order and changes of HDR curve;
 //! - copied AAC keeps its sample rates;
 //! - the output decodes.
 //!
@@ -730,9 +730,13 @@ fn covers(of: &[f64], in_: &[f64]) -> bool {
     of.iter().all(|&a| in_.iter().any(|&b| same_shape(a, b)))
 }
 
-/// Each transfer among `pictures`.
-fn transfers(pictures: &[Picture]) -> BTreeSet<&str> {
-    pictures.iter().map(|p| p.4.as_str()).collect()
+/// Each HDR curve among `pictures`, with standard range ones, named or not, all
+/// as "".
+fn curves(pictures: &[Picture]) -> BTreeSet<&str> {
+    let names = pictures.iter().map(|p| p.4.as_str());
+    names
+        .map(|name| if is_hdr_transfer(name) { name } else { "" })
+        .collect()
 }
 
 /// Each shape the bitstream of the picture states at a keyframe. ffprobe gives
@@ -787,7 +791,7 @@ async fn coded_shapes(
     Ok(found)
 }
 
-/// `Err` when the source's picture changes shape or colour transfer partway and
+/// `Err` when the source's picture changes shape or HDR curve partway and
 /// the output's does not: ffmpeg fits the later pictures to the first and exits
 /// 0. A new size in the same shape on screen is only resized.
 async fn same_picture_changes(
@@ -801,8 +805,8 @@ async fn same_picture_changes(
     let meter = Meter::new(check, sink, "Checking the original's picture");
     let had = pictures(check, check.source, control, meter).await?;
     let (had_shapes, had_orders) = (shapes(&had), orders(&had));
-    let had_transfers = transfers(&had);
-    if had_shapes.len() > 1 || !had_orders.is_empty() || had_transfers.len() > 1 {
+    let had_curves = curves(&had);
+    if had_shapes.len() > 1 || !had_orders.is_empty() || had_curves.len() > 1 {
         let meter = Meter::new(check, sink, "Checking the new file's picture");
         let has = pictures(check, check.output, control, meter).await?;
         let has_orders = orders(&has);
@@ -815,10 +819,8 @@ async fn same_picture_changes(
         if !check.may_lose_fields && lacks {
             return Err("the output loses the interlacing or its field order".into());
         }
-        if had_transfers.len() > 1 && transfers(&has) != had_transfers {
-            return Err(
-                "the original changes colour transfer partway and the output does not".into(),
-            );
+        if had_curves.len() > 1 && curves(&has) != had_curves {
+            return Err("the original changes HDR curve partway and the output does not".into());
         }
         let has_shapes = shapes(&has);
         let alike = |has: &[f64]| covers(&had_shapes, has) && covers(has, &had_shapes);
