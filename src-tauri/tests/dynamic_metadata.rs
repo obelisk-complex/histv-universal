@@ -718,6 +718,22 @@ fn a_dolby_vision_copy_into_mp4_keeps_the_configuration_record() {
     assert!(args.contains("-strict unofficial"), "{args}");
 }
 
+/// The stub ffprobe finds no record in this copy.
+#[test]
+fn a_copy_that_lost_its_dolby_vision_record_keeps_the_original() {
+    for mode in ["folder", "replace"] {
+        let mut j = job("STUBSRC-norecord", Meta::Dovi, mode, "hevc_nvenc");
+        j.settings.delete_source = mode == "folder";
+        j.item.probe.video_bitrate_mbps = 1.0;
+        j.item.probe.video_bitrate_bps = 1_000_000.0;
+        j.item.probe.audio_streams.clear();
+        assert_eq!(j.run(false), (0, 1), "{mode}");
+        j.assert_source_intact();
+        let logs = j.sink.logs.lock().unwrap().join("\n");
+        assert!(logs.contains("lose its Dolby Vision record"), "{logs}");
+    }
+}
+
 #[test]
 fn replace_keeps_the_source_of_a_profile_5_copy() {
     let mut j = job("STUBSRC-p5copy", Meta::Dovi, "replace", "hevc_nvenc");

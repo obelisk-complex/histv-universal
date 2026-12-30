@@ -33,13 +33,27 @@ struct Sink {
     logs: Mutex<Vec<String>>,
     /// Cancel the current file as soon as its output is being checked.
     cancel_at_check: bool,
+    /// Lengthen the staged copy once ffmpeg has its command.
+    grow_staged: bool,
     /// Each step of the check and how far through it was.
     checks: Mutex<Vec<(String, f64)>>,
 }
 
 impl EventSink for Sink {
     fn log(&self, m: &str) {
-        self.logs.lock().unwrap().push(m.to_string());
+        let mut logs = self.logs.lock().unwrap();
+        if self.grow_staged && m.starts_with("  CMD:") {
+            let staged = logs.iter().find_map(|l| {
+                let path = l.strip_prefix("  Staging input to ")?;
+                path.rsplit_once(" (").map(|(path, _)| path.to_string())
+            });
+            use std::io::Write;
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(staged.expect("a staged copy"));
+            file.unwrap().write_all(b"x").unwrap();
+        }
+        logs.push(m.to_string());
     }
     fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
     fn batch_progress(&self, _: u32, _: usize) {}
@@ -327,6 +341,41 @@ fn damaged_audio_that_is_only_copied_is_noticed() {
     assert_kept("a.mp4", "replace", ENCODE, &audio_hole, false);
     assert_kept("a.mp4", "replace", COPY, &audio_hole, false);
     assert_kept("a.mp4", "folder", ENCODE, &audio_hole, false);
+}
+
+#[test]
+fn a_staged_copy_of_the_wrong_size_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s.mkv");
+    plain(&src);
+    let before = std::fs::read(&src).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let replace = settings("replace", dir.path(), ENCODE);
+    // A file staged from a share is never deleted, whatever its copy is like.
+    for (s, status, why) in [
+        (
+            deleting_source(&replace, folder.path()),
+            QueueItemStatus::Done,
+            "Done",
+        ),
+        (
+            replace,
+            QueueItemStatus::OriginalKept,
+            "the staged copy and the original differ in size",
+        ),
+    ] {
+        let sink = Sink {
+            grow_staged: true,
+            ..Sink::default()
+        };
+        let (item, log) = run_into(&sink, &src, &s, true, None);
+        assert_eq!(item.status, status, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains(why), "{log}");
+    }
 }
 
 #[test]
