@@ -1023,3 +1023,68 @@ describe('What a conversion drops', () => {
     assert.equal(settings.interlaced, 'skip');
   });
 });
+
+describe('Rows while a batch is starting', () => {
+  // Start pressed, and the backend still looking at the files.
+  const starting = async () => {
+    const app = loadApp();
+    app.run('setupQueueButtons(); setupKeyboardShortcuts(); setupContextMenu(); setupDragReorder();');
+    app.run("queueData.push({ fileName: 'b.mkv', status: 'Pending', videoCodec: 'h264' });");
+    await app.click('#btn-start');
+    app.run('selectedRows.add(0);');
+    return app;
+  };
+  const edits = app => app.commands().filter(c => /^(move_queue_item|remove_queue_items|clear_)/.test(c));
+
+  for (const button of ['#btn-clear-all', '#ctx-remove-selected', '#ctx-clear-completed', '#ctx-clear-all']) {
+    it(`are not changed by ${button}`, async () => {
+      const app = await starting();
+      await app.click(button);
+      assert.deepEqual(edits(app), []);
+    });
+  }
+
+  it('are not removed by the Delete key', async () => {
+    const app = await starting();
+    app.doc.dispatch('keydown', { key: 'Delete' });
+    await app.settle();
+    assert.deepEqual(edits(app), []);
+  });
+
+  const row = top => {
+    const el = element('', {});
+    el.getBoundingClientRect = () => ({ top, bottom: top + 10, height: 10 });
+    return el;
+  };
+  const drag = async (app, between = () => {}) => {
+    app.$('#queue-body').children = [row(0), row(10)];
+    const tr = { dataset: { index: '0' } };
+    app.$('#queue-body').dispatch('mousedown', { button: 0, clientY: 5, target: { closest: () => tr } });
+    app.doc.dispatch('mousemove', { clientY: 18 });
+    between();
+    app.doc.dispatch('mouseup', {});
+    await app.settle();
+  };
+
+  it('are not moved by a drag', async () => {
+    const app = await starting();
+    await drag(app);
+    assert.deepEqual(edits(app), []);
+  });
+
+  it('are not moved by a drag that began before Start', async () => {
+    const app = loadApp();
+    app.run('setupDragReorder();');
+    app.run("queueData.push({ fileName: 'b.mkv', status: 'Pending', videoCodec: 'h264' });");
+    await drag(app, () => app.run('setStartPending(true)'));
+    assert.deepEqual(edits(app), []);
+  });
+
+  it('can be moved when nothing is starting', async () => {
+    const app = loadApp();
+    app.run('setupDragReorder();');
+    app.run("queueData.push({ fileName: 'b.mkv', status: 'Pending', videoCodec: 'h264' });");
+    await drag(app);
+    assert.deepEqual(edits(app), ['move_queue_item']);
+  });
+});

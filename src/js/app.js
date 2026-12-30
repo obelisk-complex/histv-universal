@@ -25,6 +25,8 @@
     let customCommandRunning = false;
     let batchRunning = false;
     let startPending = false;          // from a start attempt until it ends or the batch starts
+    // The backend names rows by number, from the start of an attempt.
+    const rowsLocked = () => batchRunning || startPending;
     let encoderDetectionDone = false;
     let saveDebounce = null;
     let queueRefreshDebounce = null;   // coalesces rapid queue fetch+render cycles
@@ -1224,7 +1226,7 @@
       });
 
       $('#btn-clear-all').addEventListener('click', async () => {
-        if (batchRunning) return;
+        if (rowsLocked()) return;
         try {
           await invoke('clear_all_queue');
           queueData = [];
@@ -1340,7 +1342,7 @@
         if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) return;
 
         // Delete / Backspace - remove selected
-        if ((e.key === 'Delete' || e.key === 'Backspace') && !batchRunning && selectedRows.size > 0) {
+        if ((e.key === 'Delete' || e.key === 'Backspace') && !rowsLocked() && selectedRows.size > 0) {
           e.preventDefault();
           try {
             await invoke('remove_queue_items', { indices: Array.from(selectedRows) });
@@ -1424,7 +1426,7 @@
 
     function setupDragReorder() {
       queueBody.addEventListener('mousedown', (e) => {
-        if (batchRunning || e.button !== 0) return;
+        if (rowsLocked() || e.button !== 0) return;
         const tr = e.target.closest('tr');
         if (!tr) return;
         reorderSourceIndex = parseInt(tr.dataset.index, 10);
@@ -1523,7 +1525,8 @@
         reorderActive = false;
         reorderLastIndicator = null;
 
-        if (!wasActive || !indicator) return;
+        // A batch may have started on its own since the drag began.
+        if (!wasActive || !indicator || rowsLocked()) return;
 
         // Prevent the click handler from firing after a reorder drag
         reorderJustCompleted = true;
@@ -2157,9 +2160,9 @@
         };
         setCtxState('#ctx-requeue-selected', batchRunning || !selectedHasTerminal);
         setCtxState('#ctx-requeue-all', batchRunning || !hasTerminal);
-        setCtxState('#ctx-remove-selected', batchRunning || !hasSelection);
-        setCtxState('#ctx-clear-completed', batchRunning);
-        setCtxState('#ctx-clear-all', batchRunning);
+        setCtxState('#ctx-remove-selected', rowsLocked() || !hasSelection);
+        setCtxState('#ctx-clear-completed', rowsLocked());
+        setCtxState('#ctx-clear-all', rowsLocked());
         setCtxState('#ctx-open-source', !hasSelection);
         setCtxState('#ctx-reveal-source', !hasSelection);
         setCtxState('#ctx-repair-tags', batchRunning || !hasSelection);
@@ -2245,7 +2248,7 @@
 
       // Remove selected
       $('#ctx-remove-selected').addEventListener('click', async () => {
-        if (batchRunning || selectedRows.size === 0) return;
+        if (rowsLocked() || selectedRows.size === 0) return;
         try {
           await invoke('remove_queue_items', { indices: Array.from(selectedRows) });
           selectedRows.clear();
@@ -2258,7 +2261,7 @@
 
       // Clear completed (Done only)
       $('#ctx-clear-completed').addEventListener('click', async () => {
-        if (batchRunning) return;
+        if (rowsLocked()) return;
         try {
           await invoke('clear_completed');
           selectedRows.clear();
@@ -2271,7 +2274,7 @@
 
       // Clear all
       $('#ctx-clear-all').addEventListener('click', async () => {
-        if (batchRunning) return;
+        if (rowsLocked()) return;
         try {
           await invoke('clear_all_queue');
           queueData = [];
