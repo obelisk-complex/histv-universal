@@ -496,6 +496,19 @@ pub async fn transcode_animated_webp(
         enc_args.push(threads.to_string());
     }
     enc_args.extend(video_args.iter().cloned());
+    // ffmpeg converts RGB with BT.601 and states nothing unless told.
+    let matrix = crate::probe::rgb_matrix((padded_w, padded_h), None);
+    enc_args.extend([
+        "-vf".into(),
+        format!(
+            "scale=out_color_matrix={matrix}:out_range=tv,format=yuv420p,\
+             setparams=colorspace={matrix}:range=tv"
+        ),
+        "-colorspace".into(),
+        matrix.to_string(),
+        "-color_range".into(),
+        "tv".into(),
+    ]);
     enc_args.push("-pix_fmt".into());
     enc_args.push("yuv420p".into());
     if output_path.ends_with(".mp4") {

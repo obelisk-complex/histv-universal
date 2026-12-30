@@ -105,9 +105,30 @@ pub struct Label {
     pub header_transfer: Option<String>,
     /// The label could not be read when the file was added.
     pub unread: bool,
+    /// The size of RGB pictures; `None` for any other.
+    pub rgb: Option<(u32, u32)>,
+    /// Pictures that are not RGB are labelled as if they were.
+    pub false_rgb: bool,
+}
+
+/// The matrix HISTV converts RGB pictures of `size` to YUV with: BT.2020 for
+/// those primaries, else what players assume for the size.
+pub(crate) fn rgb_matrix((width, height): (u32, u32), primaries: Option<&str>) -> &'static str {
+    if primaries == Some("bt2020") {
+        "bt2020nc"
+    } else if width >= 1280 || height > 576 {
+        "bt709"
+    } else {
+        "smpte170m"
+    }
 }
 
 impl Label {
+    /// The matrix an encode of these pictures converts them with, for RGB ones.
+    pub(crate) fn yuv_matrix(&self) -> Option<&'static str> {
+        Some(rgb_matrix(self.rgb?, self.primaries.as_deref()))
+    }
+
     fn stated(&self) -> impl Iterator<Item = (&'static str, &'static str, &str)> {
         [
             ("-color_primaries", "color_primaries", &self.primaries),
@@ -121,7 +142,10 @@ impl Label {
     /// The filter that puts the label on decoded pictures, for the encoder and
     /// the tonemap to read.
     pub fn filter(&self) -> Option<String> {
-        let values: Vec<String> = self.stated().map(|(_, k, v)| format!("{k}={v}")).collect();
+        let mut values: Vec<String> = self.stated().map(|(_, k, v)| format!("{k}={v}")).collect();
+        if self.false_rgb && self.matrix.is_none() {
+            values.push("colorspace=unknown".into());
+        }
         (!values.is_empty()).then(|| format!("setparams={}", values.join(":")))
     }
 
@@ -140,7 +164,12 @@ impl Label {
             .to_string()
         };
         let values = self.stated().map(|(o, _, v)| [o.to_string(), spelt(o, v)]);
-        values.flatten().collect()
+        let mut options: Vec<String> = values.flatten().collect();
+        // ffmpeg 8.1 would copy `gbr` into the new header.
+        if self.false_rgb && self.matrix.is_none() {
+            options.extend(["-colorspace".into(), "unknown".into()]);
+        }
+        options
     }
 }
 
@@ -210,8 +239,18 @@ async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value)
         picture_json(path, &["-nofind_stream_info", "-show_streams"]).await?
     };
     let header = &header["streams"][0];
-    let value = |entry: &serde_json::Value, key: &str| {
+    let rgb = frame["pix_fmt"]
+        .as_str()
+        .is_some_and(crate::fidelity::is_rgb);
+    // `gbr` says the pictures are RGB. ffprobe also gives it for ProRes colour
+    // code 0 over YUV, which ffmpeg's prores_metadata filter calls unknown.
+    let mut false_rgb = false;
+    let mut value = |entry: &serde_json::Value, key: &str| {
         let value = entry[key].as_str()?;
+        if value == "gbr" && !rgb {
+            false_rgb = true;
+            return None;
+        }
         (!matches!(value, "" | "unknown" | "reserved")).then(|| value.to_string())
     };
     let mut from_header = false;
@@ -229,7 +268,11 @@ async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value)
         header_transfer: value(header, "color_transfer"),
         from_header,
         unread: false,
+        rgb: size_of(frame).filter(|_| rgb),
+        false_rgb: false,
     };
+    // Both closures have finished with it.
+    let label = Label { false_rgb, ..label };
     Ok((label, frames))
 }
 

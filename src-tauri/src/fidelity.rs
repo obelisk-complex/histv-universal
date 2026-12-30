@@ -16,6 +16,15 @@ pub fn full_colour(pix_fmt: &str) -> bool {
     .any(|p| pix_fmt.starts_with(p))
 }
 
+/// Whether the format holds red, green and blue, or a palette of them.
+pub(crate) fn is_rgb(pix_fmt: &str) -> bool {
+    [
+        "gbr", "rgb", "bgr", "argb", "abgr", "0rgb", "0bgr", "x2rgb", "x2bgr", "pal8", "bayer",
+    ]
+    .iter()
+    .any(|p| pix_fmt.starts_with(p))
+}
+
 /// How many pixels share one colour sample, across and down: (2, 2) is 4:2:0.
 /// A format with no colour, or one not listed, counts as 4:2:0.
 pub fn chroma(pix_fmt: &str) -> (u8, u8) {

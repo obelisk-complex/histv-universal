@@ -202,7 +202,7 @@ pub async fn verify(
     let unread = |e: String| format!("the check could not run: {e}");
     let had = crate::probe::label(check.source).await.map_err(unread)?;
     let has = crate::probe::label(check.output).await.map_err(unread)?;
-    label_kept(check.tonemapped, &had, &has)?;
+    label_kept(check.tonemapped, check.encoded_video, &had, &has)?;
     let tags = crate::tags::read(check.source).await?;
     crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
     let animation = source
@@ -251,7 +251,15 @@ pub(crate) fn is_hdr_transfer(transfer: &str) -> bool {
 
 /// `Err` when a player would show the output's colours by another label than
 /// the source's: another HDR curve, gamut or matrix.
-fn label_kept(tonemapped: bool, source: &Label, output: &Label) -> Result<(), String> {
+fn label_kept(
+    tonemapped: bool,
+    encoded: bool,
+    source: &Label,
+    output: &Label,
+) -> Result<(), String> {
+    if encoded && output.false_rgb {
+        return Err("the new file's picture is YUV and labelled RGB".into());
+    }
     let hdr = |transfer: &Option<String>| transfer.as_deref().is_some_and(is_hdr_transfer);
     if !tonemapped && hdr(&source.transfer) {
         if output.transfer != source.transfer {
@@ -277,8 +285,13 @@ fn label_kept(tonemapped: bool, source: &Label, output: &Label) -> Result<(), St
         &output.primaries,
         &["bt2020", "smpte431", "smpte432"],
     )?;
-    // RGB states its matrix as `gbr`, and the output is not RGB.
-    if source.matrix.as_deref() == Some("gbr") {
+    if let Some(chosen) = source.yuv_matrix().filter(|_| encoded) {
+        if output.matrix.as_deref() != Some(chosen) {
+            let has = output.matrix.as_deref().unwrap_or("not stated");
+            return Err(format!(
+                "the output's colour matrix is {has} and the RGB original was converted with {chosen}"
+            ));
+        }
         return Ok(());
     }
     named_alike(
@@ -1534,7 +1547,7 @@ mod tests {
             ..Label::default()
         };
         let check = |tonemapped, had: &str, has: &str| {
-            label_kept(tonemapped, &with(had), &with(has)).is_ok()
+            label_kept(tonemapped, false, &with(had), &with(has)).is_ok()
         };
         for hdr in ["smpte2084", "arib-std-b67"] {
             assert!(check(false, hdr, hdr));
@@ -1559,11 +1572,36 @@ mod tests {
             ..Label::default()
         };
         let plain = headed("bt709");
-        assert!(label_kept(false, &plain, &headed("smpte2084")).is_err());
-        assert!(label_kept(true, &plain, &headed("smpte2084")).is_err());
+        assert!(label_kept(false, false, &plain, &headed("smpte2084")).is_err());
+        assert!(label_kept(true, false, &plain, &headed("smpte2084")).is_err());
         let disagreeing = headed("smpte2084");
-        assert!(label_kept(false, &disagreeing, &headed("smpte2084")).is_ok());
-        assert!(label_kept(true, &disagreeing, &headed("smpte2084")).is_err());
+        assert!(label_kept(false, false, &disagreeing, &headed("smpte2084")).is_ok());
+        assert!(label_kept(true, false, &disagreeing, &headed("smpte2084")).is_err());
+    }
+
+    #[test]
+    fn an_rgb_original_is_removed_only_for_the_matrix_chosen_for_it() {
+        let had = Label {
+            matrix: Some("gbr".into()),
+            rgb: Some((1920, 1080)),
+            ..Label::default()
+        };
+        let has = |matrix: Option<&str>| Label {
+            matrix: matrix.map(Into::into),
+            ..Label::default()
+        };
+        assert!(label_kept(false, true, &had, &has(Some("bt709"))).is_ok());
+        for wrong in [None, Some("smpte170m")] {
+            assert!(
+                label_kept(false, true, &had, &has(wrong)).is_err(),
+                "{wrong:?}"
+            );
+        }
+        let relabelled = Label {
+            false_rgb: true,
+            ..has(Some("bt709"))
+        };
+        assert!(label_kept(false, true, &had, &relabelled).is_err());
     }
 
     #[test]
@@ -1574,7 +1612,7 @@ mod tests {
             ..Label::default()
         };
         let kept = |had: (&str, &str), has: (&str, &str)| {
-            label_kept(false, &with(had.0, had.1), &with(has.0, has.1)).is_ok()
+            label_kept(false, false, &with(had.0, had.1), &with(has.0, has.1)).is_ok()
         };
         assert!(kept(("bt709", "bt709"), ("", "")));
         assert!(kept(("", ""), ("bt2020", "bt2020nc")));
@@ -1583,7 +1621,9 @@ mod tests {
         assert!(!kept(("bt2020", ""), ("", "")));
         assert!(!kept(("", "ictcp"), ("", "bt2020nc")));
         assert!(!kept(("", "bt2020nc"), ("", "")));
-        assert!(kept(("", "gbr"), ("", "bt709")));
+        // A copy of RGB pictures stays labelled as RGB.
+        assert!(kept(("", "gbr"), ("", "gbr")));
+        assert!(!kept(("", "gbr"), ("", "bt709")));
     }
 
     #[test]

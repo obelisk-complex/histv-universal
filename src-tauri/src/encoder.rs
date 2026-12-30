@@ -1732,7 +1732,7 @@ fn refuse_copy(
 
 /// A copy keeps a header's label only in its own header, so it is written there.
 fn label_copy_args(probe: &crate::probe::ProbeResult) -> Vec<String> {
-    if probe.label.from_header {
+    if probe.label.from_header || probe.label.false_rgb {
         probe.label.options()
     } else {
         Vec::new()
@@ -1742,7 +1742,14 @@ fn label_copy_args(probe: &crate::probe::ProbeResult) -> Vec<String> {
 /// Decoded pictures carry no label their stream does not state, so a
 /// header's is put on them ahead of every other filter.
 fn label_pictures(args: &mut Vec<String>, probe: &crate::probe::ProbeResult) {
-    let filter = probe.label.filter().filter(|_| probe.label.from_header);
+    let mut label = probe.label.clone();
+    // `convert_rgb` states the matrix. A tonemap reads the source's.
+    if label.yuv_matrix().is_some() && !tonemaps(args) {
+        label.matrix = None;
+    }
+    let filter = label
+        .filter()
+        .filter(|_| label.from_header || label.false_rgb);
     let Some(filter) = filter else {
         return;
     };
@@ -1754,6 +1761,39 @@ fn label_pictures(args: &mut Vec<String>, probe: &crate::probe::ProbeResult) {
             args.splice(at..at, ["-vf".to_string(), filter]);
         }
     }
+}
+
+fn tonemaps(args: &[String]) -> bool {
+    args.iter().any(|a| a.contains("zscale"))
+}
+
+/// Converts RGB pictures to YUV by a stated matrix, which the output states
+/// too. ffmpeg would use BT.601 at any size and, on 8.1, could label the result
+/// RGB. It goes ahead of every other filter; 4:4:4 mixes no lines, so the
+/// fields of interlaced pictures stay apart.
+fn convert_rgb(args: &mut Vec<String>, probe: &crate::probe::ProbeResult) {
+    let Some(matrix) = probe.label.yuv_matrix().filter(|_| !tonemaps(args)) else {
+        return;
+    };
+    let after = |flag: &str| args.iter().position(|a| a == flag).map(|at| at + 1);
+    let ten = after("-pix_fmt").is_some_and(|at| args[at].contains("10"));
+    let format = if ten { "yuv444p10le" } else { "yuv444p" };
+    // The scale filter calls BT.2020 `bt2020`.
+    let scaler = if matrix == "bt2020nc" {
+        "bt2020"
+    } else {
+        matrix
+    };
+    let convert = format!(
+        "scale=out_color_matrix={scaler}:out_range=tv,format={format},\
+         setparams=colorspace={matrix}:range=tv"
+    );
+    match after("-vf") {
+        Some(at) => args[at] = format!("{convert},{}", args[at]),
+        None => insert_before_output(args, &["-vf".to_string(), convert]),
+    }
+    let stated = ["-colorspace", matrix, "-color_range", "tv"].map(String::from);
+    insert_before_output(args, &stated);
 }
 
 /// The options that label a VAAPI encode of pictures decoded on the card, which
@@ -3725,6 +3765,7 @@ async fn encode_single_file(
         // A source VAAPI cannot decode is decoded in software and uploaded.
         let software_decode = (vaapi_hevc && !bsf_has_size)
             || !orientation.is_upright()
+            || queue[idx].probe.label.rgb.is_some()
             || !vaapi_decodes(&item_video_codec, &item_pix_fmt);
         let uses_vaapi_hwaccel_decode = is_vaapi_encoder(file_encoder)
             && file_pix_fmt == "p010le"
@@ -3807,6 +3848,9 @@ async fn encode_single_file(
             crate::fidelity::pad_even(&mut ffmpeg_args);
         }
         crate::fidelity::keep_args(&mut ffmpeg_args, fields);
+        if !is_copy {
+            convert_rgb(&mut ffmpeg_args, &queue[idx].probe);
+        }
         if drops_dovi {
             no_dovi_record_args(&mut ffmpeg_args);
         }
@@ -4080,6 +4124,7 @@ async fn encode_single_file(
                     crate::fidelity::pad_even(&mut sw_args);
                 }
                 crate::fidelity::keep_args(&mut sw_args, fields);
+                convert_rgb(&mut sw_args, &queue[idx].probe);
                 if drops_dovi {
                     no_dovi_record_args(&mut sw_args);
                 }

@@ -861,3 +861,162 @@ fn a_track_whose_data_cannot_be_read_keeps_the_original() {
         assert!(out.contains("1 of 2 audio tracks"), "{flags:?}: {out}");
     }
 }
+
+/// The first picture of `path` as RGB, a YUV one converted by `matrix`, then
+/// averaged over blocks, which leaves colour and takes out coding noise.
+fn rgb(path: &Path, matrix: &str) -> Vec<u8> {
+    let filter = match matrix {
+        "" => "format=rgb24".to_string(),
+        "bt2020nc" => "scale=in_color_matrix=bt2020:in_range=tv,format=rgb24".to_string(),
+        m => format!("scale=in_color_matrix={m}:in_range=tv,format=rgb24"),
+    };
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-i"])
+        .arg(path)
+        .args(["-frames:v", "1", "-vf"])
+        .arg(format!("{filter},scale=32:18:flags=area"))
+        .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(!out.stdout.is_empty(), "{}", path.display());
+    out.stdout
+}
+
+/// The mean difference between two pictures, out of 255.
+fn difference(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+/// RGB colour bars in `codec`, the header stating `header` as primaries and
+/// curve.
+fn rgb_bars(dir: &Path, name: &str, size: &str, codec: &[&str], header: Option<&str>) -> PathBuf {
+    let bars = format!("rgbtestsrc=s={size}:r=25:d=1");
+    let src = dir.join(name);
+    let plain = dir.join(format!("plain.{}", name.rsplit('.').next().unwrap()));
+    let made = if header.is_some() { &plain } else { &src };
+    ffmpeg(&[&["-f", "lavfi", "-i", &bars][..], codec].concat(), made);
+    if let Some(primaries) = header {
+        let from = plain.to_str().unwrap().to_string();
+        let args = ["-i", &from, "-c", "copy", "-color_primaries", primaries];
+        ffmpeg(&[&args[..], &["-color_trc", "bt709"]].concat(), &src);
+        std::fs::remove_file(plain).unwrap();
+    }
+    src
+}
+
+#[test]
+fn rgb_video_keeps_its_colours_and_says_how_to_show_them() {
+    // Intra only, so the source is large enough to be re-encoded.
+    const X264: &[&str] = &[
+        "-pix_fmt",
+        "rgb24",
+        "-c:v",
+        "libx264rgb",
+        "-qp",
+        "0",
+        "-g",
+        "1",
+    ];
+    for (name, size, codec, header, matrix) in [
+        ("sd.mkv", "320x180", X264, None, "smpte170m"),
+        ("hd.mkv", "1280x720", X264, None, "bt709"),
+        ("headed.mkv", "320x180", X264, Some("bt709"), "smpte170m"),
+        ("wide.mkv", "320x180", X264, Some("bt2020"), "bt2020nc"),
+        ("moving.gif", "1280x720", &[][..], None, "bt709"),
+    ] {
+        for encoder in ["libx265", "libx264"] {
+            let Some((home, dir)) = case() else { return };
+            let src = rgb_bars(dir.path(), name, size, codec, header);
+            let had = rgb(&src, "");
+            let kept = dir.path().join("kept");
+            std::fs::copy(&src, &kept).unwrap();
+            let out = replace(home.path(), &src, &["-e", encoder, "-b", "0.25"]);
+            let new = ["mkv", "mp4"].map(|e| src.with_extension(e));
+            let new = new.iter().find(|p| p.exists()).expect(&out);
+            let what = format!("{name} {encoder}: {out}");
+            assert!(
+                std::fs::read(new).unwrap() != std::fs::read(&kept).unwrap(),
+                "{what}"
+            );
+            assert_eq!(frame_value(new, "color_space"), matrix, "{what}");
+            let off = difference(&had, &rgb(new, matrix));
+            assert!(off < 2.5, "{off}: {what}");
+        }
+    }
+}
+
+/// The measure above tells a picture converted by the wrong matrix from a
+/// right one.
+#[test]
+fn a_wrong_matrix_shows_in_the_colours() {
+    let Some((_home, dir)) = case() else { return };
+    let codec = ["-pix_fmt", "rgb24", "-c:v", "libx264rgb", "-qp", "0"];
+    let src = rgb_bars(dir.path(), "src.mkv", "1280x720", &codec, None);
+    let wrong = dir.path().join("wrong.mkv");
+    let filter = "scale=out_color_matrix=bt601:out_range=tv,format=yuv444p";
+    let from = src.to_str().unwrap().to_string();
+    let args = ["-i", &from, "-vf", filter, "-c:v", "libx264", "-qp", "0"];
+    ffmpeg(&args, &wrong);
+    let off = difference(&rgb(&src, ""), &rgb(&wrong, "bt709"));
+    assert!(off > 4.0, "{off}");
+}
+
+/// ProRes whose frames carry colour code 0, which ffprobe reports as `gbr`.
+fn prores_code_0(dir: &Path, header: bool) -> PathBuf {
+    let labelled = dir.join("labelled.mov");
+    let source = "smptehdbars=s=1280x720:r=25:d=1";
+    let label = "format=yuv422p10le,setparams=color_primaries=bt709:color_trc=bt709\
+                 :colorspace=bt709:range=tv";
+    let args = [
+        "-f",
+        "lavfi",
+        "-i",
+        source,
+        "-vf",
+        label,
+        "-c:v",
+        "prores_ks",
+    ];
+    ffmpeg(&args, &labelled);
+    let src = dir.join(if header { "film.mov" } else { "film.mkv" });
+    let from = labelled.to_str().unwrap().to_string();
+    let unsaid = "prores_metadata=color_primaries=unknown:color_trc=unknown:colorspace=unknown";
+    let mut args = vec!["-i", &from, "-c", "copy", "-bsf:v", unsaid];
+    if !header {
+        args.extend(["-color_primaries", "unknown", "-color_trc", "unknown"]);
+        args.extend(["-colorspace", "unknown"]);
+    }
+    ffmpeg(&args, &src);
+    std::fs::remove_file(labelled).unwrap();
+    assert_eq!(frame_value(&src, "color_space"), "gbr");
+    src
+}
+
+#[test]
+fn yuv_video_is_never_relabelled_rgb() {
+    for header in [true, false] {
+        for flags in [ENCODE, COPY] {
+            let Some((home, dir)) = case() else { return };
+            let src = prores_code_0(dir.path(), header);
+            let had = header_value(&src, "color_space");
+            let out = replace(home.path(), &src, flags);
+            let new = ["mov", "mkv"].map(|e| src.with_extension(e));
+            let new = new.iter().find(|p| p.exists()).expect(&out);
+            let what = format!("header {header} {flags:?}: {out}");
+            if header {
+                assert_eq!(header_value(new, "color_space"), had, "{what}");
+            } else {
+                assert_ne!(header_value(new, "color_space"), "gbr", "{what}");
+            }
+            if flags == ENCODE {
+                assert_ne!(frame_value(new, "color_space"), "gbr", "{what}");
+            }
+        }
+    }
+}
