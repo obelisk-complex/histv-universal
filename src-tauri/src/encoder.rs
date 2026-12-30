@@ -1758,30 +1758,29 @@ fn cannot_write_message(name: &str, dir: &std::path::Path, e: &std::io::Error) -
 
 /// Move the Dolby Vision MP4 over the HDR10 encode. A failed rename leaves
 /// that encode in place, and so does a picture order that could not be
-/// matched to the Dolby Vision data.
+/// matched to the Dolby Vision data. Returns the line that says what happened:
+/// `preserved` once the package is in place.
 #[cfg(feature = "dovi")]
 fn swap_in_dv_output(
     dv_staging: &std::path::Path,
     temp_output_file: &std::path::Path,
     order_unverified: bool,
+    preserved: &str,
     loss: &mut MetadataLoss,
-    sink: &dyn EventSink,
-) -> bool {
+) -> Result<String, String> {
     if order_unverified {
         loss.dovi("Dolby Vision frame order unverified");
-        sink.log("  DV: Picture order unverified - output has HDR10 only");
         let _ = std::fs::remove_file(dv_staging);
-        return false;
+        return Err("DV: Picture order unverified - output has HDR10 only".into());
     }
     if let Err(e) = crate::output_install::install(dv_staging, temp_output_file) {
         loss.dovi(format!("Dolby Vision output could not be renamed ({e})"));
-        sink.log(&format!(
-            "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
-        ));
         let _ = std::fs::remove_file(dv_staging);
-        return false;
+        return Err(format!(
+            "WARNING: Could not rename DV output: {e} - output has HDR10 only"
+        ));
     }
-    true
+    Ok(preserved.to_string())
 }
 
 /// Post-encode processing: DV/HDR10+ metadata injection, size check, MKV tag
@@ -1849,15 +1848,17 @@ async fn handle_post_encode(
             );
             match crate::suspend::scope(batch_control, step).await {
                 Ok(result) if result.success => {
-                    sink.log(&format!("  {}", result.message));
-                    write_log(log_writer, &format!("  {}", result.message));
-                    packaged = swap_in_dv_output(
+                    let swapped = swap_in_dv_output(
                         &dv_staging,
                         temp_output_file,
                         result.order_unverified,
+                        &result.message,
                         loss,
-                        sink,
                     );
+                    packaged = swapped.is_ok();
+                    let line = format!("  {}", swapped.unwrap_or_else(|line| line));
+                    sink.log(&line);
+                    write_log(log_writer, &line);
                 }
                 Ok(result) => {
                     // MP4Box failed — fall through with original encode (HDR10 fallback)
@@ -6473,9 +6474,14 @@ mod tests {
         let packaged = dir.path().join("a.histv-dv.mp4");
         std::fs::write(&encode, b"hdr10 encode").unwrap();
         std::fs::write(&packaged, b"wrong pictures").unwrap();
-        let sink = crate::test_helpers::CapturingSink::new();
         let mut loss = MetadataLoss::default();
-        swap_in_dv_output(&packaged, &encode, true, &mut loss, &sink);
+        let preserved = "Dolby Vision preserved";
+        let said = swap_in_dv_output(&packaged, &encode, true, preserved, &mut loss);
+        let line = said.unwrap_err();
+        assert!(
+            line.contains("HDR10 only") && !line.contains(preserved),
+            "{line}"
+        );
         assert_eq!(std::fs::read(&encode).unwrap(), b"hdr10 encode");
         assert!(!packaged.exists());
         assert!(!loss.is_empty());
@@ -6488,10 +6494,10 @@ mod tests {
         let encode = dir.path().join("a.histv-tmp.mp4");
         std::fs::write(&encode, b"hdr10 encode").unwrap();
         // No staged file, so the rename over the encode fails.
-        let sink = crate::test_helpers::CapturingSink::new();
         let mut loss = MetadataLoss::default();
         let missing = dir.path().join("missing.mp4");
-        swap_in_dv_output(&missing, &encode, false, &mut loss, &sink);
+        let said = swap_in_dv_output(&missing, &encode, false, "preserved", &mut loss);
+        assert!(said.unwrap_err().contains("HDR10 only"));
         assert!(!loss.is_empty(), "a failed swap loses Dolby Vision");
         assert_eq!(std::fs::read(&encode).unwrap(), b"hdr10 encode");
     }
