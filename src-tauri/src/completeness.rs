@@ -712,7 +712,13 @@ async fn same_picture_changes(
         let meter = Meter::new(check, sink, "Checking the new file's picture");
         let has = pictures(check, check.output, control, meter).await?;
         let has_orders = orders(&has);
-        if !check.may_lose_fields && had_orders.iter().any(|o| !has_orders.contains(o)) {
+        // A source of both orders is written as one, so there it is only
+        // required that the output is still interlaced.
+        let lacks = match had_orders[..] {
+            [_, _, ..] => has_orders.is_empty(),
+            _ => had_orders.iter().any(|o| !has_orders.contains(o)),
+        };
+        if !check.may_lose_fields && lacks {
             return Err("the output loses the interlacing or its field order".into());
         }
         let has_shapes = shapes(&has);

@@ -118,9 +118,12 @@ async fn probe(path: &Path, args: &[&str]) -> Result<String, String> {
     Err(format!("the video's details could not be read ({why})"))
 }
 
-/// The field order of an interlaced source, "tff" or "bff": `None` for a
-/// progressive one. The decoder's word goes before the file's.
+/// The field order of an interlaced source, "tff", "bff" or `BOTH_ORDERS`:
+/// `None` for a progressive one. The decoder's word goes before the file's.
 pub type Fields = Option<&'static str>;
+
+/// A source that holds pictures of both field orders.
+pub const BOTH_ORDERS: &str = "both";
 
 pub async fn fields(path: &Path) -> Result<Fields, String> {
     let out = probe(
@@ -177,8 +180,7 @@ pub(crate) async fn fields_throughout(
         // Only the file's header says it is interlaced, if anything does.
         [] => opening,
         [only] => Some(only),
-        // One order is written throughout: `Loss::FieldOrder`.
-        _ => opening.or(Some("tff")),
+        _ => Some(BOTH_ORDERS),
     })
 }
 
@@ -236,17 +238,31 @@ fn keep_fields_apart(args: &mut Vec<String>, order: &str) {
     if filter.is_some_and(|i| args[i].contains("scale_vaapi")) {
         return;
     }
+    let tonemaps = filter.filter(|&i| args[i].contains("zscale"));
+    // `setfield` states the order of a source that has one. Where it has both,
+    // `fieldorder` moves the pictures of one by a line to make them the other.
+    // It takes no 4:2:0, so it is given every line of colour.
+    let one_order = if order == BOTH_ORDERS {
+        let full = pix_fmt.as_deref().is_some_and(|p| chroma(p) == (1, 1));
+        // A tonemap reads an HDR source, which keeps its depth until then.
+        let ten = tonemaps.is_some() || pix_fmt.as_deref().is_some_and(|p| p.contains("10"));
+        let across = if full { "444" } else { "422" };
+        let depth = if ten { "10le" } else { "" };
+        format!("scale=interl=1,format=yuv{across}p{depth},fieldorder=tff,setfield=tff")
+    } else {
+        format!("setfield={order}")
+    };
     // The tonemap chain converts colour several times over, so each field
     // goes through it as a picture of its own.
-    if let Some(i) = filter.filter(|&i| args[i].contains("zscale")) {
+    if let Some(i) = tonemaps {
         let first = if order == "bff" { "bottom" } else { "top" };
         args[i] = format!(
-            "setfield={order},separatefields,{},weave=first_field={first}",
+            "{one_order},separatefields,{},weave=first_field={first}",
             args[i]
         );
         return;
     }
-    let mut first = format!("setfield={order},scale=interl=1");
+    let mut first = format!("{one_order},scale=interl=1");
     // Without it, the scaler converts to what the next filter asks for.
     if let Some(pix_fmt) = &pix_fmt {
         first.push_str(&format!(",format={pix_fmt}"));

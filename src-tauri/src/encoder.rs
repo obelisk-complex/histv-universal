@@ -2813,6 +2813,12 @@ async fn encode_single_file(
         }
     };
     let interlaced = fields.is_some();
+    if fields == Some(crate::fidelity::BOTH_ORDERS) {
+        let msg =
+            "  Interlaced: the field order changes partway, so one order is written throughout";
+        sink.log(msg);
+        write_log(log_writer, msg);
+    }
     // Only libx264 is known to keep interlacing.
     let codec = crate::fidelity::codec_of(&resolved);
     if encodes && interlaced && codec != "H.264" {

@@ -842,14 +842,155 @@ fn interlacing_that_begins_late_is_kept() {
     }
 }
 
-/// One order is written throughout.
+/// FFV1 parts of 40 frames each, interlaced "tff" or "bff" or progressive
+/// ("prog"). Every field is one flat shade, rising with time, and its colour
+/// alternates with it. `hdr` labels the picture HLG.
+fn timed_fields(c: &Case, pix_fmt: &str, parts: &[&str], hdr: bool) -> PathBuf {
+    let src = c.path("film.mkv");
+    let list = c.path("parts.txt");
+    let scale = if pix_fmt.ends_with("10le") { 4 } else { 1 };
+    // Strong colour clips when tonemapped, which would hide small differences.
+    let (odd, even) = if hdr { (140, 116) } else { (240, 90) };
+    let mut listed = String::new();
+    for (n, order) in parts.iter().enumerate() {
+        let part = c.path(&format!("part{n}.mkv"));
+        listed.push_str(&format!("file 'part{n}.mkv'\n"));
+        let start = n * 80;
+        let shades = |luma: &str, t: &str| {
+            format!(
+                "format={pix_fmt},geq=lum='(16+{start}+{luma})*{scale}'\
+                 :cb='if(mod({t},2),{odd},{even})*{scale}':cr='if(mod({t},2),{even},{odd})*{scale}'"
+            )
+        };
+        let filter = match *order {
+            "prog" => format!(
+                "nullsrc=s=320x240:r=25:d=1.6,{},setfield=prog",
+                shades("2*N", "0")
+            ),
+            order => {
+                let first = if order == "tff" { "top" } else { "bottom" };
+                format!(
+                    "nullsrc=s=320x240:r=50:d=1.6,{},tinterlace=mode=interleave_{first}:flags=0,\
+                     setfield={order}",
+                    shades("N", "N")
+                )
+            }
+        };
+        let filter = if hdr {
+            format!(
+                "{filter},setparams=color_primaries=bt2020:color_trc=arib-std-b67\
+                 :colorspace=bt2020nc"
+            )
+        } else {
+            filter
+        };
+        ffmpeg(
+            &["-f", "lavfi", "-i", &filter, "-c:v", "ffv1", "-level", "3"],
+            &part,
+        );
+    }
+    std::fs::write(&list, listed).unwrap();
+    ffmpeg(&["-f", "concat", "-i", text(&list), "-c", "copy"], &src);
+    src
+}
+
+/// The brightness and the two colour means of each field, in the order the
+/// frames say they are shown.
+fn field_means(video: &Path) -> Vec<[f64; 3]> {
+    field_means_after(video, "separatefields")
+}
+
+fn field_means_after(video: &Path, filter: &str) -> Vec<[f64; 3]> {
+    let filter = format!("{filter},signalstats,metadata=mode=print:file=-");
+    #[rustfmt::skip]
+    let out = run("ffmpeg", &[
+        "-nostdin", "-v", "error", "-i", text(video), "-vf", &filter, "-f", "null", "-",
+    ]);
+    let of = |key: &str| -> Vec<f64> {
+        let key = format!("lavfi.signalstats.{key}=");
+        out.lines()
+            .filter_map(|l| l.strip_prefix(&key)?.parse().ok())
+            .collect()
+    };
+    let (y, u, v) = (of("YAVG"), of("UAVG"), of("VAVG"));
+    y.iter()
+        .zip(u)
+        .zip(v)
+        .map(|((&y, u), v)| [y, u, v])
+        .collect()
+}
+
 #[test]
-fn a_field_order_that_changes_keeps_the_original() {
-    let flags = ["-e", "libx264", "--container", "mkv"];
+fn a_field_order_that_changes_is_written_as_one_order() {
+    // HEVC is asked for so that the H.264 source is not copied.
+    let flags = [
+        "-e",
+        "libx264",
+        "-c",
+        "hevc",
+        "--container",
+        "mkv",
+        "-b",
+        "0.15",
+    ];
+    for (pix_fmt, parts) in [
+        ("yuv420p", &["tff", "bff"][..]),
+        ("yuv420p", &["bff", "prog", "tff"]),
+        ("yuv422p", &["tff", "prog", "bff"]),
+        ("yuv420p10le", &["tff", "prog", "bff"]),
+        ("yuv444p", &["bff", "tff"]),
+    ] {
+        let Some(c) = case() else { return };
+        let src = timed_fields(&c, pix_fmt, parts, false);
+        let had = field_means(&src);
+        assert_eq!(had.len(), 80 * parts.len(), "{pix_fmt} {parts:?}");
+        assert_eq!(field_counts(&src).1, 40, "{pix_fmt} {parts:?}");
+        let (out, log) = c.converts(&src, &flags, "mkv");
+        assert!(log.contains("-c:v libx264"), "{log}");
+        assert_eq!(probed(&out, "pix_fmt"), pix_fmt, "{log}");
+        assert_eq!(field_counts(&out), (40 * parts.len(), 0), "{log}");
+        let has = field_means(&out);
+        assert_eq!(has.len(), had.len(), "{log}");
+        for (n, (had, has)) in had.iter().zip(&has).enumerate() {
+            // The same field at the same moment, colour and all.
+            assert!(
+                had.iter().zip(has).all(|(a, b)| (a - b).abs() < 8.0),
+                "{pix_fmt} {parts:?} field {n}: {had:?} became {has:?}: {log}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_field_order_that_changes_is_tonemapped_in_time_order() {
     let Some(c) = case() else { return };
-    let src = joined_source(&c, &["tff", "bff"]);
-    assert_eq!(field_counts(&src), (100, 100));
-    c.keeps(&src, &flags, "field order");
+    let src = timed_fields(&c, "yuv420p10le", &["tff", "prog", "bff"], true);
+    let flags = [
+        "-e",
+        "libx264",
+        "--no-hdr",
+        "--container",
+        "mkv",
+        "-b",
+        "0.15",
+    ];
+    // What each source field tonemaps to on its own, in time order.
+    let wanted = field_means_after(
+        &src,
+        "separatefields,zscale=t=linear,tonemap=hable:desat=0,\
+         zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le",
+    );
+    let (out, log) = c.converts(&src, &flags, "mkv");
+    assert!(log.contains("tonemap"), "{log}");
+    assert_eq!(field_counts(&out), (120, 0), "{log}");
+    let has = field_means(&out);
+    assert_eq!((wanted.len(), has.len()), (240, 240), "{log}");
+    for (n, (a, b)) in wanted.iter().zip(&has).enumerate() {
+        assert!(
+            a.iter().zip(b).all(|(a, b)| (a - b).abs() < 8.0),
+            "field {n}: {a:?} became {b:?}: {log}"
+        );
+    }
 }
 
 #[test]
@@ -889,6 +1030,15 @@ async fn an_output_without_the_interlacing_is_refused() {
     let why = verified(&src, &out).await;
     assert_eq!(
         why,
+        Err("the output loses the interlacing or its field order".to_string())
+    );
+    let src = joined_source(&c, &["tff", "bff"]);
+    ffmpeg(
+        &["-i", text(&src), "-vf", "setfield=prog", "-c:v", "libx264"],
+        &out,
+    );
+    assert_eq!(
+        verified(&src, &out).await,
         Err("the output loses the interlacing or its field order".to_string())
     );
 }
