@@ -1253,15 +1253,22 @@ pub fn preflight_scan(queue: &[QueueItem]) -> Vec<PreflightWarning> {
             continue;
         }
 
-        // Dolby Vision files without MP4Box
-        if let Some(profile) = item.probe.dovi_profile {
+        if dovi_picture_is_ipt(&item.probe) {
+            warnings.push(PreflightWarning {
+                file_name: item.file_name.clone(),
+                source_type: format!(
+                    "Dolby Vision Profile {}",
+                    item.probe.dovi_profile.unwrap_or_default()
+                ),
+                best_possible: "Stream copy".to_string(),
+                actual_outcome: "Not converted if re-encoded".to_string(),
+                missing_tool: None,
+            });
+        } else if let Some(profile) = item.probe.dovi_profile {
+            // Dolby Vision files without MP4Box
             if !caps.can_package_dovi_mp4 {
                 let source_type = format!("Dolby Vision Profile {}", profile);
-                let actual = if profile == 5 {
-                    "HDR10 fallback (Profile 5 → 8.1 conversion requires MP4Box)".to_string()
-                } else {
-                    "HDR10 fallback (DV tools not found)".to_string()
-                };
+                let actual = "HDR10 fallback (DV tools not found)".to_string();
                 let best = "Full DV preservation".to_string();
                 warnings.push(PreflightWarning {
                     file_name: item.file_name.clone(),
@@ -1271,7 +1278,6 @@ pub fn preflight_scan(queue: &[QueueItem]) -> Vec<PreflightWarning> {
                     missing_tool: Some("MP4Box".to_string()),
                 });
             }
-            // Profile 5 with tools available: auto-converted to 8.1, no warning needed
         }
     }
 
@@ -1332,6 +1338,18 @@ impl OutputRange {
     }
 }
 
+/// Whether the pictures are in Dolby Vision's IPT colours (profiles 5 and
+/// 10.0). Nothing here converts them, so they can only be copied.
+pub fn dovi_picture_is_ipt(probe: &crate::probe::ProbeResult) -> bool {
+    match probe.dovi_profile {
+        Some(5) => true,
+        Some(10) => probe.dovi_bl_compat_id == Some(0),
+        _ => false,
+    }
+}
+
+const P5_NOT_ENCODED: &str = "Dolby Vision profile 5 colours cannot be re-encoded";
+
 /// Whether the base layer of a Dolby Vision file is a picture on its own.
 /// Without one, dropping Dolby Vision breaks the output: profile 5, and any
 /// stream whose record names no compatible base.
@@ -1367,7 +1385,10 @@ pub fn mark_kept_originals(
         let Some(profile) = item.probe.dovi_profile else {
             continue;
         };
-        if item.status != QueueItemStatus::Pending || dovi_droppable(&item.probe) {
+        if item.status != QueueItemStatus::Pending
+            || dovi_droppable(&item.probe)
+            || dovi_picture_is_ipt(&item.probe)
+        {
             continue;
         }
         let ours = |w: &PreflightWarning| w.file_name == item.file_name;
@@ -2099,14 +2120,6 @@ async fn handle_post_encode(
                         final_output_str
                     ));
                     write_log(log_writer, &format!("  Remuxed to {}", ext.to_uppercase()));
-                    if ext == "mp4" && queue[idx].probe.dovi_profile == Some(5) {
-                        loss.dovi(P5_ENTRY_LOST);
-                        if is_replace_mode {
-                            let _ = std::fs::remove_file(temp_output_file);
-                            refuse_replace(idx, queue, loss, log_writer, write_log, sink);
-                            return false;
-                        }
-                    }
                 }
                 _ => {
                     if let Some(ref o) = remux_status {
@@ -3019,6 +3032,17 @@ async fn encode_single_file(
     sink.log(&log_msg);
     write_log(log_writer, &log_msg);
 
+    let decision = encode_decision(
+        &item_full_path,
+        &queue[idx].probe,
+        &resolved.source_family,
+        settings,
+    );
+    if !matches!(decision, EncodeDecision::Copy) && dovi_picture_is_ipt(&queue[idx].probe) {
+        refuse_copy(idx, queue, P5_NOT_ENCODED, log_writer, write_log, sink);
+        return EncodeFileResult::Failed;
+    }
+
     if tonemap_filter.is_some() {
         sink.log("  HDR → SDR: tonemapping with Hable curve");
     }
@@ -3113,13 +3137,6 @@ async fn encode_single_file(
         }
     }
     let mut temp_guard = RemoveOnDrop(Some(temp_output_file.clone()));
-
-    let decision = encode_decision(
-        &item_full_path,
-        &queue[idx].probe,
-        &resolved.source_family,
-        settings,
-    );
 
     if let Some(why) = unable.filter(|_| !matches!(decision, EncodeDecision::Copy)) {
         return refuse_software(idx, queue, &why, log_writer, write_log, sink);
@@ -3634,7 +3651,7 @@ async fn encode_single_file(
                 }
             };
             let colour_trc = if is_dovi_tier1 {
-                "smpte2084" // DV Profile 5→8.1 always uses PQ
+                "smpte2084" // Dolby Vision packaging uses PQ
             } else {
                 match queue[idx].probe.color_transfer.as_str() {
                     "smpte2084" => "smpte2084",

@@ -167,6 +167,30 @@ fn dovi_profile(video: &Path) -> String {
     profile.map_or(String::new(), |p| p.to_string())
 }
 
+/// Profile 5 with an RPU on every picture, which packaging accepts.
+const P5_RPU: &[u8] = include_bytes!("fixtures/dv_p5_rpu.mp4");
+
+#[test]
+fn a_profile_5_re_encode_is_never_written() {
+    let modes: [&[&str]; 3] = [&[], &["--no-hdr"], &["--compat"]];
+    for mode in modes {
+        let flags = [mode, &["-b", "0.05", "-e", "libx265"]].concat();
+        let Some((home, dir)) = case() else { return };
+        let src = dir.path().join("film.mp4");
+        std::fs::write(&src, P5_RPU).unwrap();
+        for out in [
+            replace(home.path(), &src, &flags),
+            delete_source(home.path(), &src, &flags),
+        ] {
+            assert!(std::fs::read(&src).unwrap() == P5_RPU, "{mode:?}: {out}");
+            assert!(out.contains("Dolby Vision profile 5 colours"), "{out}");
+        }
+        for written in ["converted/film.mp4", "converted/film.mkv"] {
+            assert!(!dir.path().join(written).exists(), "{mode:?}");
+        }
+    }
+}
+
 #[test]
 fn a_dolby_vision_file_with_no_base_picture_is_never_replaced() {
     for flags in [["--no-hdr", "-b"], ["--compat", "-b"]] {

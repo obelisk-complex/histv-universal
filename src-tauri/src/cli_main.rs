@@ -645,11 +645,17 @@ fn print_dry_run_plan(
         let caps = histv_lib::dovi_tools::capabilities();
         let dv_count = probed_items
             .iter()
-            .filter(|item| item.probe.dovi_profile.is_some())
+            .filter(|item| {
+                item.probe.dovi_profile.is_some() && !encoder::dovi_picture_is_ipt(&item.probe)
+            })
             .count();
         let dv5_count = probed_items
             .iter()
-            .filter(|item| item.probe.dovi_profile == Some(5))
+            .zip(decisions.iter())
+            .filter(|(item, decision)| {
+                !matches!(decision, EncodeDecision::Copy)
+                    && encoder::dovi_picture_is_ipt(&item.probe)
+            })
             .count();
         let hdr10plus_count = probed_items
             .iter()
@@ -666,7 +672,7 @@ fn print_dry_run_plan(
         }
         if dv5_count > 0 {
             eprintln!(
-                "  {yellow}{}WARNING:{reset} {} DV Profile 5 file{} will be encoded as HDR10 without mastering metadata",
+                "  {yellow}{}WARNING:{reset} {} Dolby Vision profile 5 file{} will not be converted",
                 bold, dv5_count, if dv5_count == 1 { "" } else { "s" },
             );
         }
@@ -696,6 +702,7 @@ fn print_dry_run_plan(
                     && !dovi_kept
                     && item.probe.dovi_profile.is_some()
                     && !encoder::dovi_droppable(&item.probe)
+                    && !encoder::dovi_picture_is_ipt(&item.probe)
             })
             .count();
         let replace = matches!(args.output_mode, cli::OutputMode::Replace);

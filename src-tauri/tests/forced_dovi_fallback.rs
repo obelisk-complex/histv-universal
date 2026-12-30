@@ -111,7 +111,7 @@ async fn check(root: &Path, cases: &[Case]) {
                 item.probe.is_hdr = true;
                 item.probe.color_transfer = "smpte2084".into();
                 item.probe.dovi_profile = Some(profile);
-                item.probe.dovi_bl_compat_id = Some(u8::from(profile == 8));
+                item.probe.dovi_bl_compat_id = Some(if profile == 7 { 6 } else { 1 });
                 item.probe.video_bitrate_mbps = mbps;
                 item.probe.duration_secs = 0.0;
             }
@@ -224,7 +224,7 @@ case "$last" in *.mkv|*.mp4|*.hevc) printf encoded > "$last" ;; esac
             ("h264_nvenc", 8, NVENC, true),
             ("av1_nvenc", 8, &["av1_nvenc", "hevc_nvenc"], true),
             ("hevc_nvenc", 8, NVENC, false),
-            ("hevc_nvenc", 5, NVENC, false),
+            ("hevc_nvenc", 7, NVENC, false),
             ("av1_nvenc", 10, &["av1_nvenc"], true),
         ],
     )
@@ -236,7 +236,7 @@ case "$last" in *.mkv|*.mp4|*.hevc) printf encoded > "$last" ;; esac
     check(
         &root.join("no-mp4box"),
         &[
-            ("hevc_nvenc", 5, NVENC, false),
+            ("hevc_nvenc", 7, NVENC, false),
             ("av1_nvenc", 10, &["av1_nvenc"], false),
         ],
     )
