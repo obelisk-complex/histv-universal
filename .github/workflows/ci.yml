@@ -224,7 +224,7 @@ jobs:
   macos-timing:
     if: github.event_name == 'workflow_dispatch'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: dtolnay/rust-toolchain@67ef31d5b988238dd797d409d6f9574278e20537
@@ -240,28 +240,26 @@ jobs:
       - name: Build the tests
         working-directory: src-tauri
         run: cargo test --no-default-features --features cli,dovi,downloader --no-run
-      - name: Time each hardware encoder
-        timeout-minutes: 5
-        run: |
-          sysctl -n hw.ncpu hw.memsize
-          for round in 1 2 3; do for enc in hevc_videotoolbox h264_videotoolbox; do
-            s=$(date +%s)
-            perl -e 'alarm 25; exec @ARGV' ffmpeg -nostdin -v error -y -f lavfi -i color=black:s=1280x720:d=0.04:r=25 -frames:v 1 -pix_fmt nv12 -c:v $enc "$RUNNER_TEMP/t.mp4" && r=ok || r="exit $?"
-            echo "round $round $enc: $r, $(( $(date +%s) - s )) s"
-          done; done
-      - name: Run the slow tests and list what is running
-        timeout-minutes: 15
+      - name: Run the tests in CI's order and look at what waits
+        timeout-minutes: 25
         working-directory: src-tauri
         run: |
-          ( while sleep 5; do
-              echo "== $(date +%T) load $(sysctl -n vm.loadavg) swap $(sysctl -n vm.swapusage)"
-              ps -axo pid,etime,time,stat,command | grep -E 'histv-cli|ff(mpeg|probe) |VTEncoder' | grep -v grep | cut -c1-420
-            done ) > "$RUNNER_TEMP/ps.log" 2>&1 &
-          run() { s=$(date +%s); perl -e 'alarm shift; exec @ARGV' "$@" || echo "exit $?"; echo "== took $(( $(date +%s) - s )) s: $*"; }
-          features="--no-default-features --features cli,dovi,downloader"
-          run 240 cargo test $features --test data_loss rgb_video
-          HISTV_DETECT_SECS=3 run 240 cargo test $features --test data_loss rgb_video
-          run 300 cargo test $features --test fidelity -- a_
-      - name: What was running
+          log="$RUNNER_TEMP/waits.log"; : > "$log"
+          ( seen=" "
+            while sleep 5; do
+              echo "== $(date +%T) load $(sysctl -n vm.loadavg) $(sysctl -n vm.swapusage)"
+              ps -axo pid=,ppid=,etime=,time=,stat=,command= | grep -E ' [^ ]*(histv-cli|ffmpeg|ffprobe|VTEncoder[^ ]*)( |$)' | grep -v grep |
+              while read -r pid ppid etime rest; do
+                case "$etime" in 00:0?) continue ;; esac
+                echo "$pid $ppid $etime $rest" | cut -c1-600
+              done
+              for pid in $(ps -axo pid=,etime=,command= | grep -E '/(ffmpeg|ffprobe)( |$)' | awk '$2 !~ /^00:0/ {print $1}'); do
+                case "$seen" in *" $pid "*) continue ;; esac
+                seen="$seen$pid "
+                echo "-- stack of $pid"; sudo sample "$pid" 1 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -60
+              done
+            done ) > "$log" 2>&1 &
+          cargo test --no-default-features --features cli,dovi,downloader --no-fail-fast
+      - name: What waited
         if: always()
-        run: cat "$RUNNER_TEMP/ps.log"
+        run: head -c 3000000 "$RUNNER_TEMP/waits.log"
