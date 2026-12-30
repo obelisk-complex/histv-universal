@@ -1730,30 +1730,51 @@ fn refuse_copy(
     sink.queue_item_updated(idx, "NotConverted");
 }
 
-/// A copy loses a label held only by the container, so it is written into the
-/// stream.
+/// A copy keeps a header's label only in its own header, so it is written there.
 fn label_copy_args(probe: &crate::probe::ProbeResult) -> Vec<String> {
-    let label = probe.container_label.as_ref();
-    match label.and_then(|l| l.bitstream_filter(&probe.video_codec)) {
-        Some(filter) => vec!["-bsf:v".into(), filter],
-        None => Vec::new(),
+    if probe.label.from_header {
+        probe.label.options()
+    } else {
+        Vec::new()
     }
 }
 
 /// Decoded pictures carry no label their stream does not state, so a
-/// container's is put on them ahead of every other filter.
+/// header's is put on them ahead of every other filter.
 fn label_pictures(args: &mut Vec<String>, probe: &crate::probe::ProbeResult) {
-    let Some(label) = &probe.container_label else {
+    let filter = probe.label.filter().filter(|_| probe.label.from_header);
+    let Some(filter) = filter else {
         return;
     };
     match args.iter().position(|a| a == "-vf") {
-        Some(at) => args[at + 1] = format!("{},{}", label.filter(), args[at + 1]),
+        Some(at) => args[at + 1] = format!("{filter},{}", args[at + 1]),
         // Ahead of the output, which is last.
         None => {
             let at = args.len() - 1;
-            args.splice(at..at, ["-vf".to_string(), label.filter()]);
+            args.splice(at..at, ["-vf".to_string(), filter]);
         }
     }
+}
+
+/// The options that label a VAAPI encode of pictures decoded on the card, which
+/// ffmpeg 6.1 left unlabelled. A Dolby Vision file that states no label is given
+/// the one its compatibility id means.
+fn vaapi_colour_args(probe: &crate::probe::ProbeResult, is_dovi_tier1: bool) -> Vec<String> {
+    let mut label = probe.label.clone();
+    if is_dovi_tier1 {
+        // A packaged standard range base is BT.709, any other PQ or HLG.
+        let (primaries, transfer, matrix) = match probe.dovi_bl_compat_id {
+            Some(2) => ("bt709", "bt709", "bt709"),
+            Some(4) => ("bt2020", "arib-std-b67", "bt2020nc"),
+            _ => ("bt2020", "smpte2084", "bt2020nc"),
+        };
+        label.primaries.get_or_insert_with(|| primaries.into());
+        label.transfer.get_or_insert_with(|| transfer.into());
+        label.matrix.get_or_insert_with(|| matrix.into());
+    }
+    let mut args = label.options();
+    args.extend(["-color_range".into(), "tv".into()]);
+    args
 }
 
 /// Matroska refuses the `dvh1` and `dvhe` tags a Dolby Vision stream copied
@@ -3706,44 +3727,10 @@ async fn encode_single_file(
             && file_pix_fmt == "p010le"
             && tonemap_filter.is_none()
             && !software_decode;
-        let colour_metadata = if uses_vaapi_hwaccel_decode
-            && (is_dovi_tier1 || (item_is_hdr && preserve_hdr && !force_sdr))
-        {
-            // A packaged standard range base is BT.709, any other PQ or HLG.
-            let dovi_compat = queue[idx].probe.dovi_bl_compat_id;
-            let colour_primaries = if is_dovi_tier1 && dovi_compat != Some(2) {
-                "bt2020"
-            } else {
-                match queue[idx].probe.color_transfer.as_str() {
-                    "smpte2084" => "bt2020",
-                    "arib-std-b67" => "bt2020", // HLG also uses BT.2020
-                    _ => "bt709",               // fallback
-                }
-            };
-            let colour_trc = if is_dovi_tier1 && dovi_compat == Some(4) {
-                "arib-std-b67"
-            } else if is_dovi_tier1 && dovi_compat != Some(2) {
-                "smpte2084"
-            } else {
-                match queue[idx].probe.color_transfer.as_str() {
-                    "smpte2084" => "smpte2084",
-                    "arib-std-b67" => "arib-std-b67",
-                    _ => "bt709",
-                }
-            };
-            Some(ColourMetadata {
-                primaries: colour_primaries,
-                trc: colour_trc,
-                matrix: if colour_primaries == "bt709" {
-                    "bt709"
-                } else {
-                    "bt2020nc"
-                },
-                range: "tv",
-            })
-        } else {
-            None
-        };
+        let colour_args = (uses_vaapi_hwaccel_decode
+            && !is_copy
+            && (is_dovi_tier1 || (item_is_hdr && preserve_hdr && !force_sdr)))
+            .then(|| vaapi_colour_args(&queue[idx].probe, is_dovi_tier1));
 
         // hevc_vaapi: the driver can code a padded picture. See
         // `hevc_vaapi_size_fix`.
@@ -3798,7 +3785,7 @@ async fn encode_single_file(
             } else {
                 target_codec
             },
-            colour_metadata,
+            colour_args,
             vaapi_size_fix: size_fix.as_ref(),
             software_decode,
             render_node: render_node.as_deref(),
@@ -4079,7 +4066,7 @@ async fn encode_single_file(
                     threads: settings.threads,
                     tonemap_filter: tonemap_filter.as_deref(),
                     codec_family: target_codec,
-                    colour_metadata: None, // SW encode propagates from input
+                    colour_args: None, // SW encode propagates from input
                     vaapi_size_fix: None,
                     software_decode: false,
                     render_node: None,
@@ -5480,7 +5467,7 @@ struct FfmpegAssemblyParts<'a> {
     /// propagate colour primaries/transfer/matrix from input. Only set
     /// for the VAAPI hwaccel decode path; other paths propagate
     /// automatically and explicit flags cause haloing on PQ content.
-    colour_metadata: Option<ColourMetadata>,
+    colour_args: Option<Vec<String>>,
     /// Size fix for a `hevc_vaapi` encode (`hevc_vaapi_size_fix`). None for
     /// other encoders.
     vaapi_size_fix: Option<&'a HevcVaapiSizeFix>,
@@ -5488,18 +5475,6 @@ struct FfmpegAssemblyParts<'a> {
     software_decode: bool,
     /// The card chosen for this file. `None`: the one detection passed on.
     render_node: Option<&'a str>,
-}
-
-/// Colour metadata to embed in the ffmpeg output. Only needed for
-/// VAAPI hwaccel decode, which does not propagate colour information
-/// from the input. For all other paths, ffmpeg propagates automatically
-/// and explicit flags cause haloing on PQ content.
-#[derive(Clone, Copy)]
-struct ColourMetadata {
-    primaries: &'static str,
-    trc: &'static str,
-    matrix: &'static str,
-    range: &'static str,
 }
 
 /// Whether VAAPI can be trusted to decode a source on the device, for a 10-bit
@@ -5770,17 +5745,8 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
     // data as BT.709 SDR. For all other paths, ffmpeg propagates colour
     // metadata from the source automatically, and explicit flags cause
     // haloing around high-contrast text on PQ content.
-    if let Some(cm) = &parts.colour_metadata {
-        args.extend(vec![
-            "-color_primaries".into(),
-            cm.primaries.into(),
-            "-color_trc".into(),
-            cm.trc.into(),
-            "-colorspace".into(),
-            cm.matrix.into(),
-            "-color_range".into(),
-            cm.range.into(),
-        ]);
+    if let Some(colour) = &parts.colour_args {
+        args.extend_from_slice(colour);
     }
 
     // hevc_vaapi: set the SPS conformance window to the picture.
@@ -7577,7 +7543,7 @@ mod tests {
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -7601,7 +7567,7 @@ mod tests {
             threads: 0,
             tonemap_filter: None,
             codec_family: "h264",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -7626,7 +7592,7 @@ mod tests {
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -7659,7 +7625,7 @@ mod tests {
                 threads: 0,
                 tonemap_filter: None,
                 codec_family: "hevc",
-                colour_metadata: None,
+                colour_args: None,
                 vaapi_size_fix: None,
                 software_decode: true,
                 render_node: None,
@@ -7681,7 +7647,7 @@ mod tests {
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -7728,7 +7694,7 @@ mod tests {
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -7756,7 +7722,7 @@ mod tests {
             threads: 0,
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -7789,7 +7755,7 @@ mod tests {
             threads: 0,
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "h264",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8331,7 +8297,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8443,7 +8409,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8485,7 +8451,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8527,7 +8493,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8568,7 +8534,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8606,7 +8572,7 @@ esac
             threads: 0,
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8644,7 +8610,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8672,7 +8638,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8706,7 +8672,7 @@ esac
             threads: 0,
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8750,7 +8716,7 @@ esac
             threads: 0,
             tonemap_filter: Some(TONEMAP_HABLE),
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8796,7 +8762,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8859,7 +8825,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8895,7 +8861,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8935,7 +8901,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -8974,12 +8940,12 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: Some(ColourMetadata {
-                primaries: "bt2020",
-                trc: "smpte2084",
-                matrix: "bt2020nc",
-                range: "tv",
-            }),
+            colour_args: Some(vec![
+                "-color_primaries".into(),
+                "bt2020".into(),
+                "-color_trc".into(),
+                "smpte2084".into(),
+            ]),
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -9020,7 +8986,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -9062,7 +9028,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -9170,7 +9136,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: fix.as_ref(),
             software_decode: false,
             render_node: None,
@@ -9202,7 +9168,7 @@ esac
             threads: 0,
             tonemap_filter: None,
             codec_family: "hevc",
-            colour_metadata: None,
+            colour_args: None,
             vaapi_size_fix: None,
             software_decode: false,
             render_node: None,
@@ -9219,5 +9185,36 @@ esac
         assert_eq!(frame_count(b"frame=  150 fps= 25 q=28.0"), Some(150));
         assert_eq!(frame_count(b"frame=123456 fps=25"), Some(123456));
         assert_eq!(frame_count(b"size=  0KiB time=00:00:01.00"), None);
+    }
+    #[test]
+    fn a_vaapi_conversion_of_p3_is_not_labelled_bt2020() {
+        let mut probe = crate::test_helpers::synthetic_probe("hevc", 8.0, 10.0, true);
+        probe.label = crate::probe::Label {
+            primaries: Some("smpte432".into()),
+            transfer: Some("smpte2084".into()),
+            matrix: Some("bt2020nc".into()),
+            ..Default::default()
+        };
+        let args = vaapi_colour_args(&probe, false);
+        assert_eq!(args[..2], ["-color_primaries", "smpte432"]);
+        // A copy keeps the stream, which already says so.
+        assert!(label_copy_args(&probe).is_empty());
+        probe.label.from_header = true;
+        assert_eq!(label_copy_args(&probe), probe.label.options());
+        assert_eq!(label_copy_args(&probe)[1], "smpte432");
+    }
+
+    #[test]
+    fn dolby_vision_that_states_no_label_is_given_its_base_layers() {
+        let mut probe = crate::test_helpers::synthetic_probe("hevc", 8.0, 10.0, true);
+        probe.label = Default::default();
+        for (compat, transfer) in [(1, "smpte2084"), (2, "bt709"), (4, "arib-std-b67")] {
+            probe.dovi_bl_compat_id = Some(compat);
+            let args = vaapi_colour_args(&probe, true);
+            assert!(
+                args.windows(2).any(|a| a == ["-color_trc", transfer]),
+                "{args:?}"
+            );
+        }
     }
 }

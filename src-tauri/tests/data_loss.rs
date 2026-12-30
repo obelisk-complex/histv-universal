@@ -406,21 +406,9 @@ fn a_standard_range_dolby_vision_base_is_not_labelled_pq() {
         .find(|p| p.file_stem().unwrap() == "film")
         .unwrap();
     // The picture's own label, then the container's.
-    assert_eq!(frame_transfer(&new), "bt709", "{out}");
-    let header = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-nofind_stream_info",
-            "-select_streams",
-            "v:0",
-        ])
-        .args(["-show_entries", "stream=color_transfer", "-of", "compact"])
-        .arg(&new)
-        .output()
-        .unwrap();
-    let header = String::from_utf8_lossy(&header.stdout);
-    assert!(!header.contains("smpte2084"), "{header}: {out}");
+    assert_eq!(frame_value(&new, "color_transfer"), "bt709", "{out}");
+    let header = header_value(&new, "color_transfer");
+    assert_ne!(header, "smpte2084", "{out}");
 }
 
 /// A film between two adverts: the second sound track is only in the middle.
@@ -483,81 +471,186 @@ fn a_track_that_starts_partway_is_carried_over() {
     }
 }
 
-/// HDR10 whose label only the container holds, as a label added to a finished
-/// file is.
-fn container_only_pq(dir: &Path, ext: &str) -> PathBuf {
+/// The `field` the header of `path` states, without reading the stream.
+fn header_value(path: &Path, field: &str) -> String {
+    first_value(path, &["-nofind_stream_info", "-show_streams"], field)
+}
+
+/// The `field` the first frame of `path` states. The stream entry is the
+/// frame's on ffmpeg 6.1 and the header's on 8.1.
+fn frame_value(path: &Path, field: &str) -> String {
+    first_value(path, &["-read_intervals", "%+#1", "-show_frames"], field)
+}
+
+fn first_value(path: &Path, how: &[&str], field: &str) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-of", "compact"])
+        .args(how)
+        .arg(path)
+        .output()
+        .unwrap();
+    let found = String::from_utf8_lossy(&out.stdout);
+    let value = |entry: &str| {
+        let value = entry.strip_prefix(field)?.strip_prefix('=')?;
+        // ffprobe 4.4 runs a side data section into the line.
+        Some(value.trim_end().trim_end_matches("side_data").to_string())
+    };
+    let found = found.split('|').find_map(value).unwrap_or_default();
+    match found.as_str() {
+        "unknown" => String::new(),
+        _ => found,
+    }
+}
+
+/// What a player reads `path` by: the frames' value, or the header's where
+/// they state none.
+fn said(path: &Path, field: &str) -> String {
+    Some(frame_value(path, field))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| header_value(path, field))
+}
+
+/// A second of HEVC whose picture and header state these colours.
+fn coloured(path: &Path, primaries: &str, transfer: &str, matrix: &str, more: &[&str]) {
+    let label =
+        format!("setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}");
+    let source = "testsrc=size=320x240:rate=25:duration=1";
+    let args = ["-f", "lavfi", "-i", source, "-vf", &label];
+    // Large, so that a re-encode comes out smaller and is kept.
+    let codec = ["-c:v", "libx265", "-crf", "4", "-pix_fmt", "yuv420p10le"];
+    ffmpeg(&[&args[..], &codec, more].concat(), path);
+}
+
+/// A stream that states no colours, under a header that states these.
+fn header_only(dir: &Path, ext: &str, primaries: &str, transfer: &str, matrix: &str) -> PathBuf {
     let labelled = dir.join("labelled.mkv");
-    ffmpeg(
-        &[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=320x240:rate=25:duration=1",
-            "-vf",
-            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
-            "-c:v",
-            "libx265",
-            "-pix_fmt",
-            "yuv420p10le",
-        ],
-        &labelled,
-    );
+    coloured(&labelled, "bt2020", transfer, "bt2020nc", &[]);
     let src = dir.join(format!("film.{ext}"));
     let unsaid = "hevc_metadata=colour_primaries=2:transfer_characteristics=2\
                   :matrix_coefficients=2";
     let from = labelled.to_str().unwrap().to_string();
-    ffmpeg(&["-i", &from, "-c", "copy", "-bsf:v", unsaid], &src);
+    let args = ["-i", &from, "-c", "copy", "-bsf:v", unsaid];
+    let header = ["-color_primaries", primaries, "-color_trc", transfer];
+    ffmpeg(
+        &[&args[..], &header, &["-colorspace", matrix]].concat(),
+        &src,
+    );
     std::fs::remove_file(labelled).unwrap();
     src
 }
 
-/// The transfer the first frame of `path` states. The stream entry is the
-/// frame's on ffmpeg 6.1 and the header's on 8.1.
-fn frame_transfer(path: &Path) -> String {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0"])
-        .args(["-read_intervals", "%+#1", "-show_frames", "-of", "compact"])
-        .arg(path)
-        .output()
-        .unwrap();
-    let found = String::from_utf8_lossy(&out.stdout);
-    let value = |field: &str| {
-        let value = field.strip_prefix("color_transfer=")?;
-        Some(value.trim_end_matches("side_data").to_string())
-    };
-    found.split('|').find_map(value).unwrap_or_default()
+/// Replaces `src` and returns the log. The file there afterwards is the new one.
+fn replaced(home: &Path, src: &Path, flags: &[&str]) -> String {
+    let before = std::fs::read(src).unwrap();
+    let out = replace(home, src, flags);
+    let new = std::fs::read(src).unwrap();
+    assert!(new != before, "{flags:?}: {out}");
+    out
 }
 
-/// The transfer a player reads `path` by.
-fn transfer(path: &Path) -> String {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "v:0"])
-        .args(["-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
-        .arg(path)
-        .output()
-        .unwrap();
-    // A stream with side data ends its line with a comma.
-    let found = String::from_utf8_lossy(&out.stdout);
-    found.trim().trim_end_matches(',').to_string()
+const ENCODE: &[&str] = &["-e", "libx265", "-b", "0.05"];
+const COPY: &[&str] = &["-b", "100"];
+const SDR: &[&str] = &["-e", "libx265", "-b", "50", "--no-hdr"];
+
+/// HDR10 whose label only the container holds, as a label added to a finished
+/// file is.
+#[test]
+fn a_label_only_the_container_holds_is_honoured() {
+    for ext in ["mkv", "mp4"] {
+        for (flags, wanted) in [(ENCODE, "smpte2084"), (COPY, "smpte2084"), (SDR, "bt709")] {
+            let Some((home, dir)) = case() else { return };
+            let src = header_only(dir.path(), ext, "bt2020", "smpte2084", "bt2020nc");
+            assert_eq!(frame_value(&src, "color_transfer"), "", "{ext}");
+            let out = replaced(home.path(), &src, flags);
+            assert_eq!(
+                said(&src, "color_transfer"),
+                wanted,
+                "{ext} {flags:?}: {out}"
+            );
+        }
+    }
 }
 
 #[test]
-fn a_label_only_the_container_holds_is_honoured() {
-    let cases: [(&[&str], &str); 3] = [
-        (&["-e", "libx265", "-b", "0.05"], "smpte2084"),
-        (&["-b", "100"], "smpte2084"),
-        (&["-e", "libx265", "-b", "50", "--no-hdr"], "bt709"),
-    ];
-    for ext in ["mkv", "mp4"] {
-        for (flags, wanted) in cases {
+fn a_wide_gamut_only_the_container_holds_is_not_renamed() {
+    for (primaries, matrix) in [("smpte432", "bt2020nc"), ("bt2020", "ictcp")] {
+        for flags in [ENCODE, COPY] {
             let Some((home, dir)) = case() else { return };
-            let src = container_only_pq(dir.path(), ext);
-            assert_eq!(frame_transfer(&src), "unknown", "{ext}");
+            let src = header_only(dir.path(), "mkv", primaries, "smpte2084", matrix);
             let before = std::fs::read(&src).unwrap();
             let out = replace(home.path(), &src, flags);
-            let new = std::fs::read(&src).unwrap();
-            assert!(new != before, "{ext} {flags:?}: {out}");
-            assert_eq!(transfer(&src), wanted, "{ext} {flags:?}: {out}");
+            let replaced = std::fs::read(&src).unwrap() != before;
+            let what = format!("{primaries} {matrix} {flags:?}: {out}");
+            // ffmpeg 8.1 gives libx265 no ICtCp picture, so that encode may
+            // fail; the original then stays.
+            assert!(replaced || matrix == "ictcp" && flags == ENCODE, "{what}");
+            assert_eq!(said(&src, "color_primaries"), primaries, "{what}");
+            assert_eq!(said(&src, "color_space"), matrix, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_standard_range_wide_gamut_only_the_container_holds_is_kept() {
+    for flags in [ENCODE, COPY] {
+        let Some((home, dir)) = case() else { return };
+        let src = header_only(dir.path(), "mkv", "bt2020", "bt2020-10", "bt2020nc");
+        let out = replaced(home.path(), &src, flags);
+        assert_eq!(said(&src, "color_primaries"), "bt2020", "{flags:?}: {out}");
+    }
+}
+
+/// HLG as broadcasts carry it: the header says BT.2020 standard range and the
+/// picture says HLG.
+fn broadcast_hlg(path: &Path) {
+    let atc = "atc-sei=18:colorprim=bt2020:transfer=bt2020-10:colormatrix=bt2020nc";
+    let more = ["-x265-params", atc];
+    coloured(path, "bt2020", "bt2020-10", "bt2020nc", &more);
+}
+
+#[test]
+fn broadcast_hlg_converts_as_hdr() {
+    for (flags, wanted) in [(ENCODE, "arib-std-b67"), (SDR, "bt709")] {
+        let Some((home, dir)) = case() else { return };
+        let src = dir.path().join("film.mkv");
+        broadcast_hlg(&src);
+        assert_eq!(frame_value(&src, "color_transfer"), "arib-std-b67");
+        let out = replaced(home.path(), &src, flags);
+        assert_eq!(said(&src, "color_transfer"), wanted, "{flags:?}: {out}");
+    }
+}
+
+#[test]
+fn broadcast_hlg_copied_from_a_transport_stream_stays_hlg() {
+    let Some((home, dir)) = case() else { return };
+    let src = dir.path().join("film.ts");
+    broadcast_hlg(&src);
+    let out = replace(home.path(), &src, COPY);
+    let new = dir.path().join("film.mkv");
+    assert!(!src.exists() && new.exists(), "{out}");
+    assert_eq!(said(&new, "color_transfer"), "arib-std-b67", "{out}");
+}
+
+#[test]
+fn a_header_that_disagrees_with_the_picture_does_not_keep_a_good_conversion() {
+    let pq = ("bt2020", "smpte2084", "bt2020nc");
+    let bt709 = ("bt709", "bt709", "bt709");
+    for (header, picture) in [(pq, bt709), (bt709, pq)] {
+        for flags in [ENCODE, COPY] {
+            let Some((home, dir)) = case() else { return };
+            let plain = dir.path().join("plain.mkv");
+            coloured(&plain, picture.0, picture.1, picture.2, &[]);
+            let src = dir.path().join("film.mkv");
+            let from = plain.to_str().unwrap().to_string();
+            let args = ["-i", &from, "-c", "copy", "-color_primaries", header.0];
+            let rest = ["-color_trc", header.1, "-colorspace", header.2];
+            ffmpeg(&[&args[..], &rest].concat(), &src);
+            std::fs::remove_file(plain).unwrap();
+            assert_eq!(header_value(&src, "color_transfer"), header.1);
+            assert_eq!(frame_value(&src, "color_transfer"), picture.1);
+            let out = replaced(home.path(), &src, flags);
+            let what = format!("header {} {flags:?}: {out}", header.1);
+            assert_eq!(said(&src, "color_transfer"), picture.1, "{what}");
         }
     }
 }

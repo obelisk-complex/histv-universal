@@ -143,7 +143,7 @@ fn job(
         video_bitrate_bps: mbps * 1_000_000.0,
         video_bitrate_mbps: mbps,
         is_hdr: true,
-        container_label: None,
+        label: Default::default(),
         color_transfer: "smpte2084".into(),
         audio_streams: Vec::new(),
         duration_secs: 1.0,

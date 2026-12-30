@@ -92,59 +92,109 @@ fn size_of(entry: &serde_json::Value) -> Option<(u32, u32)> {
     Some((side("width")?, side("height")?))
 }
 
-/// A PQ or HLG label held by the container, over a bitstream that says nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerLabel {
-    pub primaries: String,
-    pub transfer: String,
-    pub matrix: String,
+/// What a file says its colours are: what its first frame states, each value
+/// the frame leaves out taken from the header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Label {
+    pub primaries: Option<String>,
+    pub transfer: Option<String>,
+    pub matrix: Option<String>,
+    /// Whether the header supplied any of them.
+    pub from_header: bool,
+    /// The transfer the header states.
+    pub header_transfer: Option<String>,
 }
 
-impl ContainerLabel {
+impl Label {
+    fn stated(&self) -> impl Iterator<Item = (&'static str, &'static str, &str)> {
+        [
+            ("-color_primaries", "color_primaries", &self.primaries),
+            ("-color_trc", "color_trc", &self.transfer),
+            ("-colorspace", "colorspace", &self.matrix),
+        ]
+        .into_iter()
+        .filter_map(|(option, key, value)| Some((option, key, value.as_deref()?)))
+    }
+
     /// The filter that puts the label on decoded pictures, for the encoder and
     /// the tonemap to read.
-    pub fn filter(&self) -> String {
-        format!(
-            "setparams=color_primaries={}:color_trc={}:colorspace={}",
-            self.primaries, self.transfer, self.matrix
-        )
+    pub fn filter(&self) -> Option<String> {
+        let values: Vec<String> = self.stated().map(|(_, k, v)| format!("{k}={v}")).collect();
+        (!values.is_empty()).then(|| format!("setparams={}", values.join(":")))
     }
 
-    /// The bitstream filter that writes the label into a copied stream.
-    pub fn bitstream_filter(&self, codec: &str) -> Option<String> {
-        let name = match codec {
-            "hevc" => "hevc_metadata",
-            "h264" => "h264_metadata",
-            _ => return None,
-        };
-        let primaries = if self.primaries == "bt709" { 1 } else { 9 };
-        let transfer = if self.transfer == "arib-std-b67" {
-            18
-        } else {
-            16
-        };
-        let matrix = if self.matrix == "bt709" { 1 } else { 9 };
-        Some(format!(
-            "{name}=colour_primaries={primaries}:transfer_characteristics={transfer}:matrix_coefficients={matrix}"
-        ))
+    /// The output options that write the label. A copy takes them into its
+    /// header.
+    pub fn options(&self) -> Vec<String> {
+        // ffmpeg's options spell the RGB matrix `rgb`.
+        let spelt = |value: &str| if value == "gbr" { "rgb" } else { value }.to_string();
+        let values = self.stated().map(|(o, _, v)| [o.to_string(), spelt(v)]);
+        values.flatten().collect()
     }
 }
 
-/// The HDR label of `path`'s container. Reading a stream replaces it with the
-/// decoder's answer, even when that is "unknown", so only the header is read.
-pub(crate) async fn container_hdr_label(path: &std::path::Path) -> Option<ContainerLabel> {
-    let header = ["-nofind_stream_info", "-show_streams"];
-    let stream = first_video_entry(path, &header, "streams").await?;
-    let said = |key: &str, default: &str| match stream[key].as_str() {
-        Some(value) if value != "unknown" => value.to_string(),
-        _ => default.to_string(),
+/// One ffprobe run over the first picture track of `path`, as JSON.
+async fn picture_json(path: &std::path::Path, how: &[&str]) -> Result<serde_json::Value, String> {
+    let mut cmd = ffmpeg::ffprobe_command();
+    cmd.args(["-v", "error", "-select_streams", "V:0", "-of", "json"])
+        .args(how)
+        .args(crate::late_tracks::input_args(path))
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let out = crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(60))
+        .await
+        .ok_or("ffprobe did not finish")?;
+    if !out.status.success() {
+        return Err(format!("ffprobe failed ({})", out.status));
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("ffprobe's answer was not read: {e}"))
+}
+
+/// The label of `path`, and ffprobe's JSON for the frames it was read from.
+async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value), String> {
+    // A cut file's first packets can be hidden, and a recording can start
+    // between keyframes: neither gives a picture at once.
+    let mut frames = serde_json::Value::Null;
+    for interval in ["%+#1", "%+#64", "%+#1500"] {
+        frames = picture_json(path, &["-read_intervals", interval, "-show_frames"]).await?;
+        if frames["frames"].get(0).is_some() {
+            break;
+        }
+    }
+    let frame = frames["frames"]
+        .get(0)
+        .ok_or("no picture could be decoded")?;
+    // ffmpeg 4.4 to 8.1: this leaves the header's values as they are. A file
+    // whose header lists no track states none.
+    let header = picture_json(path, &["-nofind_stream_info", "-show_streams"]).await?;
+    let header = &header["streams"][0];
+    let value = |entry: &serde_json::Value, key: &str| {
+        let value = entry[key].as_str()?;
+        (!matches!(value, "" | "unknown" | "reserved")).then(|| value.to_string())
     };
-    let transfer = said("color_transfer", "");
-    crate::completeness::is_hdr_transfer(&transfer).then(|| ContainerLabel {
-        primaries: said("color_primaries", "bt2020"),
-        transfer,
-        matrix: said("color_space", "bt2020nc"),
-    })
+    let mut from_header = false;
+    let mut merged = |key: &str| {
+        value(frame, key).or_else(|| {
+            let held = value(header, key);
+            from_header |= held.is_some();
+            held
+        })
+    };
+    let label = Label {
+        primaries: merged("color_primaries"),
+        transfer: merged("color_transfer"),
+        matrix: merged("color_space"),
+        header_transfer: value(header, "color_transfer"),
+        from_header,
+    };
+    Ok((label, frames))
+}
+
+/// The colour label of `path`.
+pub(crate) async fn label(path: &std::path::Path) -> Result<Label, String> {
+    read_label(path).await.map(|(label, _)| label)
 }
 
 /// The layout `path`'s header declares.
@@ -252,9 +302,8 @@ pub struct ProbeResult {
     pub video_bitrate_mbps: f64,
     pub is_hdr: bool,
     pub color_transfer: String,
-    /// The HDR label of a stream that states none itself.
     #[serde(skip)]
-    pub container_label: Option<ContainerLabel>,
+    pub label: Label,
     pub audio_streams: Vec<AudioStreamInfo>,
     pub duration_secs: f64,
     pub dovi_profile: Option<u8>,
@@ -429,7 +478,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                 video_bitrate_mbps: bitrate_bps / 1_000_000.0,
                 is_hdr: false,
                 color_transfer: String::new(),
-                container_label: None,
+                label: Label::default(),
                 audio_streams: Vec::new(),
                 duration_secs: duration,
                 dovi_profile: None,
@@ -475,8 +524,6 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     let mut video_width: u32 = 0;
     let mut video_height: u32 = 0;
     let mut stream_bitrate: Option<f64> = None;
-    let mut is_hdr = false;
-    let mut color_transfer = String::new();
     let mut tag_bytes: Option<f64> = None;
     let mut tag_duration: Option<f64> = None;
     let mut audio_streams: Vec<AudioStreamInfo> = Vec::new();
@@ -545,13 +592,6 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                             }
                         }
                     }
-                }
-
-                // HDR detection via colour metadata
-                let ct = s["color_transfer"].as_str().unwrap_or("");
-                if crate::completeness::is_hdr_transfer(ct) {
-                    is_hdr = true;
-                    color_transfer = ct.to_string();
                 }
 
                 // Frame rate: parse "N/D" fraction from r_frame_rate,
@@ -706,49 +746,17 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         return Err("No video stream found".to_string());
     }
 
-    let mut container_label = None;
-    if !is_hdr && matches!(video_codec.as_str(), "hevc" | "h264" | "av1" | "vp9") {
-        let path = std::path::Path::new(file_path);
-        let unstated = streams
-            .into_iter()
-            .flatten()
-            .find(|s| s["codec_type"] == "video")
-            .is_some_and(|s| matches!(s["color_transfer"].as_str(), None | Some("unknown")));
-        if unstated {
-            container_label = container_hdr_label(path).await;
-        }
-        if let Some(label) = &container_label {
-            is_hdr = true;
-            color_transfer = label.transfer.clone();
-        }
-    }
+    let (label, first_frames) = read_label(std::path::Path::new(file_path))
+        .await
+        .map_err(|e| format!("Could not read the colour label of '{file_path}': {e}"))?;
+    let hdr = label.transfer.as_deref();
+    let hdr = hdr.filter(|t| crate::completeness::is_hdr_transfer(t));
+    let is_hdr = hdr.is_some();
+    let color_transfer = hdr.unwrap_or_default().to_string();
 
     // HDR10+ is per-frame side data, which -show_streams never reports.
-    // Read the first frame of PQ HEVC sources to find it.
     if !has_hdr10plus && video_codec == "hevc" && color_transfer == "smpte2084" {
-        let mut cmd = ffmpeg::ffprobe_command();
-        cmd.args([
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-read_intervals",
-            "%+#1",
-            // Not -show_entries: ffprobe 4.4 has no frame_side_data section.
-            "-show_frames",
-            "-of",
-            "json",
-            file_path,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-        // Decodes one frame; the limit guards against a stuck decoder.
-        let frame_json =
-            crate::encoder::output_with_timeout(cmd, std::time::Duration::from_secs(30))
-                .await
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-        has_hdr10plus = frames_json_has_hdr10plus(&frame_json);
+        has_hdr10plus = frames_json_has_hdr10plus(&first_frames.to_string());
     }
 
     // HDR10+ can start after the first picture, and ffprobe reports it for
@@ -783,7 +791,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         video_bitrate_mbps,
         is_hdr,
         color_transfer,
-        container_label,
+        label,
         audio_streams,
         duration_secs,
         dovi_profile,

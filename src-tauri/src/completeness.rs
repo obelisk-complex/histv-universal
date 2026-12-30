@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
 use crate::events::{BatchControl, EventSink};
+use crate::probe::Label;
 
 /// Seconds a length may fall short before it counts.
 const TOLERANCE_SECS: f64 = 0.5;
@@ -187,17 +188,15 @@ pub async fn verify(
     let meter = Meter::new(check, sink, "Reading the new file");
     let output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
-    let mut source = source;
-    let mut output = output;
-    for (scan, path) in [(&mut source, check.source), (&mut output, check.output)] {
-        scan.take_container_label(path).await;
-    }
     compare(&source, &output)?;
     let all = crate::late_tracks::all_tracks(check.source, control).await;
     if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
         every_track(all, &output)?;
     }
-    hdr_curve_kept(check.tonemapped, &source, &output)?;
+    let unread = |e: String| format!("the check could not run: {e}");
+    let had = crate::probe::label(check.source).await.map_err(unread)?;
+    let has = crate::probe::label(check.output).await.map_err(unread)?;
+    label_kept(check.tonemapped, &had, &has)?;
     let tags = crate::tags::read(check.source).await?;
     crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
     let animation = source
@@ -230,25 +229,66 @@ pub(crate) fn is_hdr_transfer(transfer: &str) -> bool {
     matches!(transfer, "smpte2084" | "arib-std-b67")
 }
 
-/// `Err` when the output's HDR label is wrong: players read the picture by it.
-fn hdr_curve_kept(tonemapped: bool, source: &Scan, output: &Scan) -> Result<(), String> {
-    let transfer = |scan: &Scan| {
-        let video = scan.kind("video").next();
-        video.map_or_else(String::new, |s| s.transfer.clone())
+/// `Err` when a player would show the output's colours by another label than
+/// the source's: another HDR curve, gamut or matrix.
+fn label_kept(tonemapped: bool, source: &Label, output: &Label) -> Result<(), String> {
+    let hdr = |transfer: &Option<String>| transfer.as_deref().is_some_and(is_hdr_transfer);
+    if !tonemapped && hdr(&source.transfer) {
+        if output.transfer != source.transfer {
+            return Err("the output is not in HDR".into());
+        }
+    } else {
+        // A header the source has too changes nothing.
+        let header_kept = !tonemapped && output.header_transfer == source.header_transfer;
+        if hdr(&output.transfer) || (hdr(&output.header_transfer) && !header_kept) {
+            return Err(if tonemapped {
+                "the output is still labelled HDR after tonemapping".into()
+            } else {
+                "the output is labelled HDR and the original is not".into()
+            });
+        }
+    }
+    if tonemapped {
+        return Ok(());
+    }
+    named_alike(
+        "colour primaries",
+        &source.primaries,
+        &output.primaries,
+        &["bt2020", "smpte431", "smpte432"],
+    )?;
+    // RGB states its matrix as `gbr`, and the output is not RGB.
+    if source.matrix.as_deref() == Some("gbr") {
+        return Ok(());
+    }
+    named_alike(
+        "colour matrix",
+        &source.matrix,
+        &output.matrix,
+        &["bt2020nc", "bt2020c", "ictcp"],
+    )
+}
+
+/// `Err` when the output states another value than the source does, or none
+/// where the source's is one of `wide`, which a player does not assume.
+fn named_alike(
+    what: &str,
+    source: &Option<String>,
+    output: &Option<String>,
+    wide: &[&str],
+) -> Result<(), String> {
+    let Some(had) = source.as_deref() else {
+        return Ok(());
     };
-    let (had, has) = (transfer(source), transfer(output));
-    if tonemapped && (is_hdr_transfer(&has) || output.header_hdr) {
-        return Err("the output is still labelled HDR after tonemapping".into());
+    match output.as_deref() {
+        Some(has) if has != had => Err(format!(
+            "the output's {what} is {has} and the original's is {had}"
+        )),
+        None if wide.contains(&had) => Err(format!(
+            "the output's {what} is not stated and the original's is {had}"
+        )),
+        _ => Ok(()),
     }
-    if !tonemapped && is_hdr_transfer(&had) && has != had {
-        return Err("the output is not in HDR".into());
-    }
-    let stated = !matches!(had.as_str(), "" | "unknown");
-    let sdr = stated && !is_hdr_transfer(&had);
-    if sdr && (is_hdr_transfer(&has) || output.header_hdr) {
-        return Err("the output is labelled HDR and the original is not".into());
-    }
-    Ok(())
 }
 
 fn could_not_run(e: std::io::Error) -> String {
@@ -321,7 +361,6 @@ struct Stream {
     kind: String,
     cover_art: bool,
     codec: String,
-    transfer: String,
     declared: Option<f64>,
     /// Where the header says the track starts.
     start_time: Option<f64>,
@@ -340,8 +379,6 @@ struct Scan {
     start_time: f64,
     streams: Vec<Stream>,
     error: Option<String>,
-    /// Whether the container labels the picture PQ or HLG.
-    header_hdr: bool,
 }
 
 /// "8.5" or "00:00:08.500000000".
@@ -393,7 +430,6 @@ impl Scan {
                 let codec = field("codec_name").unwrap_or_default().to_string();
                 let stream = self.stream(i);
                 stream.codec = codec;
-                stream.transfer = field("color_transfer").unwrap_or_default().to_string();
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
@@ -405,24 +441,6 @@ impl Scan {
                 self.start_time = field("start_time").and_then(seconds).unwrap_or(0.0);
             }
             _ => {}
-        }
-    }
-
-    /// A player goes by the container's label where the picture states none.
-    async fn take_container_label(&mut self, path: &Path) {
-        let Some(at) = self
-            .streams
-            .iter()
-            .position(|s| s.kind == "video" && !s.cover_art)
-        else {
-            return;
-        };
-        let Some(label) = crate::probe::container_hdr_label(path).await else {
-            return;
-        };
-        self.header_hdr = true;
-        if matches!(self.streams[at].transfer.as_str(), "" | "unknown") {
-            self.streams[at].transfer = label.transfer;
         }
     }
 
@@ -1048,7 +1066,7 @@ async fn scan(
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,color_transfer,duration,start_time\
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,duration,start_time\
              :stream_tags=DURATION:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size",
         )
@@ -1412,32 +1430,61 @@ mod tests {
 
     #[test]
     fn a_picture_labelled_wrongly_for_hdr_keeps_the_original() {
-        let with = |curve: &str| {
-            let stream = format!("stream|index=0|codec_type=video|color_transfer={curve}");
-            scan(&[stream.as_str()])
+        let with = |curve: &str| Label {
+            transfer: (!curve.is_empty()).then(|| curve.to_string()),
+            ..Label::default()
         };
         let check = |tonemapped, had: &str, has: &str| {
-            hdr_curve_kept(tonemapped, &with(had), &with(has)).is_ok()
+            label_kept(tonemapped, &with(had), &with(has)).is_ok()
         };
         for hdr in ["smpte2084", "arib-std-b67"] {
             assert!(check(false, hdr, hdr));
             assert!(check(true, hdr, "bt709"));
-            assert!(check(true, hdr, "unknown"));
+            assert!(check(true, hdr, ""));
             assert!(!check(false, hdr, "bt709"));
-            assert!(!check(false, hdr, "unknown"));
+            assert!(!check(false, hdr, ""));
             assert!(!check(true, hdr, hdr));
+            assert!(!check(false, "bt709", hdr));
+            assert!(!check(false, "", hdr));
         }
         assert!(!check(false, "smpte2084", "arib-std-b67"));
-        assert!(check(false, "bt709", "unknown"));
-        for hdr in ["smpte2084", "arib-std-b67"] {
-            assert!(!check(false, "bt709", hdr));
-            assert!(check(false, "unknown", hdr));
-        }
-        // Players may go by the container over an SDR picture.
-        let mut headed = with("bt709");
-        headed.header_hdr = true;
-        assert!(hdr_curve_kept(false, &with("bt709"), &headed).is_err());
-        assert!(hdr_curve_kept(true, &with("smpte2084"), &headed).is_err());
+        assert!(check(false, "bt709", ""));
+        assert!(check(false, "bt2020-10", "bt709"));
+    }
+
+    #[test]
+    fn a_player_is_not_given_an_hdr_header_the_original_lacks() {
+        let headed = |header: &str| Label {
+            transfer: Some("bt709".into()),
+            header_transfer: Some(header.into()),
+            ..Label::default()
+        };
+        let plain = headed("bt709");
+        assert!(label_kept(false, &plain, &headed("smpte2084")).is_err());
+        assert!(label_kept(true, &plain, &headed("smpte2084")).is_err());
+        let disagreeing = headed("smpte2084");
+        assert!(label_kept(false, &disagreeing, &headed("smpte2084")).is_ok());
+        assert!(label_kept(true, &disagreeing, &headed("smpte2084")).is_err());
+    }
+
+    #[test]
+    fn a_gamut_or_matrix_is_not_renamed_or_lost() {
+        let with = |primaries: &str, matrix: &str| Label {
+            primaries: (!primaries.is_empty()).then(|| primaries.to_string()),
+            matrix: (!matrix.is_empty()).then(|| matrix.to_string()),
+            ..Label::default()
+        };
+        let kept = |had: (&str, &str), has: (&str, &str)| {
+            label_kept(false, &with(had.0, had.1), &with(has.0, has.1)).is_ok()
+        };
+        assert!(kept(("bt709", "bt709"), ("", "")));
+        assert!(kept(("", ""), ("bt2020", "bt2020nc")));
+        assert!(!kept(("bt470bg", ""), ("smpte170m", "")));
+        assert!(!kept(("smpte432", ""), ("bt2020", "")));
+        assert!(!kept(("bt2020", ""), ("", "")));
+        assert!(!kept(("", "ictcp"), ("", "bt2020nc")));
+        assert!(!kept(("", "bt2020nc"), ("", "")));
+        assert!(kept(("", "gbr"), ("", "bt709")));
     }
 
     #[test]

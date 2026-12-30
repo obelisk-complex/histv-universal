@@ -459,3 +459,26 @@ fn an_encode_does_not_keep_an_original_with_an_hdr10_base() {
     // Its HDR10 base stands, so it is converted with or without Dolby Vision.
     assert!(std::fs::read(&src).ok() != Some(original), "{log}");
 }
+
+/// A label that cannot be read is not taken for no label.
+#[test]
+fn a_header_that_cannot_be_read_keeps_the_original() {
+    if !common::require_ffmpeg() {
+        return common::skipped("ffmpeg not found");
+    }
+    let ffprobe = format!(
+        "#!/bin/sh\ncase \"$*\" in *-nofind_stream_info*histv-tmp*) exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        real("ffprobe").display()
+    );
+    let (_bin, cli) = stubbed_cli(&[("ffprobe", ffprobe)]);
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = common::create_test_source(dir.path(), 2).unwrap();
+    keeps_in_both_modes(
+        &cli,
+        home.path(),
+        &src,
+        &["-b", "100"],
+        "the check could not run",
+    );
+}

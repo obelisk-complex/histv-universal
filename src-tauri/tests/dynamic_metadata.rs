@@ -246,7 +246,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
             video_bitrate_bps: 40_000_000.0,
             video_bitrate_mbps: 40.0,
             is_hdr: true,
-            container_label: None,
+            label: Default::default(),
             color_transfer: "smpte2084".into(),
             audio_streams: vec![AudioStreamInfo {
                 index: 0,
