@@ -224,13 +224,45 @@ fn an_output_without_dolby_vision_carries_no_record_of_it() {
     }
 }
 
-/// No second pass is made over Dolby Vision output, so neither a cover image
-/// nor a late first chapter is put back.
+/// The cover pictures of `video`, and where its chapter "One" starts.
+fn cover_and_chapter(video: &Path) -> (usize, Option<String>) {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-of", "compact", "-show_entries"])
+        .arg("stream_disposition=attached_pic:chapter=start_time:chapter_tags=title")
+        .arg(video)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    let chapter = out.lines().find(|l| l.contains("tag:title=One"));
+    let start = chapter.and_then(|l| l.split('|').find_map(|f| f.strip_prefix("start_time=")));
+    (
+        out.matches("attached_pic=1").count(),
+        start.map(str::to_string),
+    )
+}
+
+/// Each way a Dolby Vision file can be converted: packaged by MP4Box, encoded
+/// without the Dolby Vision, and copied.
 #[test]
-fn a_cover_and_a_late_chapter_do_not_keep_a_dolby_vision_original() {
+fn a_dolby_vision_file_keeps_its_cover_and_late_chapter() {
+    for (flags, container, packaged) in [
+        (&["-e", "libx265", "-b", "0.05"][..], "mp4", true),
+        (&["--compat", "-b", "0.05"], "mp4", false),
+        (
+            &["--no-hdr", "-b", "50", "--container", "mkv"],
+            "mkv",
+            false,
+        ),
+        (&["-b", "50", "--container", "mkv"], "mkv", false),
+    ] {
+        cover_and_late_chapter(flags, container, packaged);
+    }
+}
+
+fn cover_and_late_chapter(flags: &[&str], container: &str, packaged: bool) {
     let Some((home, dir)) = case() else { return };
     let plain = dir.path().join("plain.mkv");
-    std::fs::write(&plain, p81()).unwrap();
+    std::fs::write(&plain, include_bytes!("fixtures/dovi81.mkv")).unwrap();
     let cover = dir.path().join("cover.jpg");
     ffmpeg(
         &["-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"],
@@ -256,12 +288,17 @@ fn a_cover_and_a_late_chapter_do_not_keep_a_dolby_vision_original() {
             "ffmetadata",
             "-i",
             chapters,
+            // A package holds one video and one AAC track.
             "-map",
-            "0",
+            "0:v",
+            "-map",
+            "0:a",
             "-map_chapters",
             "1",
-            "-c",
+            "-c:v",
             "copy",
+            "-c:a",
+            "aac",
             "-attach",
             cover,
             "-metadata:s:t",
@@ -275,9 +312,20 @@ fn a_cover_and_a_late_chapter_do_not_keep_a_dolby_vision_original() {
         return common::skipped("this ffmpeg drops the Dolby Vision record on a remux");
     }
     let before = std::fs::read(&src).unwrap();
-    let out = replace(home.path(), &src, &["--compat", "-b", "0.05"]);
-    assert!(std::fs::read(&src).ok().as_ref() != Some(&before), "{out}");
+    let out = replace(home.path(), &src, flags);
+    let new = src.with_extension(container);
+    assert!(std::fs::read(&new).unwrap() != before, "{out}");
     assert!(out.contains("Done: 1"), "{out}");
+    let tools = Command::new("MP4Box").arg("-version").output().is_ok();
+    if packaged && tools {
+        assert!(out.contains("Dolby Vision preserved"), "{out}");
+        assert_eq!(dovi_profile(&new), "8", "{out}");
+    }
+    let (covers, chapter) = cover_and_chapter(&new);
+    assert_eq!(covers, 1, "{flags:?}: {out}");
+    let chapter: f64 = chapter.expect(&out).parse().unwrap();
+    // The source starts a few milliseconds late, on its AAC priming.
+    assert!((chapter - 0.2).abs() < 0.05, "{flags:?} {chapter}: {out}");
 }
 
 /// The packaged Dolby Vision file holds one video and one audio track, so a

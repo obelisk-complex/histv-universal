@@ -468,6 +468,68 @@ pub async fn inject_and_package(
     })
 }
 
+/// Put `source`'s cover and chapters into the finished package. MP4Box writes
+/// them: a pass through ffmpeg can rewrite what it set for Dolby Vision. The
+/// package is left as it was if this fails or its record changes.
+pub(crate) async fn carry_cover_and_chapters(
+    source: &Path,
+    package: &Path,
+    control: &dyn crate::events::BatchControl,
+) -> Result<(), String> {
+    let chapters = crate::tags::read(source).await?.chapters;
+    let cover = crate::covers::first_image(source, package, control).await?;
+    if cover.is_none() && chapters.is_empty() {
+        return Ok(());
+    }
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    if let Some((image, _)) = &cover {
+        let mut tag = std::ffi::OsString::from("cover=");
+        tag.push(image);
+        args.extend(["-itags".into(), tag]);
+    }
+    let (list, _list_guard) = crate::covers::scratch(package, "txt");
+    if !chapters.is_empty() {
+        std::fs::write(&list, mp4box_chapters(&chapters))
+            .map_err(|e| format!("could not write the chapter list: {e}"))?;
+        args.extend(["-chap".into(), list.clone().into_os_string()]);
+    }
+    let (rebuilt, _rebuilt_guard) = crate::covers::scratch(package, "mp4");
+    let mut cmd = crate::dovi_tools::mp4box_command();
+    cmd.args(args)
+        .arg(package)
+        .arg("-out")
+        .arg(&rebuilt)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let done = crate::suspend::scope(control, crate::suspend::helper_output(&mut cmd))
+        .await
+        .map_err(|e| format!("MP4Box: {e}"))?;
+    if !done.status.success() {
+        return Err("MP4Box failed".into());
+    }
+    let record = crate::probe::dovi_record_of(package).await;
+    if crate::probe::dovi_record_of(&rebuilt).await != record {
+        return Err("MP4Box changed the Dolby Vision record".into());
+    }
+    std::fs::rename(&rebuilt, package).map_err(|e| format!("could not replace the package: {e}"))
+}
+
+/// `chapters` as a list MP4Box reads.
+fn mp4box_chapters(chapters: &[crate::tags::Chapter]) -> String {
+    let mut text = String::new();
+    for (n, chapter) in chapters.iter().enumerate() {
+        let ms = (chapter.start * 1000.0).round().max(0.0) as u64;
+        let (h, m, s) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60);
+        let title = chapter.title.replace(['\r', '\n'], " ");
+        let n = n + 1;
+        text.push_str(&format!(
+            "CHAPTER{n}={h:02}:{m:02}:{s:02}.{:03}\nCHAPTER{n}NAME={title}\n",
+            ms % 1000
+        ));
+    }
+    text
+}
+
 /// Determine whether a DV profile requires conversion to 8.1.
 pub fn needs_profile_conversion(dovi_profile: u8, dovi_bl_compat_id: Option<u8>) -> bool {
     dovi_profile == 5 || (dovi_profile == 7 && dovi_bl_compat_id.map(|id| id == 0).unwrap_or(true))

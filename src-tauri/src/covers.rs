@@ -72,6 +72,56 @@ pub(crate) fn scratch(output: &Path, ext: &str) -> (PathBuf, RemoveOnDrop) {
     (path.clone(), RemoveOnDrop(Some(path)))
 }
 
+/// The image in `stream` of `source`, in a scratch file next to `near`.
+async fn extract(
+    source: &Path,
+    stream: u64,
+    near: &Path,
+    suffix: &str,
+    control: &dyn BatchControl,
+) -> Result<(PathBuf, RemoveOnDrop), String> {
+    let (image, guard) = scratch(near, suffix);
+    let mut args: Vec<OsString> = vec!["-i".into(), source.into()];
+    args.extend(
+        [
+            "-map",
+            &format!("0:{stream}"),
+            "-c",
+            "copy",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-update",
+            "1",
+        ]
+        .map(OsString::from),
+    );
+    args.push(image.as_os_str().into());
+    ffmpeg(args, control).await?;
+    Ok((image, guard))
+}
+
+/// The first JPEG or PNG cover of `source`, the only kinds MP4Box takes.
+#[cfg(feature = "dovi")]
+pub(crate) async fn first_image(
+    source: &Path,
+    near: &Path,
+    control: &dyn BatchControl,
+) -> Result<Option<(PathBuf, RemoveOnDrop)>, String> {
+    for cover in pictures(source, control).await?.covers {
+        let suffix = match cover.codec.as_str() {
+            "mjpeg" => "jpg",
+            "png" => "png",
+            _ => continue,
+        };
+        return extract(source, cover.stream, near, suffix, control)
+            .await
+            .map(Some);
+    }
+    Ok(None)
+}
+
 /// Attach `source`'s cover images to the finished encode at `output`.
 pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> Result<(), String> {
     let wanted = pictures(source, control).await?;
@@ -98,26 +148,7 @@ pub async fn carry(source: &Path, output: &Path, control: &dyn BatchControl) -> 
             "mjpeg" => ("jpg", "image/jpeg".to_string()),
             other => (other, format!("image/{other}")),
         };
-        let (image, guard) = scratch(output, suffix);
-        let mut extract: Vec<OsString> = vec!["-i".into(), source.into()];
-        extract.extend(
-            [
-                "-map",
-                &format!("0:{}", cover.stream),
-                "-c",
-                "copy",
-                "-frames:v",
-                "1",
-                "-f",
-                "image2",
-                "-update",
-                "1",
-            ]
-            .map(OsString::from),
-        );
-        extract.push(image.as_os_str().into());
-        ffmpeg(extract, control).await?;
-
+        let (image, guard) = extract(source, cover.stream, output, suffix, control).await?;
         images.push(guard);
         if !mkv {
             args.extend(["-i".into(), image.into_os_string()]);

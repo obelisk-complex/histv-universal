@@ -1766,12 +1766,12 @@ fn swap_in_dv_output(
     order_unverified: bool,
     loss: &mut MetadataLoss,
     sink: &dyn EventSink,
-) {
+) -> bool {
     if order_unverified {
         loss.dovi("Dolby Vision frame order unverified");
         sink.log("  DV: Picture order unverified - output has HDR10 only");
         let _ = std::fs::remove_file(dv_staging);
-        return;
+        return false;
     }
     if let Err(e) = crate::output_install::install(dv_staging, temp_output_file) {
         loss.dovi(format!("Dolby Vision output could not be renamed ({e})"));
@@ -1779,7 +1779,9 @@ fn swap_in_dv_output(
             "  WARNING: Could not rename DV output: {e} - output has HDR10 only"
         ));
         let _ = std::fs::remove_file(dv_staging);
+        return false;
     }
+    true
 }
 
 /// Post-encode processing: DV/HDR10+ metadata injection, size check, MKV tag
@@ -1827,6 +1829,9 @@ async fn handle_post_encode(
     write_log: &(dyn Fn(&mut Option<std::io::BufWriter<std::fs::File>>, &str) + Send + Sync),
     sink: &dyn EventSink,
 ) -> bool {
+    // Whether the output is MP4Box's Dolby Vision package.
+    #[cfg_attr(not(feature = "dovi"), allow(unused_mut))]
+    let mut packaged = false;
     // ── Post-encode: DV RPU injection + MP4Box packaging (Tier 1) ──
     #[cfg(feature = "dovi")]
     if let Some(ref rpus) = extracted_rpus {
@@ -1846,7 +1851,7 @@ async fn handle_post_encode(
                 Ok(result) if result.success => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
-                    swap_in_dv_output(
+                    packaged = swap_in_dv_output(
                         &dv_staging,
                         temp_output_file,
                         result.order_unverified,
@@ -2136,10 +2141,25 @@ async fn handle_post_encode(
             }
         }
 
-        // Cover images are added to the finished encode. Not to Dolby Vision
-        // output, whose packaging a second pass could undo. Where they are not
-        // added, the check below keeps the original.
-        if !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+        // Cover images are added to the finished encode, and a late first
+        // chapter is put back. A remux in place of a larger encode is no
+        // longer the package.
+        let packaged = packaged && !copied;
+        #[cfg(feature = "dovi")]
+        if packaged {
+            if let Err(e) = dovi_pipeline::carry_cover_and_chapters(
+                std::path::Path::new(item_full_path),
+                temp_output_file,
+                batch_control,
+            )
+            .await
+            {
+                let msg = format!("  WARNING: Could not add the cover image and chapters: {e}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
+            }
+        }
+        if !is_image_source && !packaged {
             if let Err(e) = crate::covers::carry(
                 std::path::Path::new(item_full_path),
                 temp_output_file,
@@ -2152,9 +2172,8 @@ async fn handle_post_encode(
                 write_log(log_writer, &msg);
             }
         }
-        // MP4 moves a late first chapter to zero. Not Dolby Vision output, for
-        // the same reason: there the check below keeps the original.
-        if ext == "mp4" && !is_image_source && queue[idx].probe.dovi_profile.is_none() {
+        // MP4 moves a late first chapter to zero.
+        if ext == "mp4" && !is_image_source && !packaged {
             if let Err(e) = crate::chapters::fill_start(
                 std::path::Path::new(item_full_path),
                 temp_output_file,
