@@ -134,7 +134,9 @@ pub struct CliArgs {
 
     /// Output placement mode: folder (use --output dir), beside (create
     /// output/ subfolder next to each input), replace (encode in-place,
-    /// replacing the source file)
+    /// replacing the source file). The original goes once the new file passes
+    /// its checks, though converting drops some data: tags, colour detail,
+    /// Dolby Vision or HDR10+, among others
     #[arg(long = "output-mode", default_value = "folder", value_name = "MODE")]
     pub output_mode: OutputMode,
 
@@ -146,7 +148,9 @@ pub struct CliArgs {
     #[arg(long = "overwrite", default_value = "ask", value_name = "POLICY")]
     pub overwrite: OverwritePolicy,
 
-    /// Delete source files after successful encode
+    /// Delete source files after successful encode. An original goes once the
+    /// new file passes its checks, though converting drops some data: tags,
+    /// colour detail, Dolby Vision or HDR10+, among others
     #[arg(long = "delete-source")]
     pub delete_source: bool,
 
@@ -175,7 +179,7 @@ pub struct CliArgs {
     /// encoder chosen. "preserve" encodes on the CPU: preserves all colour data,
     /// takes longer than the GPU. "fast" encodes on the GPU: fast, loses half to
     /// 75% of the colour data.
-    #[arg(long = "full-colour", default_value = "preserve", value_name = "CHOICE",
+    #[arg(long = "full-colour", default_value = "fast", value_name = "CHOICE",
           value_parser = ["preserve", "fast"])]
     pub full_colour: String,
 
@@ -186,13 +190,6 @@ pub struct CliArgs {
     #[arg(long = "interlaced", default_value = "h264", value_name = "CHOICE",
           value_parser = ["h264", "keep-codec", "skip"])]
     pub interlaced: String,
-
-    /// Replacing or deleting an original that would lose extra data, such as
-    /// subtitle styling or track names. "keep" writes a new file and keeps the
-    /// original; "convert" goes ahead; "skip" leaves the file alone.
-    #[arg(long = "data-loss", default_value = "keep", value_name = "CHOICE",
-          value_parser = ["convert", "keep", "skip"])]
-    pub data_loss: String,
 
     /// HW encoder failure policy
     #[arg(long = "fallback", default_value = "ask", value_name = "POLICY")]
@@ -427,7 +424,9 @@ pub struct JobFile {
     pub full_colour: Option<String>,
     #[serde(default)]
     pub interlaced: Option<String>,
-    #[serde(default)]
+    /// No longer a setting: read so that a job which asked to keep originals
+    /// can be told.
+    #[serde(default, skip_serializing)]
     pub data_loss: Option<String>,
 }
 
@@ -435,11 +434,14 @@ pub struct JobFile {
 pub fn load_job_file(path: &std::path::Path) -> Result<JobFile, String> {
     let contents = std::fs::read_to_string(path)
         .map_err(|e| format!("Could not read job file '{}': {e}", path.display()))?;
-    let job: JobFile = serde_json::from_str(&contents)
+    let mut job: JobFile = serde_json::from_str(&contents)
         .map_err(|e| format!("Invalid job file '{}': {e}", path.display()))?;
+    // An empty value, or "ask", leaves the default.
+    for value in [&mut job.full_colour, &mut job.interlaced] {
+        value.take_if(|v| v.is_empty() || v == "ask");
+    }
     for (key, value, allowed) in [
         ("fullColour", &job.full_colour, &["preserve", "fast"][..]),
-        ("dataLoss", &job.data_loss, &["convert", "keep", "skip"][..]),
         (
             "interlaced",
             &job.interlaced,
@@ -503,7 +505,7 @@ pub fn export_job_file(args: &CliArgs, path: &std::path::Path) -> Result<(), Str
         preserve_av1: Some(args.preserve_av1),
         full_colour: Some(args.full_colour.clone()),
         interlaced: Some(args.interlaced.clone()),
-        data_loss: Some(args.data_loss.clone()),
+        data_loss: None,
     };
 
     let json = serde_json::to_string_pretty(&job)
@@ -691,6 +693,25 @@ mod tests {
     }
 
     // ── JobFile round-trip ──────────────────────────────────────
+
+    #[test]
+    fn a_job_file_choice_left_empty_or_ask_takes_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("job.json");
+        for value in ["", "ask"] {
+            let job = format!(r#"{{"files":[],"fullColour":"{value}","interlaced":"{value}"}}"#);
+            std::fs::write(&path, job).unwrap();
+            let job = load_job_file(&path).unwrap();
+            assert_eq!((job.full_colour, job.interlaced), (None, None), "{value}");
+        }
+    }
+
+    #[test]
+    fn full_colour_and_interlaced_have_defaults_that_need_no_answer() {
+        let args = CliArgs::parse_from(["histv-cli", "a.mkv"]);
+        assert_eq!(args.full_colour, "fast");
+        assert_eq!(args.interlaced, "h264");
+    }
 
     #[test]
     fn test_job_file_default_roundtrip() {

@@ -15,7 +15,7 @@ use histv_lib::events::{BatchControl, EventSink};
 use histv_lib::probe::ProbeResult;
 use histv_lib::queue::{AudioStreamInfo, QueueItem, QueueItemStatus};
 use histv_lib::staging::WaveItem;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, Once};
 
 mod common;
@@ -284,8 +284,6 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: encoder.to_string(),
         codec_family: family.to_string(),
         audio_encoder: "auto".to_string(),
@@ -375,32 +373,23 @@ impl Job {
         );
     }
 
-    /// The output is written, the source kept, and the row and log say so.
-    fn assert_kept_with_output(&mut self, wave: bool, output: &Path, step: &str) {
+    /// Replace mode: the source gives way to the output.
+    fn assert_converted(&mut self, wave: bool) {
         assert_eq!(self.run(wave), (1, 0));
-        self.assert_source_intact();
-        assert!(output.exists(), "{:#?}", self.sink.logs.lock().unwrap());
-        assert_eq!(self.item.status, QueueItemStatus::MetadataLost);
-        let warning = self.sink.warning();
-        assert!(warning.contains(step), "{warning}");
-        assert!(warning.contains(&output.display().to_string()), "{warning}");
+        let log = self.sink.logs.lock().unwrap().join("\n");
+        assert!(!self.source.exists(), "{log}");
+        assert_eq!(self.item.status, QueueItemStatus::Done, "{log}");
     }
 }
 
 // ── Replace mode ────────────────────────────────────────────────
 
-/// Compatibility mode is H.264, Dolby Vision or not. Writing it loses the
-/// Dolby Vision, so the source is converted only if that was accepted.
+/// Compatibility mode is H.264, Dolby Vision or not.
 #[test]
 fn compatibility_mode_writes_h264_from_dolby_vision() {
     let mut j = job("STUBSRC-compat", Meta::Dovi, "replace", "libx264");
     j.settings.compatibility_mode = true;
-    j.assert_not_converted(false, "Dolby Vision not kept in SDR output");
-
-    let mut j = job("STUBSRC-compat", Meta::Dovi, "replace", "libx264");
-    j.settings.compatibility_mode = true;
-    j.settings.data_loss = "convert".into();
-    assert_eq!(j.run(false), (1, 0));
+    j.assert_converted(false);
     let args = std::fs::read_to_string(root().join("STUBSRC-compat.args")).unwrap();
     assert!(args.contains("-c:v libx264"), "{args}");
     assert!(
@@ -412,7 +401,7 @@ fn compatibility_mode_writes_h264_from_dolby_vision() {
 /// HDR10+ the probe did not see: further into the file than the probe read,
 /// or in a source it does not examine.
 #[test]
-fn replace_keeps_the_source_when_hdr10plus_is_found_after_the_probe() {
+fn hdr10plus_found_after_the_probe_does_not_keep_the_original() {
     for (name, codec) in [("STUBSRC-late", "hevc"), ("STUBSRC-lateav1", "av1")] {
         let mut j = job(name, Meta::Hdr10Plus, "replace", "libx264");
         j.item.probe.has_hdr10plus = false;
@@ -420,11 +409,8 @@ fn replace_keeps_the_source_when_hdr10plus_is_found_after_the_probe() {
         let mut bytes = vec![b's'; 1000];
         bytes.extend(hdr10plus_nal());
         std::fs::write(&j.source, &bytes).unwrap();
-        assert_eq!(j.run(false), (0, 1), "{name}");
-        assert_eq!(std::fs::read(&j.source).unwrap(), bytes, "{name}");
-        assert_eq!(j.item.status, QueueItemStatus::NotConverted);
-        let warning = j.sink.warning();
-        assert!(warning.contains("HDR10+ cannot be kept"), "{warning}");
+        j.assert_converted(false);
+        assert!(j.logged("HDR10+"), "{name}");
     }
 }
 
@@ -446,12 +432,12 @@ fn replace_keeps_the_source_when_the_hdr10plus_check_fails() {
 
 /// A copy of VP9 can drop the HDR10+ its container holds beside the pictures.
 #[test]
-fn replace_keeps_the_source_of_a_vp9_copy_with_hdr10plus() {
+fn a_vp9_copy_with_hdr10plus_is_not_kept() {
     let mut j = job("STUBSRC-vp9", Meta::Hdr10Plus, "replace", "hevc_nvenc");
     j.item.probe.video_codec = "vp9".into();
     j.item.probe.video_bitrate_mbps = 1.0;
     j.item.probe.video_bitrate_bps = 1_000_000.0;
-    j.assert_not_converted(false, "HDR10+ cannot be kept");
+    j.assert_converted(false);
 }
 
 #[test]
@@ -466,59 +452,59 @@ fn replace_still_converts_an_av1_file_without_hdr10plus() {
 }
 
 #[test]
-fn replace_keeps_the_source_when_dolby_vision_packaging_fails() {
+fn failed_dolby_vision_packaging_does_not_keep_an_hdr10_original() {
     fixture("STUBSRC-dvbox", "source", &rpu_stream());
     fixture("STUBSRC-dvbox", "encoded", INTRA);
     let mut j = job("STUBSRC-dvbox", Meta::Dovi, "replace", "hevc_nvenc");
-    j.assert_not_converted(false, "MP4Box packaging failed");
+    j.assert_converted(false);
 }
 
 #[test]
-fn replace_keeps_the_source_when_dolby_vision_extraction_fails() {
+fn failed_dolby_vision_extraction_does_not_keep_an_hdr10_original() {
     let mut j = job("STUBSRC-dvext", Meta::Dovi, "replace", "hevc_nvenc");
-    j.assert_not_converted(false, "Dolby Vision RPU extraction failed");
+    j.assert_converted(false);
 }
 
 #[test]
-fn replace_keeps_the_source_when_hdr10plus_extraction_fails() {
+fn failed_hdr10plus_extraction_does_not_keep_the_original() {
     let mut j = job("STUBSRC-hpext", Meta::Hdr10Plus, "replace", "hevc_nvenc");
-    j.assert_not_converted(false, "HDR10+ extraction failed");
+    j.assert_converted(false);
 }
 
 #[test]
-fn replace_keeps_the_source_when_hdr10plus_injection_fails() {
+fn failed_hdr10plus_injection_does_not_keep_the_original() {
     fixture("STUBSRC-hpinj", "source", &hdr10plus_stream());
     fixture("STUBSRC-hpinj", "encoded", NO_PICTURES);
     let mut j = job("STUBSRC-hpinj", Meta::Hdr10Plus, "replace", "hevc_nvenc");
-    j.assert_not_converted(false, "HDR10+ injection failed");
+    j.assert_converted(false);
 }
 
 /// ffmpeg before 7 can hand the VAAPI remux stale parameter sets.
 #[test]
-fn replace_keeps_the_source_when_vaapi_hdr10plus_meets_an_old_ffmpeg() {
+fn vaapi_hdr10plus_on_an_old_ffmpeg_does_not_keep_the_original() {
     fixture("STUBSRC-vaapi", "source", &hdr10plus_stream());
     fixture("STUBSRC-vaapi", "encoded", INTRA);
     let mut j = job("STUBSRC-vaapi", Meta::Hdr10Plus, "replace", "hevc_vaapi");
-    j.assert_not_converted(false, "mis-orders the stream's parameter sets");
+    j.assert_converted(false);
 }
 
 #[test]
-fn replace_keeps_the_source_when_the_encoder_cannot_carry_hdr10plus() {
+fn an_encoder_without_hdr10plus_does_not_keep_the_original() {
     let mut j = job("STUBSRC-hp264", Meta::Hdr10Plus, "replace", "libx264");
-    j.assert_not_converted(false, "HDR10+ cannot be kept");
+    j.assert_converted(false);
 }
 
 #[test]
-fn replace_keeps_the_source_when_sdr_output_drops_dolby_vision() {
+fn sdr_output_from_an_hdr10_base_does_not_keep_the_original() {
     let mut j = job("STUBSRC-dvsdr", Meta::Dovi, "replace", "libx264");
     j.settings.pix_fmt = "yuv420p".into();
-    j.assert_not_converted(false, "Dolby Vision not kept in SDR output");
+    j.assert_converted(false);
 }
 
 #[test]
-fn replace_keeps_a_staged_source_when_a_step_fails() {
+fn a_failed_step_does_not_keep_a_staged_original() {
     let mut j = job("STUBSRC-wave", Meta::Hdr10Plus, "replace", "hevc_nvenc");
-    j.assert_not_converted(true, "HDR10+ extraction failed");
+    j.assert_converted(true);
 }
 
 #[test]
@@ -587,31 +573,125 @@ fn an_encode_left_without_dolby_vision_data_carries_no_record_of_it() {
     assert!(!encode.contains("-strict"), "{encode}");
 }
 
+// ── Which Dolby Vision keeps the original ───────────────────────
+
+/// Profile and base layer compatibility, and whether that base is a picture
+/// on its own.
+const PROFILES: [(u8, Option<u8>, bool); 8] = [
+    (5, Some(0), false),
+    (5, None, false),
+    (7, Some(6), true),
+    (7, Some(0), false),
+    (8, Some(1), true),
+    (8, Some(2), true),
+    (8, Some(4), true),
+    (8, None, false),
+];
+
+/// The ways an encode ends up without its source's Dolby Vision.
+const ROUTES: [&str; 3] = ["sdr", "extraction", "packaging"];
+
+/// Replace mode and delete source remove a Dolby Vision original only when the
+/// file without its Dolby Vision is still a picture.
+#[test]
+fn a_dolby_vision_original_is_removed_only_when_its_base_layer_stands() {
+    for (profile, compat, stands) in PROFILES {
+        for route in ROUTES {
+            for delete in [false, true] {
+                let name = format!("STUBSRC-m{profile}{}{route}{delete}", compat.unwrap_or(9));
+                if route == "packaging" {
+                    fixture(&name, "source", &rpu_stream());
+                    fixture(&name, "encoded", INTRA);
+                }
+                let mode = if delete { "folder" } else { "replace" };
+                let encoder = if route == "sdr" {
+                    "libx264"
+                } else {
+                    "hevc_nvenc"
+                };
+                let mut j = job(&name, Meta::Dovi, mode, encoder);
+                j.item.probe.dovi_profile = Some(profile);
+                j.item.probe.dovi_bl_compat_id = compat;
+                j.settings.delete_source = delete;
+                if route == "sdr" {
+                    j.settings.pix_fmt = "yuv420p".into();
+                }
+                j.run(false);
+                let log = j.sink.logs.lock().unwrap().join("\n");
+                let case = format!("{profile}.{compat:?} {route} delete {delete}\n{log}");
+                assert_eq!(!j.source.exists(), stands, "{case}");
+                if stands {
+                    assert_eq!(j.item.status, QueueItemStatus::Done, "{case}");
+                } else {
+                    j.assert_source_intact();
+                }
+            }
+        }
+    }
+}
+
+/// Without a label saying the base is HDR, the encode would write its pictures
+/// as standard range.
+#[test]
+fn an_unlabelled_hdr_base_does_not_stand_for_the_original() {
+    let mut j = job("STUBSRC-nolabel", Meta::Dovi, "replace", "libx264");
+    j.item.probe.is_hdr = false;
+    j.item.probe.color_transfer = String::new();
+    j.settings.pix_fmt = "yuv420p".into();
+    j.run(false);
+    j.assert_source_intact();
+}
+
+/// HDR10+ left out is an ordinary loss: the HDR10 picture is whole.
+#[test]
+fn hdr10plus_that_cannot_be_carried_does_not_keep_the_original() {
+    for delete in [false, true] {
+        for encoder in ["libx264", "hevc_nvenc"] {
+            let name = format!("STUBSRC-hpgone{encoder}{delete}");
+            let mode = if delete { "folder" } else { "replace" };
+            let mut j = job(&name, Meta::Hdr10Plus, mode, encoder);
+            j.settings.delete_source = delete;
+            assert_eq!(j.run(false), (1, 0), "{:#?}", j.sink.logs.lock().unwrap());
+            assert!(!j.source.exists());
+            assert_eq!(j.item.status, QueueItemStatus::Done);
+        }
+    }
+}
+
 // ── Delete source and separate outputs ──────────────────────────
 
 #[test]
-fn delete_source_keeps_the_source_when_dolby_vision_packaging_fails() {
+fn delete_source_deletes_an_hdr10_original_when_packaging_fails() {
     fixture("STUBSRC-dvdel", "source", &rpu_stream());
     fixture("STUBSRC-dvdel", "encoded", INTRA);
     let mut j = job("STUBSRC-dvdel", Meta::Dovi, "folder", "hevc_nvenc");
     j.settings.delete_source = true;
     let output = j.dir.path().join("out/STUBSRC-dvdel.mp4");
-    j.assert_kept_with_output(false, &output, "MP4Box packaging failed");
+    assert_eq!(j.run(false), (1, 0));
+    assert!(output.exists());
+    assert_eq!(j.item.status, QueueItemStatus::Done);
+    assert!(!j.source.exists());
 }
 
 #[test]
-fn delete_source_keeps_a_staged_source_when_a_step_fails() {
+fn delete_source_keeps_a_staged_source() {
     let mut j = job("STUBSRC-wavedel", Meta::Hdr10Plus, "beside", "hevc_nvenc");
     j.settings.delete_source = true;
     let output = j.dir.path().join("output/STUBSRC-wavedel.mp4");
-    j.assert_kept_with_output(true, &output, "HDR10+ extraction failed");
+    assert_eq!(j.run(true), (1, 0));
+    assert!(output.exists());
+    assert_eq!(j.item.status, QueueItemStatus::Done);
+    j.assert_source_intact();
 }
 
 #[test]
-fn a_separate_output_is_written_with_a_warning() {
+fn a_separate_output_is_written_without_hdr10plus() {
     let mut j = job("STUBSRC-folder", Meta::Hdr10Plus, "folder", "libx264");
     let output = j.dir.path().join("out/STUBSRC-folder.mp4");
-    j.assert_kept_with_output(false, &output, "HDR10+ cannot be kept");
+    assert_eq!(j.run(false), (1, 0));
+    assert!(output.exists());
+    assert_eq!(j.item.status, QueueItemStatus::Done);
+    j.assert_source_intact();
 }
 
 #[test]
@@ -651,7 +731,7 @@ fn replace_keeps_the_source_of_a_profile_5_copy() {
 
 /// Raw HEVC carries no timestamps, so reordered pictures cannot be remuxed.
 #[test]
-fn replace_keeps_the_source_when_the_encode_has_b_frames() {
+fn b_frames_that_cannot_carry_hdr10plus_do_not_keep_the_original() {
     fixture(
         "STUBSRC-bf",
         "source",
@@ -659,7 +739,7 @@ fn replace_keeps_the_source_when_the_encode_has_b_frames() {
     );
     fixture("STUBSRC-bf", "encoded", BFRAMES);
     let mut j = job("STUBSRC-bf", Meta::Hdr10Plus, "replace", "hevc_nvenc");
-    j.assert_not_converted(false, "B-frames");
+    j.assert_converted(false);
 }
 
 #[test]
@@ -739,7 +819,6 @@ fn cancel_stops_a_running_dynamic_metadata_tool() {
 #[test]
 fn replace_keeps_the_source_when_the_dolby_vision_record_cannot_be_removed() {
     let mut j = job("STUBSRC-dvrec", Meta::Dovi, "replace", "libx264");
-    j.settings.data_loss = "convert".into();
     j.settings.output_container = "mkv".into();
     // SDR output, so the record is one to drop.
     j.settings.pix_fmt = "yuv420p".into();

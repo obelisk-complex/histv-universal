@@ -441,8 +441,6 @@ fn replace_with_audio(meta: Meta, ext: &str, audio: &str, seconds: &dyn Fn(usize
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: "libx265".into(),
         codec_family: "hevc".into(),
         audio_encoder: "auto".to_string(),
@@ -551,22 +549,15 @@ impl Job {
         }
     }
 
-    fn assert_original_kept(&self) {
-        assert_eq!(
-            self.item.status,
-            QueueItemStatus::NotConverted,
-            "{}",
-            self.log()
-        );
-        // Matroska statistics tags are corrected in place before encoding,
-        // so compare the content rather than the bytes.
-        assert_eq!(times(&self.source), times(&self.original));
-        assert_eq!(pictures(&self.source), pictures(&self.original));
-        assert!(
-            self.log().contains("Not converted, original kept"),
-            "{}",
-            self.log()
-        );
+    /// Replaced by a file without the dynamic metadata, its pictures over the
+    /// same time and its sound as it was.
+    fn assert_converted_without_it(&self) {
+        assert_eq!(self.item.status, QueueItemStatus::Done, "{}", self.log());
+        let output = self.source.clone();
+        let (want, got) = (times(&self.original), times(&output));
+        let (want, got) = (want.last().unwrap(), got.last().unwrap());
+        assert!((want - got).abs() < 0.1, "{want} became {got}");
+        assert_eq!(codecs(&output), codecs(&self.original), "{}", self.log());
     }
 }
 
@@ -614,17 +605,17 @@ fn hdr10plus_mkv_plays_in_order_with_its_own_metadata() {
 /// ffmpeg repeats pictures to give MP4 a constant rate, so they no longer
 /// pair up with the metadata.
 #[test]
-fn hdr10plus_mp4_with_a_variable_frame_rate_keeps_the_original() {
+fn hdr10plus_mp4_with_a_variable_frame_rate_is_converted_without_it() {
     if has_x265() {
-        replace(Meta::Hdr10Plus, "mp4", &variable).assert_original_kept();
+        replace(Meta::Hdr10Plus, "mp4", &variable).assert_converted_without_it();
     }
 }
 
 /// Matroska keeps the variable rate, which the raw HEVC remux would lose.
 #[test]
-fn hdr10plus_mkv_with_a_variable_frame_rate_keeps_the_original() {
+fn hdr10plus_mkv_with_a_variable_frame_rate_is_converted_without_it() {
     if has_x265() {
-        replace(Meta::Hdr10Plus, "mkv", &variable).assert_original_kept();
+        replace(Meta::Hdr10Plus, "mkv", &variable).assert_converted_without_it();
     }
 }
 
@@ -645,17 +636,17 @@ fn dolby_vision_plays_in_order_with_its_own_metadata() {
 }
 
 #[test]
-fn dolby_vision_with_a_variable_frame_rate_keeps_the_original() {
+fn dolby_vision_with_a_variable_frame_rate_is_converted_without_it() {
     if has_x265() && has_mp4box() {
-        replace(Meta::Dovi, "mp4", &variable).assert_original_kept();
+        replace(Meta::Dovi, "mp4", &variable).assert_converted_without_it();
     }
 }
 
 /// The Dolby Vision packaging carries AAC only.
 #[test]
-fn dolby_vision_that_would_lose_the_sound_keeps_the_original() {
+fn dolby_vision_that_would_lose_the_sound_is_left_out_instead() {
     if has_x265() && has_mp4box() {
         let job = replace_with_audio(Meta::Dovi, "mp4", "eac3", &constant);
-        job.assert_original_kept();
+        job.assert_converted_without_it();
     }
 }

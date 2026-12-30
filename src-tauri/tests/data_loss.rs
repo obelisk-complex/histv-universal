@@ -1,5 +1,6 @@
-//! An original that would lose extra data is replaced only when the user
-//! accepted that loss. Run against the real CLI and ffmpeg.
+//! Extra data a conversion drops does not keep an original, while a file whose
+//! picture cannot be converted is never replaced. Run against the real CLI and
+//! ffmpeg.
 #![cfg(all(unix, feature = "cli"))]
 
 mod common;
@@ -22,13 +23,30 @@ fn ffmpeg(args: &[&str], out: &Path) {
 }
 
 fn replace(home: &Path, src: &Path, flags: &[&str]) -> String {
+    run(home, src, &[&["--output-mode", "replace"], flags].concat())
+}
+
+/// Converts into a folder beside the source, then deletes the original.
+fn delete_source(home: &Path, src: &Path, flags: &[&str]) -> String {
+    let folder = src.parent().unwrap().join("converted");
+    let into = [
+        "--output-mode",
+        "folder",
+        "-o",
+        folder.to_str().unwrap(),
+        "--delete-source",
+    ];
+    run(home, src, &[&into[..], flags].concat())
+}
+
+fn run(home: &Path, src: &Path, flags: &[&str]) -> String {
     let bitrate: &[&str] = if flags.contains(&"-b") {
         &[]
     } else {
         &["-b", "0.5"]
     };
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
-        .args(["--output-mode", "replace", "--overwrite", "yes"])
+        .args(["--overwrite", "yes"])
         .args(["--fallback", "yes", "--save-log", "false"])
         .args(bitrate)
         .args(flags)
@@ -73,36 +91,18 @@ fn case() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
 }
 
 #[test]
-fn a_predicted_loss_keeps_the_original_and_writes_a_new_file_by_default() {
+fn an_ordinary_loss_does_not_keep_the_original() {
     let Some((home, dir)) = case() else { return };
     let src = transparent(dir.path());
     let before = std::fs::read(&src).unwrap();
     let out = replace(home.path(), &src, &[]);
-    assert!(out.contains("See-through areas turn solid"), "{out}");
-    assert_eq!(std::fs::read(&src).unwrap(), before, "{out}");
-    assert!(dir.path().join("output/film.mkv").is_file(), "{out}");
-}
-
-#[test]
-fn an_accepted_loss_replaces_the_original() {
-    let Some((home, dir)) = case() else { return };
-    let src = transparent(dir.path());
-    let before = std::fs::read(&src).unwrap();
-    let out = replace(home.path(), &src, &["--data-loss", "convert"]);
-    assert!(out.contains("converting anyway"), "{out}");
     assert_ne!(std::fs::read(&src).unwrap(), before, "{out}");
     assert!(!dir.path().join("film.unverified.mkv").exists(), "{out}");
-}
 
-#[test]
-fn skip_leaves_the_file_alone() {
-    let Some((home, dir)) = case() else { return };
-    let src = transparent(dir.path());
-    let before = std::fs::read(&src).unwrap();
-    let out = replace(home.path(), &src, &["--data-loss", "skip"]);
-    assert!(out.contains("skipped"), "{out}");
-    assert_eq!(std::fs::read(&src).unwrap(), before, "{out}");
-    assert!(!dir.path().join("output").exists(), "{out}");
+    std::fs::write(&src, &before).unwrap();
+    let out = delete_source(home.path(), &src, &[]);
+    assert!(!src.exists(), "{out}");
+    assert!(dir.path().join("converted/film.mkv").is_file(), "{out}");
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn an_ordinary_file_is_not_said_to_lose_anything() {
         ],
         &src,
     );
-    let out = replace(home.path(), &src, &["--data-loss", "skip"]);
+    let out = replace(home.path(), &src, &[]);
     assert!(!out.contains("would lose"), "{out}");
     assert!(out.contains("Done: 1"), "{out}");
 }
@@ -174,11 +174,7 @@ fn a_dolby_vision_file_with_no_base_picture_is_never_replaced() {
         let src = dir.path().join("film.mkv");
         std::fs::write(&src, P5).unwrap();
         let [mode, b] = flags;
-        let out = replace(
-            home.path(),
-            &src,
-            &["--data-loss", "convert", mode, b, "0.05", "-e", "libx265"],
-        );
+        let out = replace(home.path(), &src, &[mode, b, "0.05", "-e", "libx265"]);
         let kept = std::fs::read(&src).unwrap() == P5;
         // Replaced only by an output that still is Dolby Vision.
         let dolby = src.with_extension("mp4");
@@ -187,37 +183,40 @@ fn a_dolby_vision_file_with_no_base_picture_is_never_replaced() {
             "{mode}: {out}"
         );
         assert!(out.contains("Done:"), "{out}");
-        assert!(!out.contains("loses Dolby Vision"), "{out}");
+        if kept {
+            let out = delete_source(home.path(), &src, &[mode, b, "0.05", "-e", "libx265"]);
+            assert!(std::fs::read(&src).unwrap() == P5, "{mode}: {out}");
+        }
     }
 }
 
 #[test]
-fn a_forced_re_encode_to_sdr_is_predicted() {
-    let Some((home, dir)) = case() else { return };
-    let src = dir.path().join("film.mkv");
-    std::fs::write(&src, p81()).unwrap();
-    // Below the bitrate, so only the tonemap makes this an encode.
-    let out = replace(home.path(), &src, &["--no-hdr", "-b", "50"]);
-    assert!(out.contains("would lose Dolby Vision"), "{out}");
-    assert!(out.contains("Failed: 0"), "{out}");
-    assert!(dir.path().join("output/film.mkv").is_file(), "{out}");
-    assert_eq!(std::fs::read(&src).unwrap(), p81(), "{out}");
+fn dolby_vision_over_an_hdr10_base_does_not_keep_the_original() {
+    for delete in [false, true] {
+        let Some((home, dir)) = case() else { return };
+        let src = dir.path().join("film.mkv");
+        std::fs::write(&src, p81()).unwrap();
+        // Below the bitrate, so only the tonemap makes this an encode.
+        let flags = ["--no-hdr", "-b", "50"];
+        let out = if delete {
+            delete_source(home.path(), &src, &flags)
+        } else {
+            replace(home.path(), &src, &flags)
+        };
+        assert!(out.contains("Done: 1"), "{out}");
+        assert_eq!(src.exists(), !delete, "{out}");
+        assert!(delete || std::fs::read(&src).unwrap() != p81(), "{out}");
+    }
 }
 
 #[test]
-fn an_accepted_dolby_vision_loss_leaves_no_record_behind() {
+fn an_output_without_dolby_vision_carries_no_record_of_it() {
     for container in ["mkv", "mp4"] {
         let Some((home, dir)) = case() else { return };
         let src = dir.path().join("film.mkv");
         std::fs::write(&src, p81()).unwrap();
         assert_eq!(dovi_profile(&src), "8");
-        let flags = [
-            "--data-loss",
-            "convert",
-            "--no-hdr",
-            "--container",
-            container,
-        ];
+        let flags = ["--no-hdr", "--container", container];
         let out = replace(home.path(), &src, &flags);
         let new = src.with_extension(container);
         assert!(std::fs::read(&new).unwrap() != p81(), "{out}");
@@ -226,9 +225,9 @@ fn an_accepted_dolby_vision_loss_leaves_no_record_behind() {
 }
 
 /// No second pass is made over Dolby Vision output, so neither a cover image
-/// nor a late first chapter is put back. Both are said before the batch.
+/// nor a late first chapter is put back.
 #[test]
-fn a_dolby_vision_cover_and_late_chapter_are_predicted() {
+fn a_cover_and_a_late_chapter_do_not_keep_a_dolby_vision_original() {
     let Some((home, dir)) = case() else { return };
     let plain = dir.path().join("plain.mkv");
     std::fs::write(&plain, p81()).unwrap();
@@ -276,31 +275,20 @@ fn a_dolby_vision_cover_and_late_chapter_are_predicted() {
         return common::skipped("this ffmpeg drops the Dolby Vision record on a remux");
     }
     let before = std::fs::read(&src).unwrap();
-    let out = replace(
-        home.path(),
-        &src,
-        &["--data-loss", "convert", "--compat", "-b", "0.05"],
-    );
-    assert!(out.contains("The cover picture is gone"), "{out}");
-    assert!(out.contains("Chapter marks are gone or move"), "{out}");
+    let out = replace(home.path(), &src, &["--compat", "-b", "0.05"]);
     assert!(std::fs::read(&src).ok().as_ref() != Some(&before), "{out}");
     assert!(out.contains("Done: 1"), "{out}");
 }
 
 /// The packaged Dolby Vision file holds one video and one audio track, so a
-/// file with subtitles is converted without it. Said before the batch.
+/// file with subtitles is converted without it.
 #[test]
-fn dolby_vision_that_cannot_be_packaged_is_predicted() {
+fn dolby_vision_that_cannot_be_packaged_does_not_keep_the_original() {
     let Some((home, dir)) = case() else { return };
     let src = dir.path().join("film.mkv");
     let before: &[u8] = include_bytes!("fixtures/dovi81.mkv");
     std::fs::write(&src, before).unwrap();
-    let out = replace(
-        home.path(),
-        &src,
-        &["--data-loss", "convert", "-e", "libx265", "-b", "0.05"],
-    );
-    assert!(out.contains("Dolby Vision brightness"), "{out}");
+    let out = replace(home.path(), &src, &["-e", "libx265", "-b", "0.05"]);
     let mp4 = src.with_extension("mp4");
     assert!(
         mp4.is_file() || std::fs::read(&src).unwrap() != before,

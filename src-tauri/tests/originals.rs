@@ -350,9 +350,8 @@ fn a_copied_dolby_vision_file_stays_matroska() {
     assert!(kept || log.contains("Done"), "{log}");
 }
 
-/// A re-encode never replaces the file with one that lacks its Dolby Vision.
 #[test]
-fn an_encode_does_not_drop_dolby_vision() {
+fn an_encode_does_not_keep_an_original_with_an_hdr10_base() {
     if !common::require_ffmpeg() || !common::has_encoder("libx265") {
         common::skipped("ffmpeg with libx265 not found");
         return;
@@ -363,10 +362,6 @@ fn an_encode_does_not_drop_dolby_vision() {
 
     let log = replace(home.path(), &["-b", "0.05", "-e", "libx265"], &src);
 
-    let mp4 = dir.path().join("film.mp4");
-    if mp4.exists() {
-        assert_eq!(record(&mp4), (Some(8), Some(1)), "{log}");
-    } else if std::fs::read(&src).unwrap() != original {
-        assert_eq!(record(&src), (Some(8), Some(1)), "{log}");
-    }
+    // Its HDR10 base stands, so it is converted with or without Dolby Vision.
+    assert!(std::fs::read(&src).ok() != Some(original), "{log}");
 }

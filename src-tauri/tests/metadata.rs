@@ -208,17 +208,13 @@ impl Case {
         assert_eq!(after, before, "{log}");
     }
 
-    /// Replace `src`: it must be left as it was.
-    fn keeps(&self, src: &Path, flags: &[&str]) {
+    /// Replace `src`: tags the new file cannot hold do not keep it.
+    fn drops(&self, src: &Path, flags: &[&str]) {
         let original = std::fs::read(src).unwrap();
         let log = cli(self.home.path(), "replace", flags, src);
-        assert!(std::fs::read(src).unwrap() == original, "{log}");
-        // Named ahead of the encode, or by the check after it.
-        assert!(
-            log.contains("Some track names, languages or file details are gone")
-                || log.contains("the output loses the"),
-            "{log}"
-        );
+        let container = if flags == TO_MKV { "mkv" } else { "mp4" };
+        let out = src.with_extension(container);
+        assert!(std::fs::read(out).is_ok_and(|new| new != original), "{log}");
     }
 }
 
@@ -351,7 +347,7 @@ fn standard_tags_stay_where_players_read_them() {
     assert!(atoms.contains(&"\u{a9}nam".into()), "{atoms:?}");
     assert!(atoms.contains(&"\u{a9}ART".into()), "{atoms:?}");
     if !writes_freeform(c.dir.path()) {
-        return c.keeps(&src, TO_MP4);
+        return c.drops(&src, TO_MP4);
     }
     assert!(atoms.contains(&"----".into()), "{atoms:?}");
     c.converts(&src, TO_MP4, "mp4");
@@ -376,7 +372,7 @@ fn a_cover_outlives_a_custom_tag() {
     let atoms = ilst(&into_folder(&c, TO_MP4, &src));
     assert!(atoms.contains(&"covr".into()), "{atoms:?}");
     if !writes_freeform(c.dir.path()) {
-        return c.keeps(&src, TO_MP4);
+        return c.drops(&src, TO_MP4);
     }
     assert!(atoms.contains(&"----".into()), "{atoms:?}");
     c.converts(&src, TO_MP4, "mp4");
@@ -415,7 +411,7 @@ fn a_dolby_vision_encode_keeps_a_date_and_the_like() {
 
 /// It has no place for a custom tag, so the original stays.
 #[test]
-fn a_dolby_vision_file_with_a_custom_tag_is_kept() {
+fn a_custom_tag_does_not_keep_a_dolby_vision_original() {
     let Some(c) = case() else { return };
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dovi81.mkv");
     let src = tagged(c.dir.path(), &fixture, "film.mp4", IMDB, 1);
@@ -424,7 +420,7 @@ fn a_dolby_vision_file_with_a_custom_tag_is_kept() {
     if !has_mp4box() || !has_dovi_record(&src) {
         return;
     }
-    c.keeps(&src, ENCODE);
+    c.drops(&src, ENCODE);
 }
 
 const RECORDED: &str = "creation_time=2024-05-06T07:08:09.000000Z\n";
@@ -494,11 +490,11 @@ fn a_short_language_code_is_written_to_mp4_in_full() {
 
 /// MP4 as ffmpeg writes it cannot say which English, or two languages.
 #[test]
-fn a_region_or_a_second_language_keeps_the_original() {
+fn a_region_or_a_second_language_does_not_keep_the_original() {
     for code in ["en-US", "eng,fre"] {
         let Some(c) = case() else { return };
         let src = in_languages(&c, "eng", code);
-        c.keeps(&src, TO_MP4);
+        c.drops(&src, TO_MP4);
     }
 }
 
@@ -756,7 +752,7 @@ fn with_atoms(dir: &Path, atoms: &[Vec<u8>]) -> PathBuf {
 
 /// ffmpeg never reads these, so no check of what ffprobe lists misses them.
 #[test]
-fn an_atom_ffmpeg_cannot_read_keeps_the_original() {
+fn an_atom_ffmpeg_cannot_read_does_not_keep_the_original() {
     let unread: [(&[u8; 4], u32, &[u8]); 5] = [
         (b"tmpo", 21, &[0, 120]),
         (b"purl", 0, b"http://example.org/feed"),
@@ -769,14 +765,7 @@ fn an_atom_ffmpeg_cannot_read_keeps_the_original() {
             let Some(c) = case() else { return };
             let atoms = [atom(b"\xa9nam", 1, b"The Film"), atom(name, kind, value)];
             let src = with_atoms(c.dir.path(), &atoms);
-            let original = std::fs::read(&src).unwrap();
-            let log = cli(c.home.path(), "replace", flags, &src);
-            assert!(std::fs::read(&src).unwrap() == original, "{log}");
-            let name: String = name.iter().map(|&b| char::from(b)).collect();
-            assert!(
-                log.contains("Some track names, languages or file details are gone"),
-                "{name}: {log}"
-            );
+            c.drops(&src, flags);
         }
     }
 }

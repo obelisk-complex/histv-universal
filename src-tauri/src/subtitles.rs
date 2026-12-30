@@ -103,19 +103,6 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The lines of `cues` that no other line starts over.
-pub(crate) fn uncovered(cues: &[Cue]) -> Vec<Cue> {
-    let covered = |n: usize, c: &Cue| {
-        let mut others = cues.iter().enumerate().filter(|(m, _)| *m != n);
-        others.any(|(_, o)| o.from >= c.from && o.from < c.to)
-    };
-    let numbered = cues.iter().enumerate();
-    numbered
-        .filter(|&(n, c)| !covered(n, c))
-        .map(|(_, c)| c.clone())
-        .collect()
-}
-
 /// Every line of `source` is on screen in `output` for all of its own time.
 pub fn every_line_shown(source: &[Cue], output: &[Cue]) -> Result<(), String> {
     let mut output: Vec<(&Cue, Vec<String>)> = output.iter().map(|c| (c, words(&c.text))).collect();
@@ -183,90 +170,6 @@ fn merge(cues: &[Cue]) -> Vec<Cue> {
         }
     }
     merged
-}
-
-/// Whether a SubRip or WebVTT line says where it goes or what it looks like,
-/// beyond the bold, italic and underline that MP4 timed text holds.
-fn markup_styles(text: &str) -> bool {
-    let override_tags = text
-        .split('{')
-        .skip(1)
-        .filter_map(|rest| rest.split_once('}'))
-        .filter(|(block, _)| block.starts_with('\\'))
-        .flat_map(|(block, _)| block.split('\\'));
-    let styles = |tag: &str| {
-        let at = |name: &str| tag.strip_prefix(name);
-        // \an2 and \a2 are the bottom centre, where a plain line goes.
-        if let Some(place) = at("an").or_else(|| at("a")) {
-            return place.starts_with(|c: char| c.is_ascii_digit()) && place.trim_end() != "2";
-        }
-        [
-            "pos(", "move(", "org(", "fn", "c&", "1c&", "2c&", "3c&", "4c&",
-        ]
-        .iter()
-        .any(|name| tag.starts_with(name))
-    };
-    let font = text.split('<').skip(1).any(|rest| {
-        let tag = rest
-            .split('>')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        tag.starts_with("font") && (tag.contains("color") || tag.contains("face"))
-            || tag.starts_with("c.")
-    });
-    font || override_tags.into_iter().any(styles)
-}
-
-/// Whether any of `tracks`, numbered among the subtitle tracks of `path` and
-/// named by codec, places or colours a line in a way MP4 timed text drops. ASS
-/// is judged by its codec alone.
-pub(crate) async fn styled(
-    path: &Path,
-    tracks: &[(usize, String)],
-    control: &dyn BatchControl,
-) -> Result<bool, String> {
-    let marked: Vec<&(usize, String)> = tracks
-        .iter()
-        .filter(|(_, codec)| matches!(codec.as_str(), "subrip" | "srt" | "text" | "webvtt"))
-        .collect();
-    if marked.is_empty() {
-        return Ok(false);
-    }
-    let dir = tempfile::tempdir().map_err(|e| format!("the check could not run: {e}"))?;
-    let file = |n: usize| dir.path().join(format!("{n}.txt"));
-    // The lines as stored: a decoder passes over some of what they say.
-    let mut cmd = crate::ffmpeg::ffmpeg_command();
-    cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(path);
-    for (n, _) in &marked {
-        cmd.args(["-map", &format!("0:s:{n}"), "-c", "copy", "-f", "data"])
-            .arg(file(*n));
-    }
-    if let Some(error) = run(cmd, false, control, |_| {}).await? {
-        return Err(format!("read errors in the subtitles: {error}"));
-    }
-    for (n, codec) in &marked {
-        let bytes = std::fs::read(file(*n)).map_err(|e| format!("the check could not run: {e}"))?;
-        if markup_styles(&String::from_utf8_lossy(&bytes)) {
-            return Ok(true);
-        }
-        if codec == "webvtt" {
-            // A cue's settings travel beside its text.
-            let mut cmd = crate::ffmpeg::ffprobe_command();
-            cmd.args(["-v", "error", "-select_streams", &format!("s:{n}")])
-                .args(["-show_packets", "-of", "compact"])
-                .arg(path);
-            let mut placed = false;
-            run(cmd, false, control, |line| {
-                placed |= line.contains("WebVTT Settings");
-            })
-            .await?;
-            if placed {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// The subtitle tracks of `path` numbered `tracks`, as ffmpeg writes them in
@@ -377,27 +280,6 @@ pub(crate) async fn keep_defaults(
 
 /// What MP4 writes in a track's `kind` box to mark it forced.
 const FORCED_KIND: &str = "urn:mpeg:dash:role:2011=forced-subtitle";
-
-/// Whether this ffmpeg writes the forced mark into an MP4 itself, found by
-/// writing one: 4.4 does not. False when that cannot be found out.
-pub(crate) async fn ffmpeg_writes_forced_mark() -> bool {
-    let Ok(dir) = tempfile::tempdir() else {
-        return false;
-    };
-    let (srt, mp4) = (dir.path().join("a.srt"), dir.path().join("a.mp4"));
-    if std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\na\n").is_err() {
-        return false;
-    }
-    let mut cmd = crate::ffmpeg::ffmpeg_command();
-    cmd.args(["-nostdin", "-v", "error", "-y", "-i"])
-        .arg(&srt)
-        .args(["-c:s", "mov_text", "-disposition:s:0", "forced"])
-        .args(["-strict", "unofficial"])
-        .arg(&mp4);
-    let done = tokio::time::timeout(crate::fidelity::PROBE_LIMIT, cmd.output()).await;
-    matches!(done, Ok(Ok(out)) if out.status.success())
-        && mp4_subtitle_tracks(&mp4).is_ok_and(|found| found.marks == 1)
-}
 
 /// Whether each subtitle track of the file is forced, by its stream flag or
 /// by the MP4 mark, which ffprobe 4.4 does not read. An error where the marks
@@ -787,32 +669,6 @@ mod tests {
     }
 
     #[test]
-    fn placing_and_colouring_markup_is_told_from_the_rest() {
-        for styled in [
-            "{\\an8}top",
-            "{\\a6}top",
-            "{\\i1\\pos(1,2)}x",
-            "{\\c&HFF&}x",
-            "{\\fnArial}x",
-            "<FONT COLOR=\"red\">x</font>",
-            "<c.yellow>x</c>",
-        ] {
-            assert!(markup_styles(styled), "{styled}");
-        }
-        for plain in [
-            "x",
-            "<i>x</i>",
-            "{\\an2}x",
-            "{\\i1}x{\\i0}",
-            "<font size=\"30\">x</font>",
-            "{an8} <3 color",
-            "{\\alpha&H80&}x",
-        ] {
-            assert!(!markup_styles(plain), "{plain}");
-        }
-    }
-
-    #[test]
     fn merged_cues_show_every_line_for_its_whole_time() {
         let source = [
             cue(1000, 5000, "one"),
@@ -840,21 +696,5 @@ mod tests {
             parse_srt(srt),
             [cue(1000, 2000, "1984"), cue(3000, 4000, "b")]
         );
-    }
-
-    #[test]
-    fn only_a_line_the_next_starts_over_is_excused() {
-        let cue = |from, to, text: &str| Cue {
-            from,
-            to,
-            text: text.into(),
-        };
-        let lines = [
-            cue(1000, 5000, "long"),
-            cue(2000, 3000, "short"),
-            cue(6000, 7000, "alone"),
-        ];
-        let kept: Vec<String> = uncovered(&lines).into_iter().map(|c| c.text).collect();
-        assert_eq!(kept, ["short", "alone"]);
     }
 }

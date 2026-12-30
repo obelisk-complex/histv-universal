@@ -158,8 +158,6 @@ async fn pause_and_cancel(source: &Path, pid_file: &Path) {
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: "libx264".into(),
         codec_family: "h264".into(),
         audio_encoder: "auto".into(),

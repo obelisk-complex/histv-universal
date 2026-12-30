@@ -9,13 +9,18 @@
 //! - its packets reach the length its container declares;
 //! - the output has as many video, audio and subtitle tracks;
 //! - each forced subtitle track is forced in the output (`subtitles::keep_forced`);
-//! - each video and audio track of the output is as long as the source's.
+//! - each video and audio track of the output is as long as the source's;
+//! - each text subtitle line is shown;
+//! - the output is labelled with the right HDR curve;
+//! - the picture keeps its size, shape and field order;
+//! - copied AAC keeps its sample rates;
+//! - the output decodes.
 //!
-//! Anything that cannot be read or measured keeps the source.
+//! Anything that cannot be read or measured keeps the source. What a conversion
+//! ordinarily drops, such as tags or colour detail, is not looked for.
 
-use crate::losses::{Loss, Losses};
 use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -41,15 +46,10 @@ pub struct Check<'a> {
     pub threads: u32,
     pub low_priority: bool,
     pub webp: Option<WebpDecode<'a>>,
-    /// Compatibility mode: subtitle styling and fonts are not carried, by choice.
-    pub compat: bool,
-    /// The user chose speed over full colour for this file.
-    pub may_lose_colour: bool,
+    /// This encode converted the picture from HDR to standard range.
+    pub tonemapped: bool,
     /// The user chose a codec that drops the interlacing.
     pub may_lose_fields: bool,
-    /// Extra data the user accepted losing for this file. Nothing else is
-    /// excused by it.
-    pub accepted: crate::losses::Losses,
     /// The source's length as probed, for progress. Zero when not known.
     pub duration_secs: f64,
 }
@@ -143,150 +143,6 @@ pub(crate) async fn once<T: Clone + Send + 'static>(
     Ok(found)
 }
 
-/// How many channels an encoder holds of a source with or without a bass
-/// channel: AC-3 has one place for it beside five others.
-fn channel_limit(codec: &str, lfe: bool) -> u64 {
-    match codec {
-        "ac3" | "eac3" if lfe => 6,
-        "ac3" | "eac3" => 5,
-        "mp3" | "mp2" => 2,
-        _ => u64::MAX,
-    }
-}
-
-/// The channels a transcode still owes a track once fewer were accepted: what
-/// the encoder is set up with from the first sound, as far as it holds them.
-fn channels_owed(first: u64, most: u64, codec: &str, lfe: bool) -> u64 {
-    most.min(first).min(channel_limit(codec, lfe))
-}
-
-/// Whether accepting fewer colour steps covers an output of `has` bits for a
-/// source of `had`: only what is deeper than any output is given up, which in
-/// compatibility mode is anything past 8 bits.
-fn depth_excused(had: u32, has: u32, compat: bool) -> bool {
-    let deepest = if compat { 8 } else { 10 };
-    had > deepest && has >= deepest
-}
-
-/// One audio track of a source and how it is to be written.
-pub(crate) struct Track {
-    /// Among the audio tracks.
-    pub n: usize,
-    pub index: u64,
-    pub channels: u64,
-    pub lfe: bool,
-    pub aac: bool,
-    /// The ffmpeg encoder, or "copy".
-    pub to: String,
-}
-
-/// A look through a source, before it is converted, for what the encode would
-/// lose. The same reads as the check afterwards makes.
-pub(crate) struct Foresee<'a> {
-    pub path: &'a Path,
-    /// The pictures are encoded, not copied.
-    pub picture: bool,
-    /// H.264 or MPEG-2 in a container that states one pixel aspect over them.
-    pub restated: bool,
-    pub compat: bool,
-    pub audio: &'a [Track],
-    pub threads: u32,
-    pub low_priority: bool,
-    /// What the progress of the reading is called.
-    pub step: &'a str,
-    pub duration_secs: f64,
-}
-
-impl Foresee<'_> {
-    /// A read that fails names nothing: the check after the encode still
-    /// refuses whatever is missing.
-    pub(crate) async fn changes(
-        &self,
-        control: &dyn BatchControl,
-        sink: &dyn EventSink,
-        found: &mut Losses,
-    ) {
-        let check = Check {
-            source: self.path,
-            output: self.path,
-            threads: self.threads,
-            low_priority: self.low_priority,
-            webp: None,
-            compat: self.compat,
-            may_lose_colour: false,
-            may_lose_fields: false,
-            accepted: Losses::new(),
-            duration_secs: self.duration_secs,
-        };
-        let meter = || Meter::new(&check, sink, self.step);
-        if self.picture {
-            self.picture_changes(&check, control, &meter, found).await;
-            if self.restated {
-                let read = async { coded_aspects(&check, self.path, control, meter()).await };
-                let aspects = once(self.path, "aspects".into(), control, read).await;
-                if aspects.is_ok_and(|a| a.len() > 1) {
-                    found.insert(Loss::PictureShape);
-                }
-            }
-        }
-        let transcoded = |t: &&Track| t.to != "copy";
-        // More channels than the encoder holds are lost whatever follows.
-        let over = |t: &Track| t.channels > channel_limit(&t.to, t.lfe);
-        if self.audio.iter().filter(transcoded).any(over) {
-            found.insert(Loss::Channels);
-        } else if self.audio.iter().any(|t| transcoded(&t)) {
-            let read = async { most_channels(&check, self.path, control, meter()).await };
-            if let Ok(most) = once(self.path, "channels".into(), control, read).await {
-                let fewer = self.audio.iter().filter(transcoded).any(|t| {
-                    let (first, most) = most.get(&t.index).copied().unwrap_or_default();
-                    most.max(t.channels) > channels_owed(first, most.max(t.channels), &t.to, t.lfe)
-                });
-                if fewer {
-                    found.insert(Loss::Channels);
-                }
-            }
-        }
-        for track in self.audio.iter().filter(|t| t.aac) {
-            let read = async { sample_rates(&check, self.path, track.n, control, meter()).await };
-            let rates = once(self.path, format!("rates {}", track.n), control, read).await;
-            if rates.is_ok_and(|r| r.len() > 1) {
-                found.insert(match track.to.as_str() {
-                    "copy" => Loss::SampleRate,
-                    _ => Loss::Resampled,
-                });
-            }
-        }
-    }
-
-    async fn picture_changes<'m>(
-        &self,
-        check: &Check<'_>,
-        control: &dyn BatchControl,
-        meter: &(dyn Fn() -> Meter<'m> + Sync),
-        found: &mut Losses,
-    ) {
-        let read = async { pictures(check, self.path, control, meter()).await };
-        let Ok((had, _)) = once(self.path, "pictures".into(), control, read).await else {
-            return;
-        };
-        let Some(first) = had.first() else {
-            return;
-        };
-        if had.iter().any(|p| (p.0, p.1) != (first.0, first.1)) {
-            found.insert(Loss::PictureSize);
-        }
-        if had.iter().any(|p| p.2 != first.2) {
-            found.insert(Loss::PictureShape);
-        }
-        // The output is 10-bit at most, and as deep as the first picture.
-        // Compatibility mode writes 8-bit.
-        let written = if !self.compat && first.3 > 8 { 10 } else { 8 };
-        if had.iter().any(|p| p.3 > written) {
-            found.insert(Loss::BitDepth);
-        }
-    }
-}
-
 /// `Ok` when the output carries all of the source. `Err` says why the source
 /// has to be kept.
 pub async fn verify(
@@ -329,21 +185,16 @@ pub async fn verify(
     let meter = Meter::new(check, sink, "Reading the new file");
     let output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
-    compare(&source, &output, check.compat, &check.accepted)?;
-    picture_kept(check, &source, &output, control).await?;
+    compare(&source, &output)?;
+    hdr_curve_kept(check.tonemapped, &source, &output)?;
     let tags = crate::tags::read(check.source).await?;
-    let wanted = tags.accepting(&check.accepted);
-    crate::tags::survive(&wanted, &crate::tags::read(check.output).await?)?;
-    if tags.mp4 && !check.accepted.contains(&Loss::Tags) {
-        crate::atoms::survive(check.source, check.output)?;
-    }
+    crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
     let animation = source
         .kind("video")
         .next()
         .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "mjpeg" | "webp"));
     same_picture_size(check.source, check.output, animation, control).await?;
     same_picture_changes(check, &source, control, sink).await?;
-    same_channel_changes(check, &source, &output, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;
     output_decodes(check, control, sink).await?;
     let converted = converted_text_subtitles(&source, &output);
@@ -351,25 +202,11 @@ pub async fn verify(
         return Ok(());
     }
     sink.check_progress("Checking the subtitles", 0.0);
-    if !check.accepted.contains(&Loss::SubtitleStyle) {
-        let codecs = source.subtitles();
-        let tracks: Vec<(usize, String)> = converted
-            .iter()
-            .map(|&(n, _)| (n, codecs[n].codec.clone()))
-            .collect();
-        let into_mp4 = output.format.contains("mp4");
-        if into_mp4 && crate::subtitles::styled(check.source, &tracks, control).await? {
-            return Err("MP4 cannot keep the styling and positioning of the subtitles".into());
-        }
-    }
     let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
     let had = crate::subtitles::extract(check.source, &from, control).await?;
     let has = crate::subtitles::extract(check.output, &to, control).await?;
-    let covered = check.accepted.contains(&Loss::SubtitleLines);
     for (had, has) in had.iter().zip(&has) {
-        // Accepting cut lines excuses the ones another line starts over.
-        let owed = covered.then(|| crate::subtitles::uncovered(had));
-        crate::subtitles::every_line_shown(owed.as_deref().unwrap_or(had), has)?;
+        crate::subtitles::every_line_shown(had, has)?;
     }
     Ok(())
 }
@@ -379,63 +216,20 @@ pub(crate) fn is_hdr_transfer(transfer: &str) -> bool {
     matches!(transfer, "smpte2084" | "arib-std-b67")
 }
 
-/// HDR, colour detail, transparency and 3D layout.
-async fn picture_kept(
-    check: &Check<'_>,
-    source: &Scan,
-    output: &Scan,
-    control: &dyn BatchControl,
-) -> Result<(), String> {
-    let pix_fmt = |scan: &Scan| {
-        let video = scan.kind("video").find(|s| !s.cover_art);
-        video.map_or_else(String::new, |s| s.pix_fmt.clone())
-    };
+/// `Err` when the output's HDR label is wrong: players read the picture by it.
+fn hdr_curve_kept(tonemapped: bool, source: &Scan, output: &Scan) -> Result<(), String> {
     let transfer = |scan: &Scan| {
-        let video = scan.kind("video").find(|s| !s.cover_art);
+        let video = scan.kind("video").next();
         video.map_or_else(String::new, |s| s.transfer.clone())
     };
-    let curve = transfer(source);
-    if is_hdr_transfer(&curve) && transfer(output) != curve && !check.accepted.contains(&Loss::Hdr)
-    {
+    let (had, has) = (transfer(source), transfer(output));
+    if tonemapped && is_hdr_transfer(&has) {
+        return Err("the output is still labelled HDR after tonemapping".into());
+    }
+    if !tonemapped && is_hdr_transfer(&had) && has != had {
         return Err("the output is not in HDR".into());
     }
-    let hdr_excused =
-        check.accepted.contains(&Loss::Hdr) || check.accepted.contains(&Loss::HdrStatic);
-    if is_hdr_transfer(&curve) && !hdr_excused {
-        let had = crate::hdr_static::read(check.source, control).await?;
-        if !had.is_empty() && !had.kept_in(&crate::hdr_static::read(check.output, control).await?) {
-            return Err("the output loses the HDR brightness limits".into());
-        }
-    }
-    let (had, has) = (pix_fmt(source), pix_fmt(output));
-    // A GIF, APNG or WebP animation is made into ordinary 4:2:0 video.
-    let animation = source
-        .kind("video")
-        .next()
-        .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
-    if crate::fidelity::colour_reduced(&had, &has)
-        && !animation
-        && !check.may_lose_colour
-        && !check.accepted.contains(&Loss::Colour)
-    {
-        let share = crate::fidelity::colour_share_lost(&had);
-        return Err(format!("the output loses {share} of the colour data"));
-    }
-    if !check.accepted.contains(&Loss::Transparency) {
-        crate::fidelity::transparency_lost(
-            check.source,
-            &had,
-            check.output,
-            &has,
-            check.low_priority,
-            control,
-        )
-        .await?;
-    }
-    if check.accepted.contains(&Loss::Layout) {
-        return Ok(());
-    }
-    crate::fidelity::layout_lost(check.source, check.output).await
+    Ok(())
 }
 
 fn could_not_run(e: std::io::Error) -> String {
@@ -508,17 +302,7 @@ struct Stream {
     kind: String,
     cover_art: bool,
     codec: String,
-    pix_fmt: String,
     transfer: String,
-    profile: String,
-    sample_rate: u64,
-    channels: u64,
-    lfe: bool,
-    /// Of an attached file.
-    mimetype: String,
-    /// The container's four-letter code, such as "tmcd".
-    tag: String,
-    timecode: Option<String>,
     declared: Option<f64>,
     /// Where the header says the track starts.
     start_time: Option<f64>,
@@ -536,17 +320,7 @@ struct Scan {
     /// Where the header says the file starts.
     start_time: f64,
     streams: Vec<Stream>,
-    chapters: usize,
-    timecode: Option<String>,
     error: Option<String>,
-}
-
-/// The timecode tag on a line of ffprobe's output, however it is capitalised.
-fn timecode(line: &str) -> Option<String> {
-    crate::probe::compact_fields(line).find_map(|(k, v)| {
-        k.eq_ignore_ascii_case("tag:timecode")
-            .then(|| v.to_string())
-    })
 }
 
 /// "8.5" or "00:00:08.500000000".
@@ -596,32 +370,15 @@ impl Scan {
                     .and_then(seconds)
                     .or_else(|| field("tag:DURATION").and_then(seconds));
                 let codec = field("codec_name").unwrap_or_default().to_string();
-                let pix_fmt = field("pix_fmt").unwrap_or_default().to_string();
-                let channels = index("channels").unwrap_or(0);
-                let layout = field("channel_layout").unwrap_or_default();
-                let lfe = crate::probe::has_lfe(layout, channels);
-                let tag = field("codec_tag_string").unwrap_or_default().to_string();
-                let timecode = timecode(line);
-                let mimetype = field("tag:mimetype").unwrap_or_default().to_string();
                 let stream = self.stream(i);
-                stream.channels = channels;
-                stream.lfe = lfe;
-                stream.tag = tag;
-                stream.timecode = timecode;
-                stream.mimetype = mimetype;
                 stream.codec = codec;
-                stream.pix_fmt = pix_fmt;
                 stream.transfer = field("color_transfer").unwrap_or_default().to_string();
-                stream.profile = field("profile").unwrap_or_default().to_string();
-                stream.sample_rate = index("sample_rate").unwrap_or(0);
                 stream.kind = kind;
                 stream.cover_art = cover_art;
                 stream.declared = declared;
                 stream.start_time = field("start_time").and_then(seconds);
             }
-            "chapter" => self.chapters += 1,
             "format" => {
-                self.timecode = timecode(line);
                 self.format = field("format_name").unwrap_or_default().to_string();
                 self.declared = field("duration").and_then(seconds);
                 self.start_time = field("start_time").and_then(seconds).unwrap_or(0.0);
@@ -766,9 +523,9 @@ async fn sizes(
     Ok(found)
 }
 
-/// A decoded picture: width, height, pixel aspect, bit depth and, for an
-/// interlaced one, its field order.
-type Picture = (u32, u32, (u32, u32), u32, crate::fidelity::Fields);
+/// A decoded picture: width, height, pixel aspect and, for an interlaced one,
+/// its field order.
+type Picture = (u32, u32, (u32, u32), crate::fidelity::Fields);
 
 /// A frame on a line of ffprobe's `-of compact` output. An aspect that is not
 /// given is square.
@@ -779,7 +536,6 @@ fn picture(line: &str) -> Option<Picture> {
         let (x, y) = a.split_once(':')?;
         Some((x.parse().ok()?, y.parse().ok()?)).filter(|&(x, y)| x > 0 && y > 0)
     });
-    let depth = crate::probe::bit_depth(field(line, "pix_fmt").unwrap_or_default());
     let order = (field(line, "interlaced_frame") == Some("1")).then(|| {
         if field(line, "top_field_first") == Some("1") {
             "tff"
@@ -787,12 +543,12 @@ fn picture(line: &str) -> Option<Picture> {
             "bff"
         }
     });
-    Some((width, height, aspect.unwrap_or((1, 1)), depth, order))
+    Some((width, height, aspect.unwrap_or((1, 1)), order))
 }
 
 /// Each field order among the interlaced pictures of `pictures`.
 fn orders(pictures: &[Picture]) -> Vec<&'static str> {
-    let mut found: Vec<&str> = pictures.iter().filter_map(|p| p.4).collect();
+    let mut found: Vec<&str> = pictures.iter().filter_map(|p| p.3).collect();
     found.sort_unstable();
     found.dedup();
     found
@@ -814,14 +570,12 @@ pub(crate) async fn field_orders(
         threads,
         low_priority,
         webp: None,
-        compat: false,
-        may_lose_colour: false,
+        tonemapped: false,
         may_lose_fields: false,
-        accepted: Losses::new(),
         duration_secs,
     };
     let read = async { pictures(&check, path, control, Meter::new(&check, sink, step)).await };
-    let (found, _) = once(path, "pictures".into(), control, read).await?;
+    let found = once(path, "pictures".into(), control, read).await?;
     Ok(orders(&found))
 }
 
@@ -832,42 +586,69 @@ async fn pictures(
     path: &Path,
     control: &dyn BatchControl,
     mut meter: Meter<'_>,
-) -> Result<(Vec<Picture>, usize), String> {
+) -> Result<Vec<Picture>, String> {
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "V:0"])
         .args(["-threads", &check.threads.to_string()])
         // ffprobe 4.4 has no `frame_side_data` section.
         .args([
             "-show_entries",
-            "frame=width,height,pix_fmt,sample_aspect_ratio,best_effort_timestamp_time,\
-             interlaced_frame,top_field_first:frame_side_data_list",
+            "frame=width,height,sample_aspect_ratio,best_effort_timestamp_time,\
+             interlaced_frame,top_field_first",
         ])
         .args(["-of", "compact"])
         .arg(path);
     below_normal(&mut cmd, check.low_priority);
     let mut found = Vec::new();
-    let mut captioned = 0;
     run(cmd, check.low_priority, control, |line| {
         meter.frame(line);
-        captioned += usize::from(line.contains("Closed Captions"));
         if let Some(picture) = picture(line).filter(|p| !found.contains(p)) {
             found.push(picture);
         }
     })
     .await?;
-    Ok((found, captioned))
+    Ok(found)
 }
 
-/// Each pixel aspect the bitstream of the picture states at a keyframe. ffprobe
-/// gives an MP4's or MKV's own aspect for every frame, so the track is read as
+/// How far two shapes may differ and still be one picture: sizes and pixel
+/// aspects are rounded.
+const SHAPE_TOLERANCE: f64 = 0.01;
+
+/// Width to height as shown.
+fn shape(width: u32, height: u32, (x, y): (u32, u32)) -> f64 {
+    f64::from(width) * f64::from(x) / (f64::from(height) * f64::from(y))
+}
+
+fn same_shape(a: f64, b: f64) -> bool {
+    (a - b).abs() <= a * SHAPE_TOLERANCE
+}
+
+/// Each shape among `all`, once.
+fn distinct(all: impl Iterator<Item = f64>) -> Vec<f64> {
+    let mut found: Vec<f64> = Vec::new();
+    for one in all {
+        if !found.iter().any(|&s| same_shape(s, one)) {
+            found.push(one);
+        }
+    }
+    found
+}
+
+/// Whether each shape of `of` is among those of `in_`.
+fn covers(of: &[f64], in_: &[f64]) -> bool {
+    of.iter().all(|&a| in_.iter().any(|&b| same_shape(a, b)))
+}
+
+/// Each shape the bitstream of the picture states at a keyframe. ffprobe gives
+/// an MP4's or MKV's own pixel aspect for every frame, so the track is read as
 /// a transport stream, which has none. HEVC does not show a change this way:
 /// its conversion restates the first aspect.
-async fn coded_aspects(
+async fn coded_shapes(
     check: &Check<'_>,
     path: &Path,
     control: &dyn BatchControl,
     mut meter: Meter<'_>,
-) -> Result<Vec<(u32, u32)>, String> {
+) -> Result<Vec<f64>, String> {
     let mut demux = crate::ffmpeg::ffmpeg_command();
     demux
         .args(["-v", "error", "-nostdin", "-i"])
@@ -896,9 +677,10 @@ async fn coded_aspects(
     let mut found = Vec::new();
     run_fed(cmd, stream, check.low_priority, control, |line| {
         meter.frame(line);
-        if let Some((_, _, aspect, _, _)) = picture(line) {
-            if !found.contains(&aspect) {
-                found.push(aspect);
+        if let Some((w, h, aspect, _)) = picture(line) {
+            let one = shape(w, h, aspect);
+            if !found.iter().any(|&s| same_shape(s, one)) {
+                found.push(one);
             }
         }
     })
@@ -909,74 +691,38 @@ async fn coded_aspects(
     Ok(found)
 }
 
-/// `Err` when the source's picture changes size or pixel aspect partway and the
-/// output's does not: ffmpeg fits the later pictures to the first and exits 0.
+/// `Err` when the source's picture changes shape partway and the output's does
+/// not: ffmpeg fits the later pictures to the first and exits 0. A new size in
+/// the same shape on screen is only resized.
 async fn same_picture_changes(
     check: &Check<'_>,
     source: &Scan,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
-    let accepted = |loss| check.accepted.contains(&loss);
-    let lost = |what: &str| {
-        Err(format!(
-            "the original changes {what} partway and the output does not"
-        ))
-    };
+    let lost = || Err("the original changes picture shape partway and the output does not".into());
+    let shapes = |all: &[Picture]| distinct(all.iter().map(|p| shape(p.0, p.1, p.2)));
     let meter = Meter::new(check, sink, "Checking the original's picture");
-    let (had, had_captions) = pictures(check, check.source, control, meter).await?;
-    let had_orders = orders(&had);
-    if had.len() > 1 || had_captions > 0 || !had_orders.is_empty() {
+    let had = pictures(check, check.source, control, meter).await?;
+    let (had_shapes, had_orders) = (shapes(&had), orders(&had));
+    if had_shapes.len() > 1 || !had_orders.is_empty() {
         let meter = Meter::new(check, sink, "Checking the new file's picture");
-        let (has, has_captions) = pictures(check, check.output, control, meter).await?;
-        if has_captions < had_captions && !accepted(Loss::Captions) {
-            return Err("the output loses the closed captions".into());
+        let has = pictures(check, check.output, control, meter).await?;
+        let has_orders = orders(&has);
+        if !check.may_lose_fields && had_orders.iter().any(|o| !has_orders.contains(o)) {
+            return Err("the output loses the interlacing or its field order".into());
         }
-        if !check.may_lose_fields {
-            let has_orders = orders(&has);
-            // Accepting one order for both still leaves it interlaced.
-            let lost = if accepted(Loss::FieldOrder) {
-                !had_orders.is_empty() && has_orders.is_empty()
-            } else {
-                had_orders.iter().any(|o| !has_orders.contains(o))
-            };
-            if lost {
-                return Err("the output loses the interlacing or its field order".into());
+        let has_shapes = shapes(&has);
+        let alike = |has: &[f64]| covers(&had_shapes, has) && covers(has, &had_shapes);
+        if had_shapes.len() > 1 && !alike(&has_shapes) {
+            // A quarter turn may have been made into pixels.
+            let turned = crate::probe::read_layout(check.source)
+                .await
+                .is_some_and(|layout| layout.orientation.swaps_axes());
+            let upright: Vec<f64> = has_shapes.iter().map(|s| s.recip()).collect();
+            if !(turned && alike(&upright)) {
+                return lost();
             }
-        }
-        if !accepted(Loss::PictureSize)
-            && had
-                .iter()
-                .any(|a| !has.iter().any(|b| (a.0, a.1) == (b.0, b.1)))
-        {
-            return lost("picture size");
-        }
-        // Sizes that may change are not compared with the aspect.
-        let sized = !accepted(Loss::PictureSize);
-        let shape = |p: &Picture| (sized.then_some((p.0, p.1)), p.2);
-        if !accepted(Loss::PictureShape)
-            && had
-                .iter()
-                .any(|a| !has.iter().any(|b| shape(a) == shape(b)))
-        {
-            return lost("pixel aspect");
-        }
-        let first_depth = had.first().map_or(8, |p| p.3);
-        // The header gives only the first depth, which a transcode keeps to.
-        let deepest = |pictures: &[Picture]| pictures.iter().map(|p| p.3).max().unwrap_or(0);
-        let (had, has) = (deepest(&had), deepest(&has));
-        // The encode is as deep as the first picture, up to 10 bits, and 8-bit
-        // in compatibility mode.
-        let written = if !check.compat && first_depth > 8 {
-            10
-        } else {
-            8
-        };
-        let excused = accepted(Loss::BitDepth) && has >= written;
-        if has < had && !excused {
-            return Err(format!(
-                "the output is {has}-bit and the original is {had}-bit partway"
-            ));
         }
     }
     // These containers state one aspect over whatever the bitstream says.
@@ -987,91 +733,15 @@ async fn same_picture_changes(
         .kind("video")
         .next()
         .is_some_and(|s| matches!(s.codec.as_str(), "h264" | "mpeg2video"));
-    if overrides && restates && !accepted(Loss::PictureShape) {
+    if overrides && restates {
         let meter = Meter::new(check, sink, "Checking the original's pixel shape");
-        let had = coded_aspects(check, check.source, control, meter).await?;
+        let had = coded_shapes(check, check.source, control, meter).await?;
         if had.len() > 1 {
             let meter = Meter::new(check, sink, "Checking the new file's pixel shape");
-            let has = coded_aspects(check, check.output, control, meter).await?;
-            if had.iter().any(|a| !has.contains(a)) {
-                return lost("pixel aspect");
+            let has = coded_shapes(check, check.output, control, meter).await?;
+            if !covers(&had, &has) {
+                return lost();
             }
-        }
-    }
-    Ok(())
-}
-
-/// The channels of each audio track's first frame, and the most of any, by
-/// stream index.
-type Channels = HashMap<u64, (u64, u64)>;
-
-/// The most channels each of `path`'s audio tracks decodes to, by stream index.
-async fn most_channels(
-    check: &Check<'_>,
-    path: &Path,
-    control: &dyn BatchControl,
-    mut meter: Meter<'_>,
-) -> Result<Channels, String> {
-    let mut cmd = crate::ffmpeg::ffprobe_command();
-    cmd.args(["-v", "error", "-select_streams", "a"])
-        .args([
-            "-show_entries",
-            "frame=stream_index,channels,best_effort_timestamp_time",
-        ])
-        .args(["-of", "compact"])
-        .arg(path);
-    below_normal(&mut cmd, check.low_priority);
-    let mut most = Channels::new();
-    run(cmd, check.low_priority, control, |line| {
-        meter.frame(line);
-        let number = |key| field(line, key).and_then(|v| v.parse::<u64>().ok());
-        if let (Some(index), Some(channels)) = (number("stream_index"), number("channels")) {
-            let seen = most.entry(index).or_insert((channels, 0));
-            seen.1 = channels.max(seen.1);
-        }
-    })
-    .await?;
-    Ok(most)
-}
-
-/// `Err` when a source track has more channels partway than its output track
-/// ever does. The header gives only the first layout, and a transcode mixes
-/// the rest down to it; a copy keeps them. Where fewer were accepted, a track
-/// is still owed what its encoder is set up with.
-async fn same_channel_changes(
-    check: &Check<'_>,
-    source: &Scan,
-    output: &Scan,
-    control: &dyn BatchControl,
-    sink: &dyn EventSink,
-) -> Result<(), String> {
-    if source.kind("audio").next().is_none() {
-        return Ok(());
-    }
-    let meter = Meter::new(check, sink, "Checking the original's sound");
-    let had = most_channels(check, check.source, control, meter).await?;
-    let accepted = check.accepted.contains(&Loss::Channels);
-    let owed = |a: &Stream, b: &Stream| {
-        let (first, most) = had.get(&a.index).copied().unwrap_or_default();
-        if accepted {
-            channels_owed(first, most.max(a.channels), &b.codec, a.lfe)
-        } else {
-            most
-        }
-    };
-    let tracks = || source.kind("audio").zip(output.kind("audio"));
-    if !tracks().any(|(a, b)| owed(a, b) > b.channels) {
-        return Ok(());
-    }
-    let meter = Meter::new(check, sink, "Checking the new file's channels");
-    let has = most_channels(check, check.output, control, meter).await?;
-    for (a, b) in tracks() {
-        let owed = owed(a, b);
-        let has = has.get(&b.index).map_or(0, |c| c.1);
-        if has < owed {
-            return Err(format!(
-                "the original changes audio channels partway and the output keeps {has} of {owed}"
-            ));
         }
     }
     Ok(())
@@ -1124,10 +794,6 @@ async fn same_sample_rates(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
-    let accepted = |loss| check.accepted.contains(&loss);
-    if accepted(Loss::SampleRate) || accepted(Loss::Resampled) {
-        return Ok(());
-    }
     let tracks = source.kind("audio").zip(output.kind("audio"));
     for (n, (a, b)) in tracks.enumerate() {
         if !(a.codec.starts_with("aac") && a.codec == b.codec) {
@@ -1249,42 +915,14 @@ pub(crate) async fn wrong_picture_size(
         .filter(|why| why.starts_with("the output's picture"))
 }
 
-fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Result<(), String> {
-    let given_up = |s: &&Stream| {
-        accepted.contains(&Loss::PictureSubtitles) && BITMAP_SUBTITLES.contains(&s.codec.as_str())
-    };
+/// `Err` when a track is missing or short.
+fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
     for kind in ["video", "audio", "subtitle"] {
-        let had = source.kind(kind).filter(|s| !given_up(s)).count();
+        let had = source.kind(kind).count();
         let has = output.kind(kind).count();
         if has < had {
             return Err(format!("the output has {has} of {had} {kind} tracks"));
         }
-    }
-    for (a, b) in source.kind("video").zip(output.kind("video")) {
-        let had = crate::probe::bit_depth(&a.pix_fmt);
-        let has = crate::probe::bit_depth(&b.pix_fmt);
-        let excused = accepted.contains(&Loss::BitDepth) && depth_excused(had, has, compat);
-        if has < had && !excused {
-            return Err(format!(
-                "the output is {has}-bit and the original is {had}-bit"
-            ));
-        }
-    }
-    // Attached files such as fonts, and cover images in any container.
-    let covers = |s: &Scan| s.streams.iter().filter(|s| s.cover_art).count();
-    let had = source.kind("attachment").count() + covers(source);
-    let has = output.kind("attachment").count() + covers(output);
-    // Attached files and the cover image are accepted each on its own.
-    let files = !accepted.contains(&Loss::Attachments);
-    let cover = !accepted.contains(&Loss::Cover);
-    let lost = match (files, cover) {
-        (true, true) => has < had,
-        (false, true) => covers(output) < covers(source),
-        (true, false) => output.kind("attachment").count() < had - covers(source),
-        (false, false) => false,
-    };
-    if lost {
-        return Err(format!("the output has {has} of {had} attached files"));
     }
     for kind in ["video", "audio"] {
         for (a, b) in source.kind(kind).zip(output.kind(kind)) {
@@ -1293,71 +931,6 @@ fn compare(source: &Scan, output: &Scan, compat: bool, accepted: &Losses) -> Res
                 output.length(b),
                 source.length(a),
             )?;
-        }
-    }
-    if !accepted.contains(&Loss::DataTracks) {
-        data_survives(source, output, accepted)?;
-    }
-    // Some encoders stop at 5.1. No setting asks for fewer channels.
-    for (a, b) in source.kind("audio").zip(output.kind("audio")) {
-        if b.channels < a.channels && !accepted.contains(&Loss::Channels) {
-            return Err(format!(
-                "the output has {} of {} audio channels",
-                b.channels, a.channels
-            ));
-        }
-        let fewer_samples = a.sample_rate > 48_000 && b.sample_rate < a.sample_rate;
-        if fewer_samples && !accepted.contains(&Loss::AudioRate) {
-            return Err(format!(
-                "the output's sound is {} Hz, not {} Hz",
-                b.sample_rate, a.sample_rate
-            ));
-        }
-        let objects = crate::losses::object_audio(&a.profile);
-        if objects && b.profile != a.profile && !accepted.contains(&Loss::ObjectAudio) {
-            return Err(format!("the output loses the {}", a.profile));
-        }
-    }
-    let ass_to_text = converted_text_subtitles(source, output)
-        .into_iter()
-        .any(|(n, _)| matches!(source.subtitles()[n].codec.as_str(), "ass" | "ssa"));
-    if ass_to_text && !accepted.contains(&Loss::SubtitleStyle) {
-        return Err("MP4 cannot keep the styling and positioning of the subtitles".into());
-    }
-    Ok(())
-}
-
-/// Data tracks that hold something, such as camera telemetry, are in the output
-/// too, or what they say is.
-fn data_survives(source: &Scan, output: &Scan, accepted: &Losses) -> Result<(), String> {
-    let data = |s: &Scan, tag: &str| {
-        s.kind("data")
-            .filter(|d| d.tag == tag && d.first.is_some())
-            .count()
-    };
-    for track in source.kind("data").filter(|d| d.first.is_some()) {
-        let survives = match track.tag.as_str() {
-            // Matroska keeps the timecode as a tag instead of a track.
-            "tmcd" if track.timecode.is_some() => output
-                .streams
-                .iter()
-                .map(|s| &s.timecode)
-                .chain([&output.timecode])
-                .any(|t| *t == track.timecode),
-            // The track MP4 keeps chapter names in.
-            "text" if source.chapters > 0 => {
-                output.chapters >= source.chapters || accepted.contains(&Loss::Chapters)
-            }
-            tag => data(output, tag) >= data(source, tag),
-        };
-        if !survives {
-            // MPEG-TS has numbers where MP4 has four letters.
-            let name = if track.tag.starts_with('[') {
-                &track.codec
-            } else {
-                &track.tag
-            };
-            return Err(format!("the output loses a data track ({name})"));
         }
     }
     Ok(())
@@ -1372,10 +945,9 @@ async fn scan(
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
-            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,pix_fmt,color_transfer,profile,sample_rate,codec_tag_string,channels,channel_layout,duration,start_time\
-             :stream_tags=DURATION,timecode,mimetype:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time,size\
-             :format_tags=timecode:chapter=id",
+            "format=format_name,duration,start_time:stream=index,codec_name,codec_type,color_transfer,duration,start_time\
+             :stream_tags=DURATION:stream_disposition=attached_pic\
+             :packet=stream_index,pts_time,dts_time,duration_time,size",
         )
         .arg(path);
     let mut scan = Scan::default();
@@ -1609,8 +1181,8 @@ mod tests {
                 "stream|index=1|codec_type=subtitle",
             ])
         };
-        assert!(compare(&source, &output(6.0), false, &Losses::new()).is_ok());
-        assert!(compare(&source, &output(4.0), false, &Losses::new()).is_err());
+        assert!(compare(&source, &output(6.0)).is_ok());
+        assert!(compare(&source, &output(4.0)).is_err());
     }
 
     #[test]
@@ -1673,15 +1245,9 @@ mod tests {
             "stream|index=0|codec_type=video",
             "stream|index=1|codec_type=video|disposition:attached_pic=1",
         ]);
-        assert!(compare(&source, &kept, false, &Losses::new()).is_ok());
-        // Without its cover the output has every video track, but not every file.
-        let lost = compare(
-            &source,
-            &scan(&["stream|index=0|codec_type=video"]),
-            false,
-            &Losses::new(),
-        );
-        assert_eq!(lost.unwrap_err(), "the output has 0 of 1 attached files");
+        assert!(compare(&source, &kept).is_ok());
+        let bare = scan(&["stream|index=0|codec_type=video"]);
+        assert!(compare(&source, &bare).is_ok());
     }
 
     #[test]
@@ -1693,73 +1259,68 @@ mod tests {
         );
     }
 
+    const PICTURE: [&str; 3] = [
+        "packet|stream_index=0|pts_time=0|duration_time=1|size=9",
+        "stream|index=0|codec_type=video",
+        "format|format_name=matroska",
+    ];
+
     #[test]
-    fn an_accepted_loss_excuses_nothing_else() {
-        let source = scan(&[
-            "stream|index=0|codec_type=video",
-            "stream|index=1|codec_type=audio",
-            "stream|index=2|codec_type=subtitle|codec_name=hdmv_pgs_subtitle",
+    fn a_missing_subtitle_track_of_pictures_keeps_the_original() {
+        let mut had = PICTURE.to_vec();
+        had.push("stream|index=1|codec_name=hdmv_pgs_subtitle|codec_type=subtitle");
+        let why = compare(&scan(&had), &scan(&PICTURE));
+        assert_eq!(why, Err("the output has 0 of 1 subtitle tracks".into()));
+    }
+
+    #[test]
+    fn covers_fonts_data_and_channels_may_be_left_behind() {
+        let mut had = PICTURE.to_vec();
+        had.extend([
+            "stream|index=1|codec_type=audio|channels=8|sample_rate=96000",
+            "stream|index=2|codec_type=attachment",
+            "stream|index=3|codec_type=data",
+            "packet|stream_index=3|pts_time=0|duration_time=1|size=9",
+            "packet|stream_index=1|pts_time=0|duration_time=1|size=9",
         ]);
-        let accepted = Losses::from([Loss::PictureSubtitles]);
-        let whole = scan(&[
-            "stream|index=0|codec_type=video",
-            "stream|index=1|codec_type=audio",
+        let mut has = PICTURE.to_vec();
+        has.extend([
+            "stream|index=1|codec_type=audio|channels=2|sample_rate=48000",
+            "packet|stream_index=1|pts_time=0|duration_time=1|size=9",
         ]);
-        assert!(compare(&source, &whole, false, &accepted).is_ok());
-        assert!(compare(&source, &whole, false, &Losses::new()).is_err());
-        let silent = scan(&["stream|index=0|codec_type=video"]);
-        assert!(compare(&source, &silent, false, &accepted).is_err());
+        assert_eq!(compare(&scan(&had), &scan(&has)), Ok(()));
     }
 
     #[test]
-    fn object_sound_that_goes_missing_keeps_the_original() {
-        let video = "stream|index=0|codec_name=hevc|codec_type=video";
-        let atmos = "stream|index=1|codec_name=truehd|codec_type=audio\
-                     |profile=Dolby TrueHD + Dolby Atmos|sample_rate=48000|channels=8";
-        let plain = "stream|index=1|codec_name=eac3|codec_type=audio\
-                     |profile=unknown|sample_rate=48000|channels=8";
-        let had = scan(&[video, atmos]);
-        assert!(compare(&had, &scan(&[video, atmos]), false, &Losses::new()).is_ok());
-        let lost = scan(&[video, plain]);
-        assert!(compare(&had, &lost, false, &Losses::new()).is_err());
-        let accepted = Losses::from([Loss::ObjectAudio]);
-        assert!(compare(&had, &lost, false, &accepted).is_ok());
+    fn a_picture_labelled_wrongly_for_hdr_keeps_the_original() {
+        let with = |curve: &str| {
+            let stream = format!("stream|index=0|codec_type=video|color_transfer={curve}");
+            scan(&[stream.as_str()])
+        };
+        let check = |tonemapped, had: &str, has: &str| {
+            hdr_curve_kept(tonemapped, &with(had), &with(has)).is_ok()
+        };
+        for hdr in ["smpte2084", "arib-std-b67"] {
+            assert!(check(false, hdr, hdr));
+            assert!(check(true, hdr, "bt709"));
+            assert!(check(true, hdr, "unknown"));
+            assert!(!check(false, hdr, "bt709"));
+            assert!(!check(false, hdr, "unknown"));
+            assert!(!check(true, hdr, hdr));
+        }
+        assert!(!check(false, "smpte2084", "arib-std-b67"));
+        assert!(check(false, "bt709", "unknown"));
     }
 
     #[test]
-    fn accepting_the_loss_of_attached_files_keeps_the_cover() {
-        let source = scan(&[
-            "stream|index=0|codec_type=video",
-            "stream|index=1|codec_type=attachment",
-            "stream|index=2|codec_type=video|disposition:attached_pic=1",
-        ]);
-        assert!(source.streams.iter().any(|s| s.cover_art));
-        let bare = scan(&["stream|index=0|codec_type=video"]);
-        let accepted = Losses::from([Loss::Attachments]);
-        assert!(compare(&source, &bare, false, &accepted).is_err());
-    }
-
-    #[test]
-    fn accepting_fewer_steps_excuses_only_the_depth_that_cannot_be_written() {
-        assert!(depth_excused(12, 10, false));
-        assert!(depth_excused(16, 10, false));
-        assert!(!depth_excused(12, 8, false));
-        assert!(!depth_excused(10, 8, false));
-        assert!(!depth_excused(8, 8, false));
-        assert!(depth_excused(10, 8, true));
-        assert!(!depth_excused(8, 8, true));
-    }
-
-    #[test]
-    fn accepting_fewer_speakers_excuses_only_what_the_encode_cannot_hold() {
-        // 7.1 into E-AC-3 keeps the bass channel.
-        assert_eq!(channels_owed(8, 8, "eac3", true), 6);
-        // Without one, 5.0 is all it holds.
-        assert_eq!(channels_owed(6, 6, "eac3", false), 5);
-        assert_eq!(channels_owed(6, 6, "eac3", true), 6);
-        // Two at the start and six later: the encode is set up for two.
-        assert_eq!(channels_owed(2, 6, "aac", true), 2);
-        // Nothing to lose.
-        assert_eq!(channels_owed(6, 6, "aac", false), 6);
+    fn the_same_shape_in_another_size_is_one_shape() {
+        let wide = shape(1920, 1080, (1, 1));
+        assert!(same_shape(wide, shape(1440, 1080, (4, 3))));
+        assert!(same_shape(wide, shape(854, 480, (1, 1))));
+        assert!(!same_shape(wide, shape(1440, 1080, (1, 1))));
+        assert!(!same_shape(
+            shape(720, 576, (16, 15)),
+            shape(720, 576, (64, 45))
+        ));
     }
 }

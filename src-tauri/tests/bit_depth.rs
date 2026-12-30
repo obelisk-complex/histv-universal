@@ -232,16 +232,8 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
         compatibility_mode: options.compat,
         preserve_av1: false,
         force_local: false,
-        full_colour: String::new(),
+        full_colour: "preserve".into(),
         interlaced: String::new(),
-        // Compatibility mode writes 8-bit once that is accepted.
-        data_loss: if options.compat || !options.preserve_hdr {
-            "convert"
-        } else {
-            "ask"
-        }
-        .into(),
-        listed_losses: None,
         video_encoder: "auto".into(),
         codec_family: "auto".into(),
         audio_encoder: "auto".into(),
@@ -333,7 +325,7 @@ async fn compatibility_mode_writes_eight_bit() {
 }
 
 #[tokio::test]
-async fn an_eight_bit_output_never_takes_a_ten_bit_original_away() {
+async fn an_eight_bit_output_does_not_keep_a_ten_bit_original() {
     if !common::require_ffmpeg() {
         return;
     }
@@ -345,14 +337,13 @@ async fn an_eight_bit_output_never_takes_a_ten_bit_original_away() {
             ..REPLACE
         };
         let got = convert(HEVC, options, &eight_bit).await;
-        assert!(got.source_untouched, "{}", got.log);
-        assert_eq!(got.status, QueueItemStatus::OriginalKept, "{}", got.log);
-        assert!(got.log.contains("8-bit"), "{}", got.log);
+        assert!(!got.source_untouched, "{}", got.log);
+        assert_eq!(got.status, QueueItemStatus::Done, "{}", got.log);
     }
 }
 
 #[tokio::test]
-async fn a_ten_bit_output_never_takes_a_deeper_original_away() {
+async fn a_ten_bit_output_does_not_keep_a_deeper_original() {
     if !common::require_ffmpeg() {
         return;
     }
@@ -364,16 +355,15 @@ async fn a_ten_bit_output_never_takes_a_deeper_original_away() {
         pix_fmt: "yuv420p16le",
         ..FFV1
     };
-    for (source, depth) in [(twelve, "12-bit"), (sixteen, "16-bit")] {
+    for source in [twelve, sixteen] {
         for delete_source in [false, true] {
             let options = Options {
                 delete_source,
                 ..REPLACE
             };
             let got = convert(source, options, &software()).await;
-            assert!(got.source_untouched, "{source:?}\n{}", got.log);
-            assert_eq!(got.status, QueueItemStatus::OriginalKept, "{}", got.log);
-            assert!(got.log.contains(depth), "{}", got.log);
+            assert!(!got.source_untouched, "{source:?}\n{}", got.log);
+            assert_eq!(got.status, QueueItemStatus::Done, "{}", got.log);
         }
     }
 }

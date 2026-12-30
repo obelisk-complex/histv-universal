@@ -82,15 +82,36 @@ impl Case {
         (out, log)
     }
 
-    /// Replace `src`: it must be left as it was, for the reason `why`.
+    /// Delete `src` after converting into a folder, then put it back.
+    fn deletes(&self, src: &Path, flags: &[&str]) -> String {
+        let original = std::fs::read(src).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let into = ["--output-mode", "folder", "-o", text(folder.path())];
+        let log = self.run(src, &[&into[..], &["--delete-source"], flags].concat());
+        assert!(!src.exists(), "{log}");
+        std::fs::write(src, original).unwrap();
+        log
+    }
+
+    /// An ordinary loss keeps `src` in neither mode that would remove it.
+    fn drops(&self, src: &Path, flags: &[&str], container: &str) -> (PathBuf, String) {
+        self.deletes(src, flags);
+        self.converts(src, flags, container)
+    }
+
+    /// Replace `src`, or delete it after converting: it must be left as it was,
+    /// for the reason `why`.
     fn keeps(&self, src: &Path, flags: &[&str], why: &str) {
         let original = std::fs::read(src).unwrap();
-        let log = self.replace(src, flags);
-        assert!(std::fs::read(src).unwrap() == original, "{log}");
-        // Named ahead of the encode, or by the check after it.
-        let ahead = log.contains("Some track names, languages or file details are gone")
-            || why.contains("transparency") && log.contains("See-through areas turn solid");
-        assert!(ahead || log.contains(why), "{why}: {log}");
+        let folder = tempfile::tempdir().unwrap();
+        let into = ["--output-mode", "folder", "-o", text(folder.path())];
+        for log in [
+            self.run(src, &[&into[..], &["--delete-source"], flags].concat()),
+            self.replace(src, flags),
+        ] {
+            assert!(std::fs::read(src).unwrap() == original, "{log}");
+            assert!(log.contains(why), "{why}: {log}");
+        }
     }
 }
 
@@ -154,7 +175,7 @@ fn captions_go_into_hevc_and_h264() {
         let Some(c) = case() else { return };
         let src = captioned(&c);
         if encoder == "libx265" && !x265_writes_captions(&c, &src) {
-            c.keeps(&src, &["-e", encoder], "closed captions");
+            c.drops(&src, &["-e", encoder], "mkv");
             continue;
         }
         let (out, log) = c.converts(&src, &["-e", encoder], "mkv");
@@ -163,23 +184,23 @@ fn captions_go_into_hevc_and_h264() {
 }
 
 #[test]
-fn captions_an_encoder_cannot_carry_keep_the_original() {
+fn captions_an_encoder_cannot_carry_do_not_keep_the_original() {
     if !common::has_encoder("libsvtav1") {
         return common::skipped("no libsvtav1");
     }
     let Some(c) = case() else { return };
     let src = captioned(&c);
-    c.keeps(&src, &["-e", "libsvtav1"], "closed captions");
+    c.drops(&src, &["-e", "libsvtav1"], "mkv");
 }
 
 #[test]
-fn transparency_keeps_the_original() {
+fn transparency_does_not_keep_the_original() {
     let shapes = "color=red:s=64x64:d=1:r=10,format=rgba,colorchannelmixer=aa=0.5";
     for (name, codec) in [("film.mov", "png"), ("film.mov", "qtrle")] {
         let Some(c) = case() else { return };
         let src = c.path(name);
         ffmpeg(&["-f", "lavfi", "-i", shapes, "-c:v", codec], &src);
-        c.keeps(&src, &["-e", "libx265"], "transparency");
+        c.drops(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
     }
     let Some(c) = case() else { return };
     let src = c.path("film.gif");
@@ -189,7 +210,7 @@ fn transparency_keeps_the_original() {
         "color=red:s=64x64:d=1:r=10,format=rgba,geq=r=255:g=0:b=0:a='if(lt(X,32),0,255)',\
          split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse",
     ], &src);
-    c.keeps(&src, &["-e", "libx265"], "transparency");
+    c.drops(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
 }
 
 /// An alpha channel that hides nothing is no loss.
@@ -205,7 +226,7 @@ fn an_opaque_alpha_channel_does_not_keep_the_original() {
 }
 
 #[test]
-fn a_transparent_animated_webp_keeps_the_original() {
+fn a_transparent_animated_webp_is_not_kept() {
     if !common::has_encoder("libwebp_anim") {
         return common::skipped("no libwebp_anim");
     }
@@ -217,7 +238,7 @@ fn a_transparent_animated_webp_keeps_the_original() {
         "testsrc2=s=64x64:d=1:r=10,format=rgba,colorchannelmixer=aa=0.5",
         "-c:v", "libwebp_anim",
     ], &src);
-    c.keeps(&src, &["-e", "libx265"], "transparency");
+    c.drops(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
 }
 
 fn has_stereo(video: &Path) -> bool {
@@ -250,7 +271,7 @@ fn stereo_3d_survives_mp4_and_matroska() {
 }
 
 #[tokio::test]
-async fn a_lost_3d_layout_is_caught() {
+async fn a_lost_3d_layout_does_not_keep_the_original() {
     let Some(c) = case() else { return };
     let (stereo, flat) = (c.path("stereo.mkv"), c.path("flat.mkv"));
     let picture = ["-f", "lavfi", "-i", "testsrc2=s=64x64:d=1", "-c:v", "mpeg4"];
@@ -259,14 +280,7 @@ async fn a_lost_3d_layout_is_caught() {
         &[&picture[..], &["-metadata:s:v:0", "stereo_mode=left_right"]].concat(),
         &stereo,
     );
-    assert_eq!(
-        histv_lib::fidelity::layout_lost(&stereo, &flat).await,
-        Err("the output loses the 3D layout".to_string())
-    );
-    assert_eq!(
-        histv_lib::fidelity::layout_lost(&stereo, &stereo).await,
-        Ok(())
-    );
+    assert_eq!(verified(&stereo, &flat).await, Ok(()));
 }
 
 #[test]
@@ -304,42 +318,15 @@ fn with_track(c: &Case, metadata: &[&str]) -> PathBuf {
 }
 
 #[test]
-fn a_flag_or_track_tag_mp4_cannot_hold_keeps_the_original() {
-    for (metadata, why) in [
-        (["-disposition:a:0", "original"], "original flag"),
-        (["-metadata:s:a:0", "MYTAG=mine"], "MYTAG tag"),
-        (["-metadata:s:v:0", "MYVTAG=mine"], "MYVTAG tag"),
+fn a_flag_or_track_tag_mp4_cannot_hold_does_not_keep_the_original() {
+    for metadata in [
+        ["-disposition:a:0", "original"],
+        ["-metadata:s:a:0", "MYTAG=mine"],
+        ["-metadata:s:v:0", "MYVTAG=mine"],
     ] {
         let Some(c) = case() else { return };
         let src = with_track(&c, &metadata);
-        c.keeps(&src, &["-e", "libx265", "--container", "mp4"], why);
-        let Some(c) = case() else { return };
-        let src = with_track(&c, &metadata);
-        c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
-    }
-}
-
-/// ffmpeg 4.4's MP4 muxer drops the commentary and hearing impaired marks.
-fn mp4_takes_commentary_marks(c: &Case, src: &Path) -> bool {
-    let trial = c.path("trial.mp4");
-    ffmpeg(&["-i", text(src), "-map", "0", "-c", "copy"], &trial);
-    #[rustfmt::skip]
-    let marks = run("ffprobe", &[
-        "-v", "error", "-select_streams", "a:0", "-show_entries",
-        "stream_disposition=comment,hearing_impaired", "-of", "csv=p=0", text(&trial),
-    ]);
-    marks.trim() == "1,1"
-}
-
-#[test]
-fn a_commentary_flag_goes_into_mp4() {
-    let Some(c) = case() else { return };
-    let src = with_track(&c, &["-disposition:a:0", "comment+hearing_impaired"]);
-    let flags = ["-e", "libx265", "--container", "mp4"];
-    if mp4_takes_commentary_marks(&c, &src) {
-        c.converts(&src, &flags, "mp4");
-    } else {
-        c.keeps(&src, &flags, "track names");
+        c.drops(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
     }
 }
 
@@ -370,7 +357,7 @@ fn full_colour_source(c: &Case) -> PathBuf {
 /// A graphics card encoder is not used where it would drop colour, so none is
 /// needed for this.
 #[test]
-fn full_colour_is_kept_on_the_processor_by_default() {
+fn full_colour_is_kept_on_the_processor_when_asked() {
     for (encoder, codec) in [
         ("libx265", "hevc"),
         ("hevc_nvenc", "hevc"),
@@ -378,7 +365,8 @@ fn full_colour_is_kept_on_the_processor_by_default() {
     ] {
         let Some(c) = case() else { return };
         let src = full_colour_source(&c);
-        let (out, log) = c.converts(&src, &["-e", encoder, "-c", codec], "mkv");
+        let flags = ["-e", encoder, "-c", codec, "--full-colour", "preserve"];
+        let (out, log) = c.converts(&src, &flags, "mkv");
         assert_eq!(probed(&out, "pix_fmt"), "yuv444p", "{log}");
         assert_eq!(probed(&out, "codec_name"), codec, "{log}");
         assert_eq!(log.contains("on the CPU"), encoder != "libx265", "{log}");
@@ -386,13 +374,13 @@ fn full_colour_is_kept_on_the_processor_by_default() {
 }
 
 #[test]
-fn full_colour_av1_cannot_keep_leaves_the_original() {
+fn full_colour_av1_cannot_keep_does_not_keep_the_original() {
     if !common::has_encoder("libsvtav1") {
         return common::skipped("no libsvtav1");
     }
     let Some(c) = case() else { return };
     let src = full_colour_source(&c);
-    c.keeps(&src, &["-e", "libsvtav1"], "colour data");
+    c.drops(&src, &["-e", "libsvtav1"], "mkv");
 }
 
 fn interlaced_source(c: &Case) -> PathBuf {
@@ -510,11 +498,7 @@ fn field_colour(video: &Path) -> Vec<f64> {
 fn interlaced_colour_stays_in_its_field() {
     // Compatibility mode writes 4:2:0; otherwise 4:2:2 stays 4:2:2.
     for (flags, ext, kept) in [
-        (
-            &["--compat", "--data-loss", "convert"][..],
-            "mp4",
-            "yuv420p",
-        ),
+        (&["--compat"][..], "mp4", "yuv420p"),
         (
             &["-e", "libx264", "--container", "mkv"][..],
             "mkv",
@@ -600,9 +584,6 @@ fn interlaced_hdr_is_tonemapped_one_field_at_a_time() {
         "-c",
         "h264",
         "--no-hdr",
-        // Replacing an HDR original with standard range is a choice.
-        "--data-loss",
-        "convert",
         "--container",
         "mkv",
         "-b",
@@ -772,17 +753,16 @@ fn rich_source(c: &Case, size: &str) -> PathBuf {
 }
 
 #[test]
-fn colour_an_encode_cannot_keep_leaves_a_422_original() {
-    let why = "Coloured text and sharp coloured edges";
+fn colour_an_encode_cannot_keep_does_not_keep_a_422_original() {
     let Some(c) = case() else { return };
     let src = rich_source(&c, "320x240");
-    c.keeps(&src, &["--compat"], why);
+    c.drops(&src, &["--compat"], "mp4");
     if !common::has_encoder("libsvtav1") {
         return common::skipped("no libsvtav1");
     }
     let Some(c) = case() else { return };
     let src = rich_source(&c, "320x240");
-    c.keeps(&src, &["-e", "libsvtav1"], why);
+    c.drops(&src, &["-e", "libsvtav1"], "mkv");
 }
 
 /// 4:2:2 needs an even width only.
@@ -807,15 +787,7 @@ fn tonemapped_422_stays_422() {
         "format=yuv422p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
         "-c:v", "ffv1",
     ], &src);
-    let flags = [
-        "-e",
-        "libx265",
-        "--no-hdr",
-        "--data-loss",
-        "convert",
-        "--container",
-        "mkv",
-    ];
+    let flags = ["-e", "libx265", "--no-hdr", "--container", "mkv"];
     let (out, log) = c.converts(&src, &flags, "mkv");
     assert!(log.contains("tonemap"), "{log}");
     assert_eq!(probed(&out, "pix_fmt"), "yuv422p10le", "{log}");
@@ -870,21 +842,14 @@ fn interlacing_that_begins_late_is_kept() {
     }
 }
 
-/// One order is written throughout, so changing it is the user's choice.
+/// One order is written throughout.
 #[test]
-fn a_field_order_that_changes_keeps_the_original_unless_accepted() {
+fn a_field_order_that_changes_keeps_the_original() {
     let flags = ["-e", "libx264", "--container", "mkv"];
     let Some(c) = case() else { return };
     let src = joined_source(&c, &["tff", "bff"]);
     assert_eq!(field_counts(&src), (100, 100));
-    c.keeps(&src, &flags, "field order changes");
-
-    let Some(c) = case() else { return };
-    let src = joined_source(&c, &["tff", "bff"]);
-    let accepted = [&flags[..], &["--data-loss", "convert"]].concat();
-    let (out, log) = c.converts(&src, &accepted, "mkv");
-    let (tff, bff) = field_counts(&out);
-    assert_eq!(tff + bff, 200, "{log}");
+    c.keeps(&src, &flags, "field order");
 }
 
 #[test]
@@ -934,10 +899,8 @@ async fn verified(source: &Path, output: &Path) -> Result<(), String> {
         output,
         threads: 0,
         low_priority: false,
-        compat: false,
-        may_lose_colour: false,
+        tonemapped: false,
         may_lose_fields: false,
-        accepted: Default::default(),
         duration_secs: 0.0,
         webp: None,
     };
@@ -1004,10 +967,8 @@ fn subtitled(c: &Case, lines: &str) -> PathBuf {
     src
 }
 
-const STYLED: &str = "fonts, colours and positions";
-
 #[test]
-fn positioned_or_coloured_subtitles_keep_the_original_from_mp4() {
+fn positioned_or_coloured_subtitles_do_not_keep_the_original() {
     for lines in [
         "{\\an8}Top",
         "{\\pos(10,20)}Placed",
@@ -1016,13 +977,9 @@ fn positioned_or_coloured_subtitles_keep_the_original_from_mp4() {
         "<font color=\"#ff0000\">Red</font>",
         "<font face=\"Courier\">Typed</font>",
     ] {
-        let flags = ["-e", "libx265", "--container", "mp4"];
         let Some(c) = case() else { return };
         let src = subtitled(&c, lines);
-        c.keeps(&src, &flags, STYLED);
-        let Some(c) = case() else { return };
-        let src = subtitled(&c, lines);
-        c.converts(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
+        c.drops(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
     }
 }
 
@@ -1040,23 +997,9 @@ fn plain_and_italic_subtitles_go_into_mp4() {
     }
 }
 
-/// The check after the encode, on its own.
-#[tokio::test]
-async fn an_output_without_the_positions_is_refused() {
-    let Some(c) = case() else { return };
-    let src = subtitled(&c, "{\\an8}Top");
-    let out = c.path("out.mp4");
-    ffmpeg(
-        &["-i", text(&src), "-c:v", "copy", "-c:s", "mov_text"],
-        &out,
-    );
-    let why = verified(&src, &out).await.unwrap_err();
-    assert!(why.contains("positioning"), "{why}");
-}
-
 /// A WebVTT cue's settings and classes say where and how it shows.
 #[test]
-fn positioned_or_coloured_webvtt_keeps_the_original_from_mp4() {
+fn positioned_or_coloured_webvtt_does_not_keep_the_original() {
     for (cue, settings) in [("Top", " line:0"), ("<c.yellow>Yellow</c>", "")] {
         let Some(c) = case() else { return };
         let vtt = c.path("lines.vtt");
@@ -1083,6 +1026,6 @@ fn positioned_or_coloured_webvtt_keeps_the_original_from_mp4() {
             common::skipped("this ffmpeg does not write WebVTT into Matroska");
             continue;
         }
-        c.keeps(&src, &["-e", "libx265", "--container", "mp4"], STYLED);
+        c.drops(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
     }
 }

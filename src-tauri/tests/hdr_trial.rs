@@ -1,5 +1,5 @@
-//! The trial encode that asks whether the HDR brightness limits survive, and
-//! whether a file is judged copied or encoded, with a stub ffmpeg and ffprobe.
+//! The HDR brightness limits an encoder is given, and whether a file is copied
+//! or encoded, with a stub ffmpeg and ffprobe.
 
 #![cfg(all(unix, feature = "cli"))]
 
@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 
 use histv_lib::encoder::{run_encode_loop, BatchSettings, EncoderInfo};
 use histv_lib::events::{BatchControl, EventSink};
-use histv_lib::losses::Loss;
 use histv_lib::probe::ProbeResult;
 use histv_lib::queue::{QueueItem, QueueItemStatus};
 use histv_lib::staging::WaveItem;
@@ -36,8 +35,6 @@ for a in "$@"; do [ "$prev" = "-i" ] && in="$a"; prev="$a"; last="$a"; done
 name=$(basename "$in"); name=${{name%%.*}}
 echo "$*" >> "{root}/$name.args"
 case "$name:$last" in
-  hang*:*histv-hdr-trial*) exec sleep 60 ;;
-  *:*histv-hdr-trial*) exit 1 ;;
 esac
 # Only an output file: a question such as `-h encoder=libsvtav1` writes nothing.
 case "$last" in *.mkv|*.mp4) echo encoded > "$last" ;; esac
@@ -190,8 +187,6 @@ fn job(
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "keep".into(),
-        listed_losses: None,
         video_encoder: "auto".into(),
         codec_family: "auto".into(),
         audio_encoder: "auto".into(),
@@ -207,87 +202,43 @@ fn job(
     (item, settings, encoders)
 }
 
-/// The commands the stub ffmpeg ran on `name`: trials, then the rest.
-fn commands(name: &str) -> (Vec<String>, Vec<String>) {
+/// The commands the stub ffmpeg ran on `name`.
+fn commands(name: &str) -> Vec<String> {
     let all = std::fs::read_to_string(root().join(format!("{name}.args"))).unwrap_or_default();
-    all.lines()
-        .map(String::from)
-        .partition(|line| line.contains("histv-hdr-trial"))
-}
-
-fn predict(
-    item: &QueueItem,
-    settings: &BatchSettings,
-    encoders: &[EncoderInfo],
-    control: &Control,
-) -> histv_lib::losses::Losses {
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(histv_lib::losses::predict(
-            item, settings, encoders, "Reading", control, &Sink,
-        ))
+    all.lines().map(String::from).collect()
 }
 
 #[test]
-fn an_encoder_that_takes_the_values_is_given_them_when_the_trial_fails() {
+fn an_encoder_that_takes_the_brightness_limits_is_given_them() {
     let dir = tempfile::tempdir().unwrap();
-    let (item, settings, encoders) = job(dir.path(), "fail-encode", "hevc", 40.0, "libx265");
+    let (item, settings, encoders) = job(dir.path(), "plain", "hevc", 40.0, "libx265");
+    let (command, _) = encode(item, &settings, &encoders);
+    let command = command.expect("nothing was written");
+    assert!(command.contains("max-cll=1000,400"), "{command}");
+}
+
+#[test]
+fn a_cancel_stops_the_read_of_the_brightness_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (item, settings, encoders) = job(dir.path(), "slowread", "hevc", 40.0, "libx265");
+    let control = Control {
+        started: Instant::now(),
+        after: Duration::from_secs(1),
+    };
     let mut queue = vec![item];
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(run_encode_loop(
             &Sink,
-            &Control::never(),
+            &control,
             &mut queue,
             &settings,
             &encoders,
             Some(vec![WaveItem::Local { queue_index: 0 }]),
             None,
         ));
-    let (trials, encodes) = commands("fail-encode");
-    let encode = encodes
-        .iter()
-        .find(|c| c.contains("-c:v libx265"))
-        .unwrap_or_else(|| panic!("no encode in {encodes:#?}"));
-    assert!(encode.contains("max-cll=1000,400"), "{encode}");
-    let trial = trials.first().expect("no trial");
-    assert!(trial.contains("-threads 2"), "{trial}");
-}
-
-#[test]
-fn a_failed_trial_is_tried_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let (item, settings, encoders) = job(dir.path(), "fail-again", "hevc", 40.0, "libx265");
-    let first = predict(&item, &settings, &encoders, &Control::never());
-    assert!(first.contains(&Loss::HdrStatic), "{first:?}");
-    let tried = commands("fail-again").0.len();
-    predict(&item, &settings, &encoders, &Control::never());
-    assert_eq!(commands("fail-again").0.len(), tried * 2);
-}
-
-#[test]
-fn a_cancel_stops_the_trial_and_the_read() {
-    for name in ["hang-trial", "slowread"] {
-        let dir = tempfile::tempdir().unwrap();
-        let (item, settings, encoders) = job(dir.path(), name, "hevc", 40.0, "libx265");
-        let control = Control {
-            started: Instant::now(),
-            after: Duration::from_secs(1),
-        };
-        predict(&item, &settings, &encoders, &control);
-        let took = control.started.elapsed();
-        assert!(took < Duration::from_secs(10), "{name}: {took:?}");
-    }
-}
-
-/// H.264 a little over the target is copied, so nothing of it is lost.
-#[test]
-fn a_copied_file_loses_no_brightness_limits() {
-    let dir = tempfile::tempdir().unwrap();
-    let (item, settings, encoders) = job(dir.path(), "fail-copy", "h264", 4.5, "h264_nvenc");
-    let found = predict(&item, &settings, &encoders, &Control::never());
-    assert!(!found.contains(&Loss::HdrStatic), "{found:?}");
-    assert!(commands("fail-copy").0.is_empty());
+    let took = control.started.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// Runs the batch on one file: the command that wrote it, if one ran, and the
@@ -311,16 +262,15 @@ fn encode(
             None,
         ));
     let written = commands(&name)
-        .1
         .into_iter()
         .find(|c| c.contains("-map 0:v:0"));
     (written, queue[0].status.clone())
 }
 
-/// Just above the target a file already in its codec is copied, and loses
-/// nothing that only an encode drops. Well above it, it is encoded.
+/// Just above the target a file already in its codec is copied. Well above it,
+/// it is encoded.
 #[test]
-fn the_prediction_and_the_encode_agree_on_what_is_copied() {
+fn a_file_just_above_the_target_is_copied() {
     let cases = [("h264", "libx264"), ("av1", "libsvtav1")];
     for (codec, encoder) in cases {
         for (mbps, copied) in [(3.0, true), (4.5, true), (7.0, false)] {
@@ -330,10 +280,6 @@ fn the_prediction_and_the_encode_agree_on_what_is_copied() {
             // AV1 stays AV1 only when asked to.
             settings.preserve_av1 = true;
             item.probe.has_hdr10plus = true;
-            let found = predict(&item, &settings, &encoders, &Control::never());
-            for loss in [Loss::Hdr10Plus, Loss::HdrStatic] {
-                assert_eq!(found.contains(&loss), !copied, "{codec} {mbps}: {found:?}");
-            }
             let (command, _) = encode(item, &settings, &encoders);
             let command = command.expect("nothing was written");
             assert_eq!(command.contains("-c:v copy"), copied, "{command}");
@@ -343,11 +289,9 @@ fn the_prediction_and_the_encode_agree_on_what_is_copied() {
 
 /// AV1 that is not to stay AV1 is encoded just above the target too.
 #[test]
-fn av1_on_its_way_to_hevc_is_judged_encoded() {
+fn av1_on_its_way_to_hevc_is_encoded() {
     let dir = tempfile::tempdir().unwrap();
     let (item, settings, encoders) = job(dir.path(), "fail-tohevc", "av1", 4.5, "libx265");
-    let found = predict(&item, &settings, &encoders, &Control::never());
-    assert!(found.contains(&Loss::HdrStatic), "{found:?}");
     let (command, _) = encode(item, &settings, &encoders);
     let command = command.expect("nothing was written");
     assert!(command.contains("-c:v libx265"), "{command}");

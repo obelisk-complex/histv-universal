@@ -108,7 +108,7 @@ fn ffmpeg(args: &[&str], dir: &Path) {
 }
 
 #[test]
-fn hdr10plus_starting_at_picture_10_is_found_and_the_source_kept() {
+fn hdr10plus_starting_at_picture_10_is_found_and_does_not_keep_the_source() {
     if !common::require_ffmpeg() {
         return;
     }
@@ -175,10 +175,10 @@ fn hdr10plus_starting_at_picture_10_is_found_and_the_source_kept() {
     // The probe's flag is cleared: the encode's own read has to find it.
     queue[0].probe.has_hdr10plus = false;
     let (done, failed) = replace(&rt, &mut queue, "mp4");
-    assert_eq!((done, failed), (0, 1));
+    assert_eq!((done, failed), (1, 0));
     assert!(
-        std::fs::read(&source).unwrap() == before,
-        "source changed or removed"
+        std::fs::read(&source).ok() != Some(before),
+        "source not replaced"
     );
 }
 
@@ -205,8 +205,6 @@ fn replace(rt: &tokio::runtime::Runtime, queue: &mut [QueueItem], container: &st
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: "libx265".into(),
         codec_family: "hevc".into(),
         audio_encoder: "auto".into(),

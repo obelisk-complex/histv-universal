@@ -45,8 +45,6 @@ fn base_settings() -> BatchSettings {
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: "auto".to_string(),
         codec_family: "auto".to_string(),
         audio_encoder: "auto".to_string(),

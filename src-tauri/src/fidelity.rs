@@ -3,9 +3,7 @@
 
 use std::path::Path;
 
-use crate::encoder::BatchSettings;
 use crate::events::{BatchControl, EventSink};
-use crate::queue::QueueItem;
 
 /// Whether every pixel has its own colour: 4:4:4, RGB and palette formats.
 pub fn full_colour(pix_fmt: &str) -> bool {
@@ -97,15 +95,6 @@ pub fn codec_of(resolved: &crate::encoder::ResolvedFileSettings) -> &'static str
     }
 }
 
-/// Whether the pixel format has room for transparency.
-fn has_alpha_plane(pix_fmt: &str) -> bool {
-    [
-        "rgba", "bgra", "argb", "abgr", "yuva", "ya8", "ya16", "pal8", "gbrap", "vuya", "ayuv",
-    ]
-    .iter()
-    .any(|p| pix_fmt.starts_with(p))
-}
-
 /// ffprobe reads only the headers and the first pictures for these; one that
 /// takes longer is stuck.
 pub(crate) const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -193,97 +182,6 @@ pub(crate) async fn fields_throughout(
     })
 }
 
-/// Whether any pixel of the video lets something behind it show.
-async fn see_through(
-    path: &Path,
-    pix_fmt: &str,
-    low_priority: bool,
-    control: &dyn BatchControl,
-) -> Result<bool, String> {
-    // alphaextract cannot read a palette.
-    let palette = if pix_fmt == "pal8" {
-        "format=rgba,"
-    } else {
-        ""
-    };
-    let mut cmd = crate::ffmpeg::ffmpeg_command();
-    cmd.args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args(["-map", "0:V:0", "-vf"])
-        .arg(format!(
-            "{palette}alphaextract,format=gray,signalstats,\
-             metadata=mode=print:key=lavfi.signalstats.YMIN:file=-"
-        ))
-        .args(["-f", "null", "-"]);
-    let mut found = false;
-    crate::completeness::run(cmd, low_priority, control, |line| {
-        let lowest = line.strip_prefix("lavfi.signalstats.YMIN=");
-        found |= lowest.is_some_and(|v| v.trim() != "255");
-    })
-    .await?;
-    Ok(found)
-}
-
-/// Whether the source is transparent somewhere. False when it cannot be read.
-pub(crate) async fn transparency_source(
-    source: &Path,
-    pix_fmt: &str,
-    control: &dyn BatchControl,
-) -> bool {
-    let webm = probe(source, &["-show_entries", "stream_tags=alpha_mode"]).await;
-    webm.is_ok_and(|p| p.contains("alpha_mode=1"))
-        || (has_alpha_plane(pix_fmt)
-            && matches!(see_through(source, pix_fmt, true, control).await, Ok(true)))
-}
-
-/// Why the output may not stand for a source with transparency.
-pub async fn transparency_lost(
-    source: &Path,
-    source_pix_fmt: &str,
-    output: &Path,
-    output_pix_fmt: &str,
-    low_priority: bool,
-    control: &dyn BatchControl,
-) -> Result<(), String> {
-    let lost = || Err("the output loses the transparency".to_string());
-    // ffmpeg's VP8 and VP9 decoders pass over a WebM alpha channel.
-    let webm_alpha = probe(source, &["-show_entries", "stream_tags=alpha_mode"])
-        .await?
-        .contains("alpha_mode=1");
-    if webm_alpha {
-        return lost();
-    }
-    if !has_alpha_plane(source_pix_fmt)
-        || !see_through(source, source_pix_fmt, low_priority, control).await?
-    {
-        return Ok(());
-    }
-    if has_alpha_plane(output_pix_fmt)
-        && see_through(output, output_pix_fmt, low_priority, control).await?
-    {
-        return Ok(());
-    }
-    lost()
-}
-
-/// Why the output may not stand for a 3D or spherical source.
-pub async fn layout_lost(source: &Path, output: &Path) -> Result<(), String> {
-    // ffprobe 4.4 has no `stream_side_data` section.
-    let had = probe(source, &["-show_entries", "stream_side_data_list"]).await?;
-    let mut has = None;
-    for (kind, name) in [("Stereo 3D", "3D"), ("Spherical Mapping", "spherical")] {
-        if had.contains(kind) {
-            if has.is_none() {
-                has = Some(probe(output, &["-show_entries", "stream_side_data_list"]).await?);
-            }
-            if !has.as_deref().unwrap_or_default().contains(kind) {
-                return Err(format!("the output loses the {name} layout"));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Arguments that stop the encoder or container dropping what the source has.
 /// `args` ends with the output path.
 pub fn keep_args(args: &mut Vec<String>, fields: Fields) {
@@ -363,129 +261,6 @@ fn keep_fields_apart(args: &mut Vec<String>, order: &str) {
     }
 }
 
-/// What a batch has to ask about before it starts.
-#[derive(Debug, Default, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Questions {
-    /// Full colour files a graphics card encoder would reduce.
-    pub colour_files: usize,
-    /// Interlaced files headed for HEVC or AV1.
-    pub interlaced_files: usize,
-    /// "HEVC", "AV1" or "HEVC or AV1".
-    pub interlaced_codec: String,
-    /// Files whose original is at stake and would lose something.
-    pub losses: Vec<FileLosses>,
-    /// Losses are looked for once the other answers are in.
-    pub losses_pending: bool,
-    /// The reading was stopped, so nothing here is whole.
-    pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct FileLosses {
-    pub name: String,
-    pub path: String,
-    pub losses: Vec<&'static str>,
-}
-
-pub async fn questions(
-    queue: &[QueueItem],
-    settings: &BatchSettings,
-    encoders: &[crate::encoder::EncoderInfo],
-    control: &dyn BatchControl,
-    sink: &dyn EventSink,
-) -> Questions {
-    let mut found = Questions::default();
-    let mut codecs = std::collections::BTreeSet::new();
-    for item in queue {
-        let probe = &item.probe;
-        if !matches!(item.status, crate::queue::QueueItemStatus::Pending)
-            || settings.compatibility_mode
-            || probe.dovi_profile.is_some()
-            || matches!(probe.video_codec.as_str(), "gif" | "apng" | "webp")
-        {
-            continue;
-        }
-        let path = Path::new(&item.full_path);
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        let resolved =
-            crate::encoder::resolve_file_settings(&probe.video_codec, &ext, settings, encoders);
-        let family = &resolved.source_family;
-        if crate::encoder::copies_video(&item.full_path, probe, family, settings) {
-            continue;
-        }
-        let codec = codec_of(&resolved);
-        if codec != "H.264" {
-            // Where the original stays, the opening frames are enough to ask on.
-            let interlaced =
-                if settings.interlaced == "ask" && crate::losses::originals_at_stake(settings) {
-                    let step = format!("Reading {}", item.file_name);
-                    fields_throughout(
-                        path,
-                        settings.threads,
-                        settings.low_priority,
-                        probe.duration_secs,
-                        &step,
-                        control,
-                        sink,
-                    )
-                    .await
-                } else {
-                    fields(path).await
-                };
-            if matches!(interlaced, Ok(Some(_))) {
-                found.interlaced_files += 1;
-                codecs.insert(codec);
-            }
-        }
-        // No AV1 processor encoder here keeps full colour, so there is no choice.
-        if more_colour_than_420(&probe.pix_fmt)
-            && !resolved.encoder_name.starts_with("lib")
-            && codec != "AV1"
-        {
-            found.colour_files += 1;
-        }
-    }
-    found.interlaced_codec = codecs.into_iter().collect::<Vec<&str>>().join(" or ");
-    // An answer to these changes the encoder, and with it what is lost.
-    found.losses_pending = found.colour_files > 0 && settings.full_colour == "ask"
-        || found.interlaced_files > 0 && settings.interlaced == "ask";
-    // Only an unanswered question about losses is worth reading the files for.
-    if settings.data_loss == "ask"
-        && !found.losses_pending
-        && crate::losses::originals_at_stake(settings)
-    {
-        let pending: Vec<&QueueItem> = queue
-            .iter()
-            .filter(|i| matches!(i.status, crate::queue::QueueItemStatus::Pending))
-            .collect();
-        for (n, item) in pending.iter().enumerate() {
-            if control.should_cancel_all() {
-                break;
-            }
-            let step = format!(
-                "Reading {} ({} of {})",
-                item.file_name,
-                n + 1,
-                pending.len()
-            );
-            let lost = crate::losses::predict(item, settings, encoders, &step, control, sink).await;
-            if !lost.is_empty() {
-                found.losses.push(FileLosses {
-                    name: item.file_name.clone(),
-                    path: item.full_path.clone(),
-                    losses: lost.iter().map(|l| l.name()).collect(),
-                });
-            }
-        }
-    }
-    found.cancelled = control.should_cancel_all();
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,7 +316,6 @@ mod tests {
     async fn a_failed_probe_is_an_error_and_not_an_answer() {
         let missing = Path::new("/nonexistent/film.mkv");
         assert!(format!("{:?}", fields(missing).await).starts_with("Err"));
-        assert!(layout_lost(missing, missing).await.is_err());
     }
 
     #[tokio::test]
@@ -564,16 +338,5 @@ mod tests {
         assert!(wrong.await.unwrap().contains("384x256"));
         let same = crate::completeness::wrong_picture_size(&source, &source, false, &control);
         assert_eq!(same.await, None);
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_batch_stops_the_transparency_decode() {
-        let control = crate::test_helpers::CancellableBatchControl::default();
-        control
-            .cancel_all
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let endless = Path::new("/dev/zero");
-        let result = see_through(endless, "yuva420p", false, &control).await;
-        assert_eq!(result, Err("the check was cancelled".into()));
     }
 }

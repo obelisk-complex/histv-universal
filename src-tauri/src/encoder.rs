@@ -1101,8 +1101,7 @@ pub(crate) fn repair_bitrate(path: &str, probe: &mut crate::probe::ProbeResult) 
     Some(stale)
 }
 
-/// What the encode does with the video of a file written as `family`. The
-/// prediction of losses asks here too, so that they cannot disagree.
+/// What the encode does with the video of a file written as `family`.
 pub(crate) fn encode_decision(
     path: &str,
     probe: &crate::probe::ProbeResult,
@@ -1274,17 +1273,6 @@ pub fn preflight_scan(queue: &[QueueItem]) -> Vec<PreflightWarning> {
             }
             // Profile 5 with tools available: auto-converted to 8.1, no warning needed
         }
-
-        // HDR10+ without the crate (only if feature not compiled)
-        if item.probe.has_hdr10plus && !caps.can_process_hdr10plus {
-            warnings.push(PreflightWarning {
-                file_name: item.file_name.clone(),
-                source_type: "HDR10+".to_string(),
-                best_possible: "Full dynamic metadata preservation".to_string(),
-                actual_outcome: "Static HDR10 only (hdr10plus support not available)".to_string(),
-                missing_tool: None,
-            });
-        }
     }
 
     warnings
@@ -1328,35 +1316,6 @@ pub async fn vaapi_hdr10plus_refused(encoder: &str) -> bool {
     encoder == "hevc_vaapi" && vaapi_remux_unsafe(encoder, ffmpeg_major().await)
 }
 
-/// Add a pre-flight row for each HDR10+ file that `encoder` cannot keep the
-/// metadata of with this ffmpeg.
-pub async fn mark_vaapi_hdr10plus(
-    warnings: &mut Vec<PreflightWarning>,
-    queue: &[QueueItem],
-    out: OutputRange,
-    encoder: &str,
-) {
-    if out.is_sdr() || !vaapi_hdr10plus_refused(encoder).await {
-        return;
-    }
-    for item in queue {
-        // Dolby Vision files have their own route and rows.
-        if item.status != QueueItemStatus::Pending
-            || !item.probe.has_hdr10plus
-            || item.probe.dovi_profile.is_some()
-        {
-            continue;
-        }
-        warnings.push(PreflightWarning {
-            file_name: item.file_name.clone(),
-            source_type: "HDR10+".to_string(),
-            best_possible: "Full dynamic metadata preservation".to_string(),
-            actual_outcome: format!("Static HDR10 only ({VAAPI_OLD_FFMPEG})"),
-            missing_tool: None,
-        });
-    }
-}
-
 /// Whether the output keeps HDR, as the user's settings decide it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputRange {
@@ -1373,9 +1332,26 @@ impl OutputRange {
     }
 }
 
-/// In replace mode, and with delete source, a re-encode that loses Dolby
-/// Vision or HDR10+, or depth beyond 10 bits, keeps the original. Say so on
-/// the pre-flight rows, and add the rows that would otherwise be missing.
+/// Whether the base layer of a Dolby Vision file is a picture on its own.
+/// Without one, dropping Dolby Vision breaks the output: profile 5, and any
+/// stream whose record names no compatible base.
+pub fn dovi_base_stands(profile: u8, compat: Option<u8>) -> bool {
+    profile != 5 && matches!(compat, Some(1 | 2 | 4 | 6))
+}
+
+/// Whether a re-encode of `probe` may leave its Dolby Vision behind. An HDR
+/// base that is not labelled HDR would be written as standard range.
+pub fn dovi_droppable(probe: &crate::probe::ProbeResult) -> bool {
+    let compat = probe.dovi_bl_compat_id;
+    probe
+        .dovi_profile
+        .is_some_and(|p| dovi_base_stands(p, compat) && (compat == Some(2) || probe.is_hdr))
+}
+
+/// In replace mode, and with delete source, a re-encode that cannot do without
+/// its source's Dolby Vision keeps the original when it cannot carry it. Say so
+/// on those files' pre-flight rows, and add the rows that would otherwise be
+/// missing.
 pub fn mark_kept_originals(
     warnings: &mut Vec<PreflightWarning>,
     queue: &[QueueItem],
@@ -1387,75 +1363,26 @@ pub fn mark_kept_originals(
         _ if settings.delete_source => "original kept if re-encoded",
         _ => return,
     };
-    if out.is_sdr() {
-        for item in queue {
-            if item.status != QueueItemStatus::Pending {
-                continue;
-            }
-            let dv = item
-                .probe
-                .dovi_profile
-                .map(|p| format!("Dolby Vision Profile {p}"));
-            let hdr10p = item.probe.has_hdr10plus.then(|| "HDR10+".to_string());
-            for source_type in dv.into_iter().chain(hdr10p) {
-                let listed = warnings
-                    .iter()
-                    .any(|w| w.file_name == item.file_name && w.source_type == source_type);
-                if !listed {
-                    warnings.push(PreflightWarning {
-                        file_name: item.file_name.clone(),
-                        source_type,
-                        best_possible: "Full dynamic metadata preservation".to_string(),
-                        actual_outcome: "SDR conversion".to_string(),
-                        missing_tool: None,
-                    });
-                }
-            }
-        }
-    }
-    // Outputs hold at most 10 bits, and pictures 8. In compatibility mode the
-    // data-loss question names the depth, so there are no rows here.
     for item in queue {
-        if out.compat || item.status != QueueItemStatus::Pending {
+        let Some(profile) = item.probe.dovi_profile else {
+            continue;
+        };
+        if item.status != QueueItemStatus::Pending || dovi_droppable(&item.probe) {
             continue;
         }
-        let depth = crate::probe::bit_depth(&item.probe.pix_fmt);
-        let codec = item.probe.video_codec.as_str();
-        let written = if matches!(codec, "gif" | "apng" | "mjpeg" | "webp") {
-            8
-        } else {
-            10
-        };
-        if depth > written {
+        let ours = |w: &PreflightWarning| w.file_name == item.file_name;
+        if out.is_sdr() && !warnings.iter().any(ours) {
             warnings.push(PreflightWarning {
                 file_name: item.file_name.clone(),
-                source_type: format!("{depth}-bit video"),
-                best_possible: format!("{depth}-bit output"),
-                actual_outcome: format!("{written}-bit output"),
+                source_type: format!("Dolby Vision Profile {profile}"),
+                best_possible: "Full dynamic metadata preservation".to_string(),
+                actual_outcome: "SDR conversion".to_string(),
                 missing_tool: None,
             });
         }
-    }
-    // A Dolby Vision or HDR10+ loss is the user's to choose, unless dropping
-    // Dolby Vision would leave no picture.
-    let removes = settings.output_mode == "replace";
-    let chosen = match settings.data_loss.as_str() {
-        "convert" if removes => "replaced if re-encoded",
-        "convert" => "original deleted if re-encoded",
-        "keep" => "original kept beside a new file if re-encoded",
-        "skip" => "skipped",
-        _ if removes => "you choose before it is replaced",
-        _ => "you choose before it is deleted",
-    };
-    for w in warnings {
-        let choice = !queue.iter().any(|item| {
-            item.file_name == w.file_name
-                && item.probe.dovi_profile.is_some_and(|p| {
-                    !crate::losses::dovi_base_stands(p, item.probe.dovi_bl_compat_id)
-                })
-        });
-        let outcome = if choice { chosen } else { outcome };
-        w.actual_outcome = format!("{}, {outcome}", w.actual_outcome);
+        for w in warnings.iter_mut().filter(|w| ours(w)) {
+            w.actual_outcome = format!("{}, {outcome}", w.actual_outcome);
+        }
     }
 }
 
@@ -1501,14 +1428,13 @@ pub struct BatchRequest {
     pub preserve_av1: bool,
     #[serde(default)]
     pub force_local: bool,
-    #[serde(default)]
+    #[serde(
+        default = "default_full_colour",
+        deserialize_with = "full_colour_choice"
+    )]
     pub full_colour: String,
-    #[serde(default)]
+    #[serde(default = "default_interlaced", deserialize_with = "interlaced_choice")]
     pub interlaced: String,
-    #[serde(default = "batch_req_default_data_loss")]
-    pub data_loss: String,
-    #[serde(default)]
-    pub listed_losses: Option<std::collections::HashMap<String, Vec<String>>>,
     // GUI-only post-batch fields (not part of BatchSettings)
     #[serde(default)]
     pub show_toast: bool,
@@ -1523,9 +1449,34 @@ pub struct BatchRequest {
 fn batch_req_default_output_folder() -> String {
     "output".to_string()
 }
-fn batch_req_default_data_loss() -> String {
-    "ask".into()
+pub(crate) fn default_full_colour() -> String {
+    "fast".into()
 }
+pub(crate) fn default_interlaced() -> String {
+    "h264".into()
+}
+
+/// A saved or sent full colour setting. Anything but "preserve" is the default.
+pub(crate) fn full_colour_choice<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<String, D::Error> {
+    Ok(match String::deserialize(value)?.as_str() {
+        "preserve" => "preserve".into(),
+        _ => default_full_colour(),
+    })
+}
+
+/// A saved or sent interlaced setting. Anything but "keep-codec" or "skip" is
+/// the default.
+pub(crate) fn interlaced_choice<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<String, D::Error> {
+    Ok(match String::deserialize(value)?.as_str() {
+        kept @ ("keep-codec" | "skip") => kept.into(),
+        _ => default_interlaced(),
+    })
+}
+
 fn batch_req_default_output_mode() -> String {
     "folder".to_string()
 }
@@ -1584,8 +1535,6 @@ impl BatchRequest {
             force_local: self.force_local,
             full_colour: self.full_colour,
             interlaced: self.interlaced,
-            data_loss: self.data_loss,
-            listed_losses: self.listed_losses,
         }
     }
 }
@@ -1611,18 +1560,12 @@ pub struct BatchSettings {
     pub compatibility_mode: bool,
     pub preserve_av1: bool,
     pub force_local: bool,
-    /// Full colour source, graphics card encoder: "fast" uses the card.
-    /// Anything else keeps the colour.
+    /// Full colour source, graphics card encoder: "preserve" keeps the
+    /// colour on the processor. Anything else uses the card.
     pub full_colour: String,
     /// Interlaced source headed for HEVC or AV1: "keep-codec", "skip", or
     /// anything else for H.264.
     pub interlaced: String,
-    /// What to do with a file that would lose extra data and whose original
-    /// is at stake: "convert", "keep", "skip" or "ask", which keeps.
-    pub data_loss: String,
-    /// The losses the user was shown, by source path, when "convert" was
-    /// answered for this batch alone. None when it covers every file.
-    pub listed_losses: Option<std::collections::HashMap<String, Vec<String>>>,
     pub video_encoder: String,
     pub codec_family: String,
     pub audio_encoder: String,
@@ -1634,15 +1577,13 @@ pub struct BatchSettings {
 /// cannot write.
 const P5_ENTRY_LOST: &str = "Dolby Vision profile 5 sample entry not kept in MP4";
 
-/// What an output does not keep of its source's Dolby Vision and HDR10+
-/// metadata, and why. While anything is recorded here the source is never
-/// removed.
+/// Why an output does not keep enough of its source's Dolby Vision for the
+/// source to be removed. While anything is recorded here it never is.
 #[derive(Debug, Default)]
 struct MetadataLoss {
-    /// Losses the user accepted for this file, which are not recorded.
-    accepted: crate::losses::Losses,
-    dovi: bool,
-    hdr10plus: bool,
+    /// The base layer is a picture on its own (`dovi_droppable`), so Dolby
+    /// Vision left out records nothing.
+    base_stands: bool,
     reasons: Vec<String>,
     /// The only reason is that the file could not be checked for HDR10+.
     unchecked: bool,
@@ -1653,42 +1594,23 @@ struct MetadataLoss {
 
 impl MetadataLoss {
     fn dovi(&mut self, reason: impl Into<String>) {
-        if self.accepted.contains(&crate::losses::Loss::DolbyVision) {
+        if self.base_stands {
             return;
         }
         self.unchecked = false;
-        self.dovi = true;
         self.reasons.push(reason.into());
     }
 
-    /// The file could not be read through, so it may carry HDR10+.
+    /// The file could not be read through, so nothing is known about it.
     fn hdr10plus_unchecked(&mut self, error: &std::io::Error) {
-        let first = self.reasons.is_empty();
-        self.hdr10plus(format!(
+        self.unchecked = self.reasons.is_empty();
+        self.reasons.push(format!(
             "HDR10+ check failed: could not read the whole file ({error})"
         ));
-        self.unchecked = first;
-    }
-
-    fn hdr10plus(&mut self, reason: impl Into<String>) {
-        if self.accepted.contains(&crate::losses::Loss::Hdr10Plus) {
-            return;
-        }
-        self.unchecked = false;
-        self.hdr10plus = true;
-        self.reasons.push(reason.into());
     }
 
     fn is_empty(&self) -> bool {
         self.reasons.is_empty()
-    }
-
-    fn what(&self) -> &'static str {
-        match (self.dovi, self.hdr10plus) {
-            (true, true) => "Dolby Vision and HDR10+",
-            (true, false) => "Dolby Vision",
-            _ => "HDR10+",
-        }
     }
 
     /// Replace mode: why the file was not converted.
@@ -1700,26 +1622,22 @@ impl MetadataLoss {
             );
         }
         format!(
-            "  WARNING: {file_name}: Not converted, original kept: {} (for a copy without all of its {}, use output mode Folder or Beside)",
+            "  WARNING: {file_name}: Not converted, original kept: {} (for a copy without all of its Dolby Vision, use output mode Folder or Beside)",
             self.reasons.join("; "),
-            self.what()
         )
     }
 
     /// The output was written elsewhere; `delete_source` was asked for.
     fn kept_message(&self, file_name: &str, output: &str, delete_source: bool) -> String {
-        if self.unchecked {
-            return format!(
-                "  WARNING: {file_name}: Original kept{}: {} (output may lack HDR10+: {output})",
-                if delete_source { ", not deleted" } else { "" },
-                self.reasons.join("; "),
-            );
-        }
+        let without = if self.unchecked {
+            "output may lack HDR10+"
+        } else {
+            "output without all of its Dolby Vision"
+        };
         format!(
-            "  WARNING: {file_name}: Original kept{}: {} (output without all of its {}: {output})",
+            "  WARNING: {file_name}: Original kept{}: {} ({without}: {output})",
             if delete_source { ", not deleted" } else { "" },
             self.reasons.join("; "),
-            self.what()
         )
     }
 }
@@ -1892,12 +1810,10 @@ async fn handle_post_encode(
     source_path: &str,
     // Set when the animated WebP pipeline produced the output.
     webp: Option<Option<String>>,
-    // The user chose speed over full colour for this file.
-    may_lose_colour: bool,
     // The user chose a codec that drops the interlacing.
     may_lose_fields: bool,
-    // The animated source is transparent somewhere.
-    see_through: bool,
+    // The encode converts HDR to standard range.
+    tonemaps: bool,
     batch_control: &dyn BatchControl,
     #[cfg(feature = "dovi")] extracted_rpus: &Option<dovi_pipeline::ExtractedRpus>,
     #[cfg(not(feature = "dovi"))] _extracted_rpus: &Option<()>,
@@ -1979,17 +1895,15 @@ async fn handle_post_encode(
                             crate::output_install::install(&injected_output, temp_output_file)
                         {
                             sink.log(&format!("  WARNING: Could not rename injected file: {e}"));
-                            loss.hdr10plus(format!("HDR10+ output could not be renamed ({e})"));
                             let _ = std::fs::remove_file(&injected_output);
                         }
                     } else {
-                        loss.hdr10plus("HDR10+ injection produced no file");
+                        sink.log("  WARNING: HDR10+ injection produced no file");
                     }
                 }
                 Ok(result) => {
                     sink.log(&format!("  {}", result.message));
                     write_log(log_writer, &format!("  {}", result.message));
-                    loss.hdr10plus("HDR10+ remux failed");
                     let _ = std::fs::remove_file(&injected_output);
                 }
                 Err(e) => {
@@ -1997,11 +1911,6 @@ async fn handle_post_encode(
                         "  HDR10+ injection failed: {e} - output has static HDR10 only"
                     ));
                     write_log(log_writer, &format!("  HDR10+ injection failed: {e}"));
-                    // Some errors already begin with "HDR10+ injection failed: ".
-                    loss.hdr10plus(format!(
-                        "HDR10+ injection failed ({})",
-                        e.trim_start_matches("HDR10+ injection failed: ")
-                    ));
                     let _ = std::fs::remove_file(&injected_output);
                 }
             }
@@ -2374,11 +2283,7 @@ async fn handle_post_encode(
             let size = |p: &str| std::fs::metadata(p).map(|m| m.len()).ok();
             if input_staged && size(source_path) != size(item_full_path) {
                 Some("the staged copy and the original differ in size".to_string())
-            } else if see_through && !loss.accepted.contains(&crate::losses::Loss::Transparency) {
-                Some("the output loses the transparency".to_string())
-            } else if let Some(why) =
-                forced_lost.filter(|_| !loss.accepted.contains(&crate::losses::Loss::ForcedMarks))
-            {
+            } else if let Some(why) = forced_lost {
                 Some(why)
             } else {
                 crate::completeness::verify(
@@ -2387,10 +2292,8 @@ async fn handle_post_encode(
                         output: temp_output_file,
                         threads: settings.threads,
                         low_priority: settings.low_priority,
-                        compat: settings.compatibility_mode,
-                        may_lose_colour,
+                        tonemapped: tonemaps && !copied,
                         may_lose_fields,
-                        accepted: loss.accepted.clone(),
                         duration_secs: item_duration_secs,
                         webp: webp
                             .as_ref()
@@ -2690,6 +2593,7 @@ async fn encode_single_file(
             queue[idx].probe.video_bitrate_mbps
         ));
     }
+    loss.base_stands = dovi_droppable(&queue[idx].probe);
     let item_video_bitrate_mbps = queue[idx].probe.video_bitrate_mbps;
     let item_duration_secs = queue[idx].probe.duration_secs;
     let item_is_hdr = queue[idx].probe.is_hdr;
@@ -2938,12 +2842,10 @@ async fn encode_single_file(
     }
     let may_lose_fields = interlaced && codec != "H.264" && settings.interlaced == "keep-codec";
     let mut keeps_colour = false;
-    let mut may_lose_colour = false;
     if encodes && crate::fidelity::more_colour_than_420(&item_pix_fmt) {
         let share = crate::fidelity::colour_share_lost(&item_pix_fmt);
         let card = !resolved.encoder_name.starts_with("lib");
-        if card && settings.full_colour == "fast" {
-            may_lose_colour = true;
+        if card && settings.full_colour != "preserve" {
             sink.log(&format!(
                 "  Extra colour detail: encoding on the GPU for speed, which loses {share} of the colour data"
             ));
@@ -3022,11 +2924,8 @@ async fn encode_single_file(
     #[cfg(feature = "dovi")]
     let hdr10plus_wanted = is_hdr10plus_tier2;
     #[cfg(feature = "dovi")]
-    let mut vaapi_refused = is_hdr10plus_tier2 && vaapi_hdr10plus_refused(&file_encoder).await;
-    #[cfg(feature = "dovi")]
-    let mut is_hdr10plus_tier2 = is_hdr10plus_tier2 && !vaapi_refused;
-    #[cfg(not(feature = "dovi"))]
-    let vaapi_refused = false;
+    let mut is_hdr10plus_tier2 =
+        is_hdr10plus_tier2 && !vaapi_hdr10plus_refused(&file_encoder).await;
     // A DV Tier 1 re-encode goes in MP4, where MP4Box sets the DV flags.
     let file_ext =
         resolve_output_ext(&item_full_path, &queue[idx].probe, settings, preserve_hdr).to_string();
@@ -3217,7 +3116,6 @@ async fn encode_single_file(
                 // What a VAAPI encoder could not keep, software can.
                 #[cfg(feature = "dovi")]
                 {
-                    vaapi_refused = false;
                     is_hdr10plus_tier2 = hdr10plus_wanted;
                 }
             }
@@ -3245,27 +3143,6 @@ async fn encode_single_file(
         } else {
             "Dolby Vision cannot be kept (MP4Box not found)"
         });
-    }
-    #[cfg(feature = "dovi")]
-    let hdr10plus_tried = is_hdr10plus_tier2 && !sdr && file_codec_family == "hevc";
-    #[cfg(not(feature = "dovi"))]
-    let hdr10plus_tried = false;
-    if !is_copy && queue[idx].probe.has_hdr10plus && !hdr10plus_tried {
-        loss.hdr10plus(if sdr {
-            "HDR10+ not kept in SDR output".to_string()
-        } else if is_dovi_tier1 {
-            "HDR10+ not kept with Dolby Vision".to_string()
-        } else if file_codec_family != "hevc" {
-            "HDR10+ cannot be kept (HDR10+ is kept in HEVC output only)".to_string()
-        } else if vaapi_refused {
-            format!("HDR10+ cannot be kept ({VAAPI_OLD_FFMPEG})")
-        } else {
-            "HDR10+ cannot be kept (this build has no HDR10+ support)".to_string()
-        });
-    }
-    // VP9 holds HDR10+ beside the pictures, where a copy can drop it.
-    if is_copy && item_video_codec == "vp9" && queue[idx].probe.has_hdr10plus {
-        loss.hdr10plus("HDR10+ cannot be kept (a VP9 copy can drop it)");
     }
     // A copy into MP4 keeps the RPUs and, with -strict unofficial, the
     // configuration record; a profile 5 sample entry comes out wrong.
@@ -3318,14 +3195,12 @@ async fn encode_single_file(
         match crate::suspend::scope(batch_control, step).await {
             Ok(meta) => {
                 if meta.encode_failures > 0 || meta.order_unverified {
-                    loss.hdr10plus("HDR10+ extraction incomplete (HDR10+ lines in the log)");
                     None
                 } else {
                     Some(meta)
                 }
             }
             Err(e) => {
-                loss.hdr10plus(format!("HDR10+ extraction failed ({e})"));
                 sink.log(&format!(
                     "  HDR10+ extraction failed: {e} - falling back to static HDR10"
                 ));
@@ -3568,15 +3443,7 @@ async fn encode_single_file(
     // HDR kept in a re-encode: give the encoder what ffmpeg would drop.
     let keeps_hdr = item_is_hdr && tonemap_filter.is_none() && !is_copy && !is_image_source;
     if keeps_hdr {
-        let how = HdrTrial {
-            encoder: file_encoder,
-            ext,
-            pix_fmt: file_pix_fmt,
-            threads: settings.threads,
-            low_priority: settings.low_priority,
-        };
-        let plan = hdr_static_plan(&item_full_path, &how, batch_control).await;
-        video_args.extend(plan.args);
+        video_args.extend(hdr_static_args(&item_full_path, file_encoder, batch_control).await);
     }
 
     // Build audio args (skipped for image sources like GIF)
@@ -3595,7 +3462,6 @@ async fn encode_single_file(
     let mut final_frame_count: Option<u64>;
     let mut webp: Option<Option<String>> = None;
 
-    let mut see_through = false;
     // ── Animated WebP: dedicated decode + encode pipeline ──
     if is_animated_webp {
         sink.log("  Animated WebP: using RIFF decode pipeline");
@@ -3633,7 +3499,6 @@ async fn encode_single_file(
                 return EncodeFileResult::Failed;
             }
             Ok(r) => {
-                see_through = r.see_through;
                 final_frame_count = Some(r.frame_count);
                 webp = Some(r.damaged);
             }
@@ -4020,15 +3885,9 @@ async fn encode_single_file(
                     sw_video_args.extend(["-bf".to_string(), "0".to_string()]);
                 }
                 if keeps_hdr {
-                    let how = HdrTrial {
-                        encoder: &sw_fallback,
-                        ext,
-                        pix_fmt: file_pix_fmt,
-                        threads: settings.threads,
-                        low_priority: settings.low_priority,
-                    };
-                    let plan = hdr_static_plan(&item_full_path, &how, batch_control).await;
-                    sw_video_args.extend(plan.args);
+                    sw_video_args.extend(
+                        hdr_static_args(&item_full_path, &sw_fallback, batch_control).await,
+                    );
                 }
 
                 // Reuse audio args from the primary encode - inputs haven't changed
@@ -4174,9 +4033,8 @@ async fn encode_single_file(
         final_frame_count,
         &sources[idx],
         webp,
-        may_lose_colour,
         may_lose_fields,
-        see_through,
+        tonemap_filter.is_some(),
         batch_control,
         &extracted_rpus,
         &extracted_hdr10plus,
@@ -4604,8 +4462,6 @@ async fn run_encode_loop_impl(
         let mut awaiting_delivery: Vec<(usize, std::path::PathBuf, bool, MetadataLoss)> =
             Vec::new();
         let mut wave_out_dirs: Vec<std::path::PathBuf> = Vec::new();
-        // Settings of the files whose original stays because of what they would lose.
-        let mut kept: std::collections::HashMap<usize, BatchSettings> = Default::default();
 
         // ── Encode each file in this work unit ────────────────
         // Cancel leaves this loop with `break`, not `break 'outer`, so the
@@ -4658,78 +4514,14 @@ async fn run_encode_loop_impl(
             };
             let mut original = queue[idx].clone();
             original.full_path.clone_from(&sources[idx]);
-            // "ask" left unanswered looks no further: the check after the
-            // encode keeps the original of anything that lost something.
-            let lost = if settings.data_loss != "ask" && crate::losses::originals_at_stake(settings)
-            {
-                let step = format!("Reading {}", original.file_name);
-                let encoders = detected_encoders;
-                crate::losses::predict(&original, settings, encoders, &step, batch_control, sink)
-                    .await
-            } else {
-                Default::default()
-            };
-            // A stopped read names only part of what would be lost.
-            if batch_control.should_cancel_all() {
-                was_cancelled = true;
-                break;
-            }
-            if batch_control.should_cancel_current() {
-                queue[idx].status = QueueItemStatus::Cancelled;
-                sink.queue_item_updated(idx, "Cancelled");
-                batch_control.clear_cancel_current();
-                continue;
-            }
-            // A file added after the answer keeps its original.
-            let choice = match settings.data_loss.as_str() {
-                "convert" if !crate::losses::listed(settings, &original.full_path, &lost) => "keep",
-                choice => choice,
-            };
             let mut loss = MetadataLoss::default();
-            if !lost.is_empty() {
-                let names = crate::losses::list(&lost);
-                let msg = match choice {
-                    "convert" => format!(
-                        "  {}: converting anyway. In the new file: {names}",
-                        original.file_name
-                    ),
-                    "skip" => format!(
-                        "  {}: skipped. Converting it would change this: {names}",
-                        original.file_name
-                    ),
-                    _ => format!(
-                        "  {}: converting it changes this: {names}. Writing a new file and keeping the original",
-                        original.file_name
-                    ),
-                };
-                sink.log(&msg);
-                write_log(&mut log_writer, &msg);
-                match choice {
-                    "convert" => loss.accepted = lost,
-                    "skip" => {
-                        queue[idx].status = QueueItemStatus::Skipped;
-                        sink.queue_item_updated(idx, "Skipped");
-                        skip_count += 1;
-                        continue;
-                    }
-                    _ => {
-                        let mut own = settings.clone();
-                        own.delete_source = false;
-                        if own.output_mode == "replace" {
-                            own.output_mode = "beside".into();
-                        }
-                        kept.insert(idx, own);
-                    }
-                }
-            }
-            let file_settings = kept.get(&idx).unwrap_or(settings);
-            let destination = destination_path(&original, file_settings);
+            let destination = destination_path(&original, settings);
             let dest_existed = destination.exists();
 
             let result = encode_single_file(
                 idx,
                 queue,
-                file_settings,
+                settings,
                 item_out_dir.as_deref(),
                 detected_encoders,
                 preserve_hdr,
@@ -4780,7 +4572,6 @@ async fn run_encode_loop_impl(
             queue[idx].full_path = original_path;
             if let Some(pos) = awaiting_delivery.iter().position(|a| a.0 == idx) {
                 let (_, out_dir, dest_existed, loss) = awaiting_delivery.swap_remove(pos);
-                let settings = kept.get(&idx).unwrap_or(settings);
                 let destination = destination_path(&queue[idx], settings);
                 let local_output = out_dir.join(destination.file_name().unwrap_or_default());
                 // An output not known to be whole goes beside whatever is
@@ -5453,87 +5244,14 @@ fn insert_before_output(args: &mut Vec<String>, more: &[String]) {
     args.splice(at..at, more.iter().cloned());
 }
 
-/// How an HDR re-encode of one file treats its static metadata.
-#[derive(Clone, Default)]
-pub(crate) struct HdrStaticPlan {
-    /// The options that carry it.
-    pub args: Vec<String>,
-    /// Whether the output has it all.
-    pub kept: bool,
-}
-
-/// The encoder and pixel format an encode that keeps HDR uses, as the encode
-/// itself chooses them.
-pub(crate) fn hdr_encode_as(
-    probe: &crate::probe::ProbeResult,
-    resolved: &ResolvedFileSettings,
-    full_colour: &str,
-) -> (String, &'static str) {
-    let mut encoder = resolved.encoder_name.clone();
-    if crate::probe::is_high_bit_depth(&probe.pix_fmt) && encoder.starts_with("h264_") {
-        encoder = software_fallback("h264").into();
-    }
-    let software = encoder.starts_with("lib");
-    if crate::fidelity::more_colour_than_420(&probe.pix_fmt)
-        && resolved.codec_family != "av1"
-        && (software || full_colour != "fast")
-    {
-        if !software {
-            encoder = software_fallback(&resolved.codec_family).into();
-        }
-        return (
-            encoder,
-            crate::fidelity::keeping_colour(&probe.pix_fmt, "p010le"),
-        );
-    }
-    (encoder, "p010le")
-}
-
-/// How one file is encoded, as far as a trial needs to repeat it.
-pub(crate) struct HdrTrial<'a> {
-    pub encoder: &'a str,
-    pub ext: &'a str,
-    pub pix_fmt: &'a str,
-    pub threads: u32,
-    pub low_priority: bool,
-}
-
-/// The encoder is given the values wherever it takes them. A few pictures are
-/// encoded as the file itself would be and read back, to say whether they
-/// arrive: that differs by build and card. A source without any has nothing to
-/// lose.
-pub(crate) async fn hdr_static_plan(
-    source: &str,
-    how: &HdrTrial<'_>,
-    control: &dyn BatchControl,
-) -> HdrStaticPlan {
+/// The options that give `encoder` the source's static HDR values, wherever it
+/// takes them.
+async fn hdr_static_args(source: &str, encoder: &str, control: &dyn BatchControl) -> Vec<String> {
     let path = std::path::Path::new(source);
     let read = crate::hdr_static::read(path, control);
-    let had = crate::completeness::once(path, "hdr static".into(), control, read).await;
-    // Not read: nothing is claimed lost, and the check of the output decides.
-    let Some(had) = had.ok().filter(|had| !had.is_empty()) else {
-        return HdrStaticPlan {
-            kept: true,
-            ..Default::default()
-        };
-    };
-    let args = takes(how.encoder, had.encoder_args(how.encoder), control).await;
-    let mut has = trial(source, how, &args, control).await;
-    // The encoder cannot run: its software stand-in is what would.
-    let family = encoder_family(how.encoder).unwrap_or("hevc");
-    let stand_in = software_fallback(family);
-    if has.is_err() && how.encoder != stand_in {
-        let how = HdrTrial {
-            encoder: stand_in,
-            ..*how
-        };
-        let args = takes(stand_in, had.encoder_args(stand_in), control).await;
-        has = trial(source, &how, &args, control).await;
-    }
-    HdrStaticPlan {
-        args,
-        // A trial that fails proves nothing, so the loss is warned.
-        kept: has.is_ok_and(|has| had.kept_in(&has)),
+    match crate::completeness::once(path, "hdr static".into(), control, read).await {
+        Ok(had) if !had.is_empty() => takes(encoder, had.encoder_args(encoder), control).await,
+        _ => Vec::new(),
     }
 }
 
@@ -5552,88 +5270,6 @@ async fn takes(encoder: &str, args: Vec<String>, control: &dyn BatchControl) -> 
         Ok(help) if String::from_utf8_lossy(&help.stdout).contains("-svtav1-params") => args,
         _ => Vec::new(),
     }
-}
-
-/// The static metadata a short encode of `source` comes out with. Only an
-/// answer is remembered: a failed or stopped trial is run again.
-async fn trial(
-    source: &str,
-    how: &HdrTrial<'_>,
-    args: &[String],
-    control: &dyn BatchControl,
-) -> Result<crate::hdr_static::HdrStatic, String> {
-    let what = format!(
-        "hdr trial {} {} {} {args:?}",
-        how.encoder, how.ext, how.pix_fmt
-    );
-    let run = async {
-        // ffmpeg 7 and later have libx265 code Dolby Vision itself, which a
-        // trial with no bitrate limit cannot; older builds lack the option.
-        if how.encoder == "libx265" {
-            let off = ["-dolbyvision".to_string(), "0".to_string()];
-            let without = [args, &off].concat();
-            if let Ok(found) = trial_encode(source, how, &without, control).await {
-                return Ok(found);
-            }
-        }
-        trial_encode(source, how, args, control).await
-    };
-    crate::completeness::once(std::path::Path::new(source), what, control, run).await
-}
-
-async fn trial_encode(
-    source: &str,
-    how: &HdrTrial<'_>,
-    args: &[String],
-    control: &dyn BatchControl,
-) -> Result<crate::hdr_static::HdrStatic, String> {
-    const LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
-    let failed = || "the trial encode failed".to_string();
-    let out = std::env::temp_dir().join(format!(
-        "{}.{}",
-        crate::output_install::unique_name("histv-hdr-trial"),
-        how.ext
-    ));
-    let _cleanup = RemoveOnDrop(Some(out.clone()));
-    let out_str = out.to_string_lossy().into_owned();
-    let mut video_args = vec!["-c:v", how.encoder];
-    video_args.extend(args.iter().map(String::as_str));
-    let mut command = assemble_ffmpeg_args(&FfmpegAssemblyParts {
-        input_path: source,
-        output_path: &out_str,
-        video_args: &video_args,
-        pix_fmt: how.pix_fmt,
-        audio_map_args: &[],
-        audio_codec_args: &[],
-        is_image_source: false,
-        threads: how.threads,
-        tonemap_filter: None,
-        codec_family: encoder_family(how.encoder).unwrap_or("hevc"),
-        colour_metadata: None,
-        vaapi_size_fix: None,
-        software_decode: false,
-        render_node: None,
-    });
-    crate::fidelity::pad_even(&mut command);
-    insert_before_output(
-        &mut command,
-        &["-sn", "-dn", "-frames:v", "5"].map(String::from),
-    );
-    let mut cmd = ffbin::ffmpeg_command();
-    cmd.args(["-nostdin", "-v", "error"])
-        .args(&command)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let run = crate::suspend::helper_output_at(&mut cmd, how.low_priority);
-    let run = crate::completeness::within_unpaused(LIMIT, control, run);
-    let done = crate::suspend::scope(control, run).await;
-    if !done
-        .and_then(Result::ok)
-        .is_some_and(|d| d.status.success())
-    {
-        return Err(failed());
-    }
-    crate::hdr_static::read(&out, control).await
 }
 
 /// Component parts for assembling an ffmpeg command line.
@@ -6630,108 +6266,94 @@ mod tests {
         assert!(!vaapi_remux_unsafe("hevc_nvenc", Some(6)));
     }
 
-    #[cfg(feature = "dovi")]
-    #[test]
-    fn preflight_says_which_originals_are_kept() {
-        let mut item = crate::test_helpers::make_queue_item(
-            "a.mkv",
-            QueueItemStatus::Pending,
-            crate::test_helpers::synthetic_probe("hevc", 10.0, 60.0, true),
-        );
+    /// A Dolby Vision file of `profile`, headed for `mode`, with the one row
+    /// the pre-flight scan adds without MP4Box.
+    fn rows_for(
+        compat: Option<u8>,
+        mode: &str,
+        delete_source: bool,
+        sdr: bool,
+        missing: bool,
+    ) -> Vec<String> {
+        let probe = crate::test_helpers::synthetic_probe("hevc", 10.0, 60.0, true);
+        let pending = QueueItemStatus::Pending;
+        let mut item = crate::test_helpers::make_queue_item("a.mkv", pending, probe);
+        item.probe.dovi_profile = Some(8);
+        item.probe.dovi_bl_compat_id = compat;
         item.probe.has_hdr10plus = true;
-        let queue = vec![item];
-        let row = || PreflightWarning {
-            file_name: "a.mkv".into(),
-            source_type: "Dolby Vision Profile 8".into(),
-            best_possible: "Full DV preservation".into(),
-            actual_outcome: "HDR10 fallback (DV tools not found)".into(),
-            missing_tool: Some("MP4Box".into()),
-        };
+        item.probe.pix_fmt = "yuv420p12le".into();
+        let mut settings = default_settings();
+        settings.output_mode = mode.into();
+        settings.delete_source = delete_source;
         let out = OutputRange {
             compat: false,
-            preserve_hdr: true,
+            preserve_hdr: !sdr,
         };
-        let outcome = |mode: &str, delete_source: bool| {
-            let mut settings = BatchRequest::deserialize(serde_json::json!({}))
-                .unwrap()
-                .into_batch_settings();
-            settings.output_mode = mode.into();
-            settings.delete_source = delete_source;
-            let mut warnings = vec![row()];
-            mark_kept_originals(&mut warnings, &queue, out, &settings);
-            warnings.remove(0).actual_outcome
-        };
-        assert_eq!(
-            outcome("replace", false),
-            "HDR10 fallback (DV tools not found), you choose before it is replaced"
-        );
-        assert_eq!(
-            outcome("folder", true),
-            "HDR10 fallback (DV tools not found), you choose before it is deleted"
-        );
-        assert_eq!(
-            outcome("folder", false),
-            "HDR10 fallback (DV tools not found)"
-        );
-
-        let mut settings = BatchRequest::deserialize(serde_json::json!({}))
-            .unwrap()
-            .into_batch_settings();
-        settings.output_mode = "replace".into();
         let mut warnings = Vec::new();
-        let sdr = OutputRange {
-            compat: true,
-            preserve_hdr: true,
-        };
-        mark_kept_originals(&mut warnings, &queue, sdr, &settings);
+        if missing {
+            warnings.push(PreflightWarning {
+                file_name: "a.mkv".into(),
+                source_type: "Dolby Vision Profile 8".into(),
+                best_possible: "Full DV preservation".into(),
+                actual_outcome: "HDR10 fallback (DV tools not found)".into(),
+                missing_tool: Some("MP4Box".into()),
+            });
+        }
+        mark_kept_originals(&mut warnings, &[item], out, &settings);
+        warnings.into_iter().map(|w| w.actual_outcome).collect()
+    }
+
+    #[test]
+    fn preflight_says_which_originals_cannot_be_converted() {
         assert_eq!(
-            warnings[0].actual_outcome,
-            "SDR conversion, you choose before it is replaced"
+            rows_for(None, "replace", false, false, true),
+            ["HDR10 fallback (DV tools not found), not replaced if re-encoded"]
+        );
+        assert_eq!(
+            rows_for(None, "folder", true, true, false),
+            ["SDR conversion, original kept if re-encoded"]
+        );
+        assert!(rows_for(None, "folder", false, true, false).is_empty());
+    }
+
+    #[test]
+    fn preflight_says_nothing_of_ordinary_losses() {
+        // Depth beyond 10 bits, HDR10+ and Dolby Vision with a base that stands.
+        for sdr in [false, true] {
+            assert!(rows_for(Some(1), "replace", false, sdr, false).is_empty());
+        }
+        assert_eq!(
+            rows_for(Some(1), "replace", false, false, true),
+            ["HDR10 fallback (DV tools not found)"]
         );
     }
 
     #[test]
-    fn preflight_warns_of_originals_deeper_than_any_output() {
-        let item = |name: &str, codec: &str, pix_fmt: &str| {
-            let mut item = crate::test_helpers::make_queue_item(
-                name,
-                QueueItemStatus::Pending,
-                crate::test_helpers::synthetic_probe(codec, 10.0, 60.0, false),
-            );
-            item.probe.pix_fmt = pix_fmt.into();
-            item
-        };
-        let queue = vec![
-            item("a.mkv", "hevc", "yuv420p12le"),
-            item("b.mkv", "hevc", "yuv420p10le"),
-            item("c.png", "apng", "rgb48be"),
-        ];
-        let rows = |mode: &str, compat: bool| {
-            let mut settings = BatchRequest::deserialize(serde_json::json!({}))
+    fn only_a_base_layer_that_stands_alone_may_lose_dolby_vision() {
+        assert!(dovi_base_stands(8, Some(1)));
+        assert!(dovi_base_stands(8, Some(4)));
+        assert!(dovi_base_stands(7, Some(6)));
+        assert!(!dovi_base_stands(5, Some(1)));
+        assert!(!dovi_base_stands(10, Some(0)));
+        assert!(!dovi_base_stands(8, None));
+    }
+
+    #[test]
+    fn a_settings_value_that_is_not_one_becomes_the_default() {
+        for value in ["", "ask", "nonsense"] {
+            let sent = serde_json::json!({"fullColour": value, "interlaced": value});
+            let settings = BatchRequest::deserialize(sent)
                 .unwrap()
                 .into_batch_settings();
-            settings.output_mode = mode.into();
-            settings.delete_source = false;
-            let out = OutputRange {
-                compat,
-                preserve_hdr: true,
-            };
-            let mut warnings = Vec::new();
-            mark_kept_originals(&mut warnings, &queue, out, &settings);
-            warnings
-                .into_iter()
-                .map(|w| format!("{}: {} - {}", w.file_name, w.source_type, w.actual_outcome))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            rows("replace", false),
-            [
-                "a.mkv: 12-bit video - 10-bit output, you choose before it is replaced",
-                "c.png: 16-bit video - 8-bit output, you choose before it is replaced",
-            ]
-        );
-        assert!(rows("replace", true).is_empty());
-        assert!(rows("folder", false).is_empty());
+            assert_eq!(settings.full_colour, "fast", "{value}");
+            assert_eq!(settings.interlaced, "h264", "{value}");
+        }
+        let sent = serde_json::json!({"fullColour": "preserve", "interlaced": "skip"});
+        let settings = BatchRequest::deserialize(sent)
+            .unwrap()
+            .into_batch_settings();
+        assert_eq!(settings.full_colour, "preserve");
+        assert_eq!(settings.interlaced, "skip");
     }
 
     #[cfg(feature = "dovi")]
@@ -9340,32 +8962,5 @@ esac
         assert_eq!(frame_count(b"frame=  150 fps= 25 q=28.0"), Some(150));
         assert_eq!(frame_count(b"frame=123456 fps=25"), Some(123456));
         assert_eq!(frame_count(b"size=  0KiB time=00:00:01.00"), None);
-    }
-
-    #[test]
-    fn preflight_says_what_the_data_loss_choice_will_do() {
-        let outcome = |compat: Option<u8>, choice: &str| {
-            let probe = crate::test_helpers::synthetic_probe("hevc", 40.0, 60.0, false);
-            let pending = QueueItemStatus::Pending;
-            let mut item = crate::test_helpers::make_queue_item("/v/a.mkv", pending, probe);
-            item.probe.dovi_profile = Some(8);
-            item.probe.dovi_bl_compat_id = compat;
-            let mut settings = crate::test_helpers::default_settings();
-            settings.output_mode = "replace".into();
-            settings.data_loss = choice.into();
-            settings.pix_fmt = "yuv420p".into();
-            let mut warnings = Vec::new();
-            let out = OutputRange {
-                compat: false,
-                preserve_hdr: false,
-            };
-            mark_kept_originals(&mut warnings, &[item], out, &settings);
-            warnings.remove(0).actual_outcome
-        };
-        assert!(outcome(Some(1), "convert").ends_with("replaced if re-encoded"));
-        assert!(!outcome(Some(1), "convert").contains("not replaced"));
-        assert!(outcome(Some(1), "skip").ends_with("skipped"));
-        assert!(outcome(Some(1), "ask").ends_with("you choose before it is replaced"));
-        assert!(outcome(None, "convert").ends_with("not replaced if re-encoded"));
     }
 }

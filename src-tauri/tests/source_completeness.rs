@@ -183,8 +183,6 @@ fn settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: "libx264".to_string(),
         codec_family: "h264".to_string(),
         audio_encoder: "auto".to_string(),
@@ -266,7 +264,10 @@ fn assert_kept(name: &str, mode: &str, threshold: f64, damage: &dyn Fn(&Path), s
     let before = std::fs::read(&src).unwrap();
     let out = dir.path().join("out");
     std::fs::create_dir_all(&out).unwrap();
-    let (item, log) = run(&src, &settings(mode, &out, threshold), staged);
+    let mut s = settings(mode, &out, threshold);
+    // A folder run also asks for the original to be deleted.
+    s.delete_source = mode == "folder";
+    let (item, log) = run(&src, &s, staged);
     let tag = format!("{name} {mode} threshold {threshold} staged {staged}\n{log}");
     assert!(src.exists(), "source removed: {tag}");
     assert!(
@@ -325,6 +326,7 @@ fn damaged_audio_that_is_only_copied_is_noticed() {
     }
     assert_kept("a.mp4", "replace", ENCODE, &audio_hole, false);
     assert_kept("a.mp4", "replace", COPY, &audio_hole, false);
+    assert_kept("a.mp4", "folder", ENCODE, &audio_hole, false);
 }
 
 #[test]
@@ -344,10 +346,8 @@ fn an_output_missing_a_track_does_not_replace_its_source() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("m.mkv");
     make(&src, VIDEO, &["-c:v", "gif", "-c:a", "libmp3lame"]);
-    let before = std::fs::read(&src).unwrap();
-    let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    let s = settings("replace", dir.path(), ENCODE);
+    assert_original_kept(&src, &s, "Original kept: ");
 }
 
 #[test]
@@ -551,15 +551,16 @@ fn srt(line: impl Fn(usize) -> Vec<u8>) -> Vec<u8> {
     out
 }
 
-/// Replace `src` with an MP4: it has to survive untouched.
+/// Replace `src` with an MP4, or delete it after making one: it has to survive
+/// untouched.
 fn assert_survives_mp4(src: &Path) {
-    let before = std::fs::read(src).unwrap();
     for threshold in [ENCODE, COPY] {
         let dir = src.parent().unwrap();
-        let (item, log) = run(src, &mp4_settings("replace", dir, threshold), false);
-        assert!(src.exists(), "source removed: {log}");
-        assert!(std::fs::read(src).unwrap() == before, "{log}");
-        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert_original_kept(
+            src,
+            &mp4_settings("replace", dir, threshold),
+            "Original kept: ",
+        );
         // Left there, it would stop the next run before it encoded.
         std::fs::remove_file(src.with_extension("unverified.mp4")).unwrap();
     }
@@ -738,14 +739,14 @@ fn subtitle_dispositions(path: &Path) -> String {
 }
 
 #[test]
-fn attachments_that_the_output_cannot_hold_keep_the_original() {
+fn attachments_that_the_output_cannot_hold_do_not_keep_the_original() {
     if !setup() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("f.mkv");
     make_with_font(&src, &[]);
-    assert_survives_mp4(&src);
+    assert_converted(&src, mp4_settings("replace", dir.path(), ENCODE));
 }
 
 /// A small picture in the format its name says.
@@ -909,11 +910,12 @@ fn mp4_cover_art_is_carried_into_the_output() {
 }
 
 #[test]
-fn an_output_with_fewer_audio_channels_keeps_the_original() {
+fn fewer_audio_channels_than_the_original_do_not_keep_it() {
     if !setup() {
         return;
     }
-    // ffmpeg's E-AC-3 encoder stops at 5.1, and MP4 cannot take the FLAC.
+    // ffmpeg's E-AC-3 encoder stops at 5.1, and MP4 cannot take the FLAC. The
+    // encode comes out larger, so this goes by way of the remux.
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("s.mkv");
     make(
@@ -921,26 +923,7 @@ fn an_output_with_fewer_audio_channels_keeps_the_original() {
         VIDEO,
         &["-c:v", "libx264", "-c:a", "flac", "-ac", "8"],
     );
-    let before = std::fs::read(&src).unwrap();
-    let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(log.contains("of 8 audio channels"), "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-
-    // Nothing is lost where the channels fit.
-    for (channels, container) in [("8", "auto"), ("6", "mp4")] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("s.mkv");
-        make(
-            &src,
-            VIDEO,
-            &["-c:v", "libx264", "-c:a", "flac", "-ac", channels],
-        );
-        let mut s = settings("replace", dir.path(), ENCODE);
-        s.output_container = container.to_string();
-        let (item, log) = run(&src, &s, false);
-        assert_eq!(item.status, QueueItemStatus::Done, "{channels}\n{log}");
-    }
+    assert_converted(&src, mp4_settings("replace", dir.path(), ENCODE));
 }
 
 /// A camera MOV with a timecode track, or with telemetry an MPEG-TS carrying a
@@ -973,7 +956,7 @@ fn make_camera_mov(path: &Path, telemetry: bool) {
 }
 
 #[test]
-fn a_lost_data_track_keeps_the_original() {
+fn a_data_track_left_behind_does_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -981,13 +964,9 @@ fn a_lost_data_track_keeps_the_original() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("g.ts");
         make_camera_mov(&src, true);
-        let before = std::fs::read(&src).unwrap();
         let mut s = settings("replace", dir.path(), ENCODE);
         s.output_container = container.to_string();
-        let (item, log) = run(&src, &s, false);
-        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-        assert!(log.contains("loses a data track"), "{log}");
-        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert_converted(&src, s);
     }
 }
 
@@ -1034,7 +1013,6 @@ fn compatibility_mode_output_is_h264_however_small_the_source() {
         );
         let mut s = settings("replace", dir.path(), COPY);
         s.compatibility_mode = true;
-        s.data_loss = "convert".into();
         (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{log}");
@@ -1073,7 +1051,7 @@ fn shown(path: &Path) -> String {
 }
 
 #[test]
-fn styled_subtitles_keep_the_original_outside_compatibility_mode() {
+fn styled_subtitles_do_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -1081,11 +1059,7 @@ fn styled_subtitles_keep_the_original_outside_compatibility_mode() {
     let src = dir.path().join("a.mkv");
     let one_line = ASS.rsplit_once("Dialogue").unwrap().0;
     make_subbed(&src, "a.ass", one_line.as_bytes());
-    let before = std::fs::read(&src).unwrap();
-    let (item, log) = run(&src, &mp4_settings("replace", dir.path(), ENCODE), false);
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(log.contains("styling and positioning"), "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    assert_converted(&src, mp4_settings("replace", dir.path(), ENCODE));
 }
 
 #[test]
@@ -1105,8 +1079,6 @@ fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
         make_subbed(&src, name, subs.as_bytes());
         let mut s = settings("replace", dir.path(), threshold);
         s.compatibility_mode = true;
-        // The .ass file also loses its styling.
-        s.data_loss = "convert".into();
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
         // The MP4 starts at its audio's priming samples, 23ms before the picture.
@@ -1121,20 +1093,8 @@ fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
     }
 }
 
-/// Removes everything a run wrote beside `src`.
-fn only(dir: &Path, src: &Path) {
-    for entry in std::fs::read_dir(dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            std::fs::remove_dir_all(path).unwrap();
-        } else if path != src {
-            std::fs::remove_file(path).unwrap();
-        }
-    }
-}
-
 #[test]
-fn compatibility_mode_replaces_styled_subtitles_and_fonts_only_when_accepted() {
+fn styled_subtitles_and_fonts_do_not_keep_the_original_in_compatibility_mode() {
     if !setup() {
         return;
     }
@@ -1147,29 +1107,8 @@ fn compatibility_mode_replaces_styled_subtitles_and_fonts_only_when_accepted() {
     std::fs::remove_file(ass).unwrap();
     let mut s = settings("replace", dir.path(), ENCODE);
     s.compatibility_mode = true;
-    let before = std::fs::read(&src).unwrap();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    only(dir.path(), &src);
-
-    s.data_loss = "keep".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    for loss in ["fonts, colours and positions", "Attached files"] {
-        assert!(log.contains(loss), "{log}");
-    }
-    only(dir.path(), &src);
-
-    s.data_loss = "convert".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(!src.exists(), "{log}");
-    assert!(
-        shown(&dir.path().join("f.mp4")).contains("meanwhile"),
-        "{log}"
-    );
+    let out = assert_converted(&src, s);
+    assert!(shown(&out.path().join("f.mp4")).contains("meanwhile"));
 }
 
 /// PQ (HDR10) or HLG, by its transfer name.
@@ -1190,45 +1129,25 @@ fn make_hdr(path: &Path, transfer: &str) {
 }
 
 #[test]
-fn hdr_becomes_standard_range_only_when_accepted() {
+fn hdr_that_becomes_standard_range_does_not_keep_the_original() {
     if !setup() {
         return;
     }
     for transfer in ["smpte2084", "arib-std-b67"] {
         // Compatibility mode, then HDR unticked.
         for (compat, pix_fmt) in [(true, "p010le"), (false, "yuv420p")] {
-            let case = format!("{transfer} compat={compat}");
             let dir = tempfile::tempdir().unwrap();
             let src = dir.path().join("h.mkv");
             make_hdr(&src, transfer);
-            let before = std::fs::read(&src).unwrap();
             let mut s = settings("replace", dir.path(), ENCODE);
             (s.compatibility_mode, s.pix_fmt) = (compat, pix_fmt.into());
-
-            // Unanswered, as for a file added after the question.
-            let (item, log) = run(&src, &s, false);
-            assert_eq!(item.status, QueueItemStatus::OriginalKept, "{case}\n{log}");
-            assert!(std::fs::read(&src).unwrap() == before, "{case}\n{log}");
-            only(dir.path(), &src);
-
-            s.data_loss = "keep".into();
-            let (item, log) = run(&src, &s, false);
-            assert_eq!(item.status, QueueItemStatus::Done, "{case}\n{log}");
-            assert!(std::fs::read(&src).unwrap() == before, "{case}\n{log}");
-            assert!(log.contains("standard range"), "{case}\n{log}");
-            only(dir.path(), &src);
-
-            s.data_loss = "convert".into();
-            let (item, log) = run(&src, &s, false);
-            assert_eq!(item.status, QueueItemStatus::Done, "{case}\n{log}");
-            let out = dir.path().join(if compat { "h.mp4" } else { "h.mkv" });
-            assert!(std::fs::read(out).unwrap() != before, "{case}\n{log}");
+            assert_converted(&src, s);
         }
     }
 }
 
 #[test]
-fn hdr_that_is_kept_is_not_listed_as_lost() {
+fn hdr_that_is_kept_replaces_the_original() {
     if !setup() {
         return;
     }
@@ -1239,10 +1158,9 @@ fn hdr_that_is_kept_is_not_listed_as_lost() {
             let src = dir.path().join("h.mkv");
             make_hdr(&src, transfer);
             let mut s = settings("replace", dir.path(), threshold);
-            (s.pix_fmt, s.data_loss) = ("p010le".into(), "keep".into());
+            s.pix_fmt = "p010le".into();
             let (item, log) = run(&src, &s, false);
             assert_eq!(item.status, QueueItemStatus::Done, "{case}\n{log}");
-            assert!(!log.contains("standard range"), "{case}\n{log}");
             assert_eq!(video_files(dir.path()), ["h.mkv"], "{case}\n{log}");
         }
     }
@@ -1274,10 +1192,10 @@ fn make_mastered(path: &Path) {
     make(path, VIDEO, &args);
 }
 
-/// Whichever builds of ffmpeg and encoder run, an original with static HDR
-/// metadata goes only if the new file has it too.
+/// Every supported ffmpeg gives libx265 the values; an encoder that cannot take
+/// them does not keep the original.
 #[test]
-fn hdr_brightness_limits_are_carried_or_the_original_stays() {
+fn hdr_brightness_limits_are_carried_where_the_encoder_takes_them() {
     if !setup() {
         return;
     }
@@ -1285,7 +1203,6 @@ fn hdr_brightness_limits_are_carried_or_the_original_stays() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("m.mkv");
         make_mastered(&src);
-        let before = std::fs::read(&src).unwrap();
         let had = hdr_static(&src);
         assert!(had.mastering.is_some() && had.light == Some((1000, 400)));
         let mut s = settings("replace", dir.path(), ENCODE);
@@ -1293,24 +1210,14 @@ fn hdr_brightness_limits_are_carried_or_the_original_stays() {
             ("p010le".into(), encoder.into(), family.into());
 
         let (item, log) = run(&src, &s, false);
-        if std::fs::read(&src).unwrap() == before {
-            assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-            only(dir.path(), &src);
-            s.data_loss = "keep".into();
-            let (_, log) = run(&src, &s, false);
-            assert!(log.contains("brightness limits"), "{log}");
-            assert!(std::fs::read(&src).unwrap() == before, "{log}");
-            // Every supported ffmpeg takes them for libx265.
-            assert_ne!(encoder, "libx265", "{log}");
-        } else {
-            assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-            assert!(had.kept_in(&hdr_static(&src)), "{encoder}: {log}");
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        if encoder == "libx265" {
+            assert!(had.kept_in(&hdr_static(&src)), "{log}");
         }
     }
 }
 
-/// The trial encodes the format the file itself is encoded in: an odd width
-/// has no 4:2:0.
+/// An odd width has no 4:2:0.
 #[test]
 fn hdr_brightness_limits_survive_an_odd_full_colour_picture() {
     if !setup() {
@@ -1344,7 +1251,7 @@ fn hdr_brightness_limits_survive_an_odd_full_colour_picture() {
 }
 
 #[test]
-fn an_output_without_the_hdr_brightness_limits_keeps_the_original() {
+fn missing_hdr_brightness_limits_do_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -1354,77 +1261,43 @@ fn an_output_without_the_hdr_brightness_limits_keeps_the_original() {
     make_hdr(&out, "smpte2084");
     let sink = Sink::default();
     let control = Control(&sink);
-    let mut check = histv_lib::completeness::Check {
+    let check = histv_lib::completeness::Check {
         source: &src,
         output: &out,
         threads: 0,
         low_priority: false,
         webp: None,
-        compat: false,
-        may_lose_colour: false,
+        tonemapped: false,
         may_lose_fields: false,
-        accepted: Default::default(),
         duration_secs: 6.0,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let verify = |check: &histv_lib::completeness::Check| {
-        rt.block_on(histv_lib::completeness::verify(check, &control, &sink))
-    };
-    let why = verify(&check).unwrap_err();
-    assert!(why.contains("brightness limits"), "{why}");
-    check.accepted.insert(histv_lib::losses::Loss::HdrStatic);
-    verify(&check).unwrap();
+    rt.block_on(histv_lib::completeness::verify(&check, &control, &sink))
+        .unwrap();
 }
 
 /// AAC, which Compatibility mode writes, holds 96 kHz at most.
 #[test]
-fn sound_is_resampled_to_a_lower_rate_only_when_accepted() {
+fn sound_resampled_to_a_lower_rate_does_not_keep_the_original() {
     if !setup() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("r.mkv");
-    let sound = |rate: &str| {
-        let args = [
-            "-c:v",
-            "libx264",
-            "-af",
-            "aresample",
-            "-ar",
-            rate,
-            "-c:a",
-            "flac",
-        ];
-        make(&src, VIDEO, &args);
-        std::fs::read(&src).unwrap()
-    };
-    let before = sound("192000");
+    let args = [
+        "-c:v",
+        "libx264",
+        "-af",
+        "aresample",
+        "-ar",
+        "192000",
+        "-c:a",
+        "flac",
+    ];
+    make(&src, VIDEO, &args);
     let mut s = settings("replace", dir.path(), ENCODE);
     s.compatibility_mode = true;
-
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    only(dir.path(), &src);
-
-    s.data_loss = "keep".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    assert!(log.contains("lower sample rate"), "{log}");
-    only(dir.path(), &src);
-
-    s.data_loss = "convert".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(!src.exists(), "{log}");
-    only(dir.path(), &src);
-
-    sound("96000");
-    s.data_loss = "keep".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(!src.exists() && !log.contains("lower sample rate"), "{log}");
+    assert_converted(&src, s);
 }
 
 #[test]
@@ -1472,7 +1345,6 @@ fn compatibility_mode_output_is_8_bit_420_however_small_the_source() {
         assert_eq!(pixel_format(&src), format);
         let mut s = settings("replace", dir.path(), COPY);
         s.compatibility_mode = true;
-        s.data_loss = "convert".into();
         (s.qp_i, s.qp_p, s.crf_val) = (quantiser, quantiser, quantiser);
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{format}\n{log}");
@@ -1481,7 +1353,7 @@ fn compatibility_mode_output_is_8_bit_420_however_small_the_source() {
 }
 
 #[test]
-fn compatibility_mode_takes_full_colour_only_when_accepted() {
+fn full_colour_does_not_keep_the_original_in_compatibility_mode() {
     if !setup() {
         return;
     }
@@ -1489,20 +1361,10 @@ fn compatibility_mode_takes_full_colour_only_when_accepted() {
     let src = dir.path().join("h.mp4");
     let video = ["-c:v", "libx264", "-pix_fmt", "yuv444p", "-c:a", "aac"];
     make(&src, VIDEO, &video);
-    let before = std::fs::read(&src).unwrap();
     let mut s = settings("replace", dir.path(), ENCODE);
     s.compatibility_mode = true;
-    s.data_loss = "keep".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    assert!(log.contains("sharp coloured edges"), "{log}");
-    only(dir.path(), &src);
-
-    s.data_loss = "convert".into();
-    let (item, log) = run(&src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert_eq!(pixel_format(&src), "yuv420p", "{log}");
+    let out = assert_converted(&src, s);
+    assert_eq!(pixel_format(&out.path().join("h.mp4")), "yuv420p");
 }
 
 #[test]
@@ -1623,6 +1485,10 @@ fn a_transport_stream_cut_inside_a_packet_is_kept() {
                 assert_eq!(item.status, QueueItemStatus::OriginalKept, "{tag}");
                 assert!(log.contains("partway through a packet"), "{tag}");
                 assert!(std::fs::read(&src).unwrap() == damaged, "{tag}");
+                let folder = tempfile::tempdir().unwrap();
+                let s = settings("replace", dir.path(), ENCODE);
+                let (_, log) = run(&src, &deleting_source(&s, folder.path()), false);
+                assert!(std::fs::read(&src).ok() == Some(damaged), "{log}");
             }
         }
     }
@@ -1702,6 +1568,12 @@ fn picture_subtitles_are_left_out_of_mp4_and_the_original_is_kept() {
         // The overlapping lines are still merged beside the missing track.
         let got = shown(&output).replace(",023", ",000");
         assert!(got.contains("stays up\nmeanwhile"), "{got}\n{log}");
+
+        std::fs::remove_file(output).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let (item, log) = run(&src, &deleting_source(&s, folder.path()), false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
     }
 }
 
@@ -1748,11 +1620,8 @@ fn a_picture_that_changes_size_partway_keeps_the_original() {
             .collect();
         let src = dir.path().join("r.ts");
         std::fs::write(&src, parts.concat()).unwrap();
-        let before = std::fs::read(&src).unwrap();
-        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
-        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-        assert!(std::fs::read(&src).unwrap() == before, "{log}");
-        assert!(log.contains("changes picture size"), "{log}");
+        let s = settings("replace", dir.path(), ENCODE);
+        assert_original_kept(&src, &s, "changes picture shape");
     }
 }
 
@@ -1899,12 +1768,40 @@ fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
     std::fs::write(path, whole).unwrap();
 }
 
+/// `s`, converting into a folder of its own and then deleting the original.
+fn deleting_source(s: &BatchSettings, folder: &Path) -> BatchSettings {
+    let mut s = s.clone();
+    s.output_mode = "folder".into();
+    s.output_folder = folder.to_string_lossy().into_owned();
+    s.delete_source = true;
+    s
+}
+
 fn assert_original_kept(src: &Path, s: &BatchSettings, why: &str) {
     let before = std::fs::read(src).unwrap();
-    let (item, log) = run(src, s, false);
-    assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
-    assert!(std::fs::read(src).unwrap() == before, "{log}");
-    assert!(log.contains(why), "{log}");
+    let folder = tempfile::tempdir().unwrap();
+    for s in [s.clone(), deleting_source(s, folder.path())] {
+        let (item, log) = run(src, &s, false);
+        assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+        assert!(std::fs::read(src).unwrap() == before, "{log}");
+        assert!(log.contains(why), "{log}");
+    }
+}
+
+/// Deletes the original after converting into a folder, then replaces it.
+/// Returns that folder, which holds the first of the two outputs.
+fn assert_converted(src: &Path, s: BatchSettings) -> tempfile::TempDir {
+    let before = std::fs::read(src).unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let (item, log) = run(src, &deleting_source(&s, folder.path()), false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(!src.exists(), "{log}");
+
+    std::fs::write(src, &before).unwrap();
+    let (item, log) = run(src, &s, false);
+    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+    assert!(std::fs::read(src).ok().as_ref() != Some(&before), "{log}");
+    folder
 }
 
 /// Intra refresh writes no keyframe after the first, so the new size starts on
@@ -1930,7 +1827,7 @@ fn a_picture_that_changes_size_between_keyframes_keeps_the_original() {
         // decodes without an error.
         spliced(&src, &[(&video(a), &args, 0), (&video(b), &args, 12)]);
         let s = settings("replace", dir.path(), ENCODE);
-        assert_original_kept(&src, &s, "changes picture size");
+        assert_original_kept(&src, &s, "changes picture shape");
     }
 }
 
@@ -1947,7 +1844,7 @@ fn a_pixel_aspect_that_changes_partway_keeps_the_original() {
         let args = |sar| ["-vf", sar, "-c:v", "mpeg2video", "-c:a", "aac"];
         spliced(&src, &[(video, &args(&a), 0), (video, &args(&b), 0)]);
         let s = settings("replace", dir.path(), ENCODE);
-        assert_original_kept(&src, &s, "pixel aspect");
+        assert_original_kept(&src, &s, "changes picture shape");
     }
 }
 
@@ -1962,7 +1859,7 @@ fn changing_audio(path: &Path, channels: &[&str]) {
 }
 
 #[test]
-fn audio_that_changes_to_more_channels_partway_keeps_the_original_when_transcoded() {
+fn audio_that_changes_to_more_channels_partway_does_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -1972,7 +1869,7 @@ fn audio_that_changes_to_more_channels_partway_keeps_the_original_when_transcode
         changing_audio(&src, channels);
         let mut s = settings("replace", dir.path(), ENCODE);
         s.audio_encoder = "aac".into();
-        assert_original_kept(&src, &s, "audio channels");
+        assert_converted(&src, s);
     }
 }
 
@@ -2156,7 +2053,7 @@ fn a_pixel_aspect_hidden_by_the_containers_keeps_the_original() {
             assert!(status.success());
             std::fs::remove_file(ts).unwrap();
             let s = settings("replace", dir.path(), ENCODE);
-            assert_original_kept(&src, &s, "pixel aspect");
+            assert_original_kept(&src, &s, "changes picture shape");
         }
     }
 }
@@ -2184,7 +2081,6 @@ fn the_check_reports_its_progress() {
         "Reading the original",
         "Checking the original",
         "Checking the original's picture",
-        "Checking the original's sound",
         "Decoding the new file",
     ] {
         let percents: Vec<f64> = seen.iter().filter(|c| c.0 == step).map(|c| c.1).collect();
@@ -2195,9 +2091,9 @@ fn the_check_reports_its_progress() {
 }
 
 /// The header gives the first part's depth, and the encode writes it all at
-/// that depth. A copy keeps each part's own.
+/// that depth.
 #[test]
-fn a_bit_depth_that_rises_partway_keeps_the_original() {
+fn a_bit_depth_that_rises_partway_does_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -2206,32 +2102,11 @@ fn a_bit_depth_that_rises_partway_keeps_the_original() {
     let args = |format| ["-c:v", "libx264", "-pix_fmt", format, "-c:a", "aac"];
     let (a, b) = (args("yuv420p"), args("yuv420p10le"));
     spliced(&src, &[(VIDEO, &a, 0), (VIDEO, &b, 0)]);
-    let s = settings("replace", dir.path(), ENCODE);
-    assert_original_kept(
-        &src,
-        &s,
-        "the output is 8-bit and the original is 10-bit partway",
-    );
-
-    std::fs::remove_file(dir.path().join("r.unverified.mkv")).unwrap();
-    let (item, log) = run(&src, &settings("replace", dir.path(), COPY), false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-}
-
-/// The source, and what the warning says the new file will be like.
-fn assert_converted_when_accepted(src: &Path, mut s: BatchSettings, says: &[&str]) {
-    s.data_loss = "convert".into();
-    let before = std::fs::read(src).unwrap();
-    let (item, log) = run(src, &s, false);
-    assert_eq!(item.status, QueueItemStatus::Done, "{log}");
-    assert!(std::fs::read(src).ok().as_ref() != Some(&before), "{log}");
-    for says in says {
-        assert!(log.contains(says), "{says}\n{log}");
-    }
+    assert_converted(&src, settings("replace", dir.path(), ENCODE));
 }
 
 #[test]
-fn accepted_picture_changes_are_converted() {
+fn the_same_shape_in_another_size_does_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -2241,35 +2116,16 @@ fn accepted_picture_changes_are_converted() {
     let video = |size| format!("testsrc2=s={size}:r=24:d=4");
     spliced(
         &src,
-        &[(&video("320x240"), &args, 0), (&video("640x360"), &args, 0)],
+        &[(&video("320x240"), &args, 0), (&video("640x480"), &args, 0)],
     );
-    let s = settings("replace", dir.path(), ENCODE);
-    assert_converted_when_accepted(&src, s, &["later parts are resized to the first size"]);
-
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("r.ts");
-    let video = "testsrc2=s=720x576:r=25:d=4";
-    let args = |sar| ["-vf", sar, "-c:v", "mpeg2video", "-c:a", "aac"];
-    let (a, b) = (args("setsar=16/15"), args("setsar=64/45"));
-    spliced(&src, &[(video, &a, 0), (video, &b, 0)]);
-    let s = settings("replace", dir.path(), ENCODE);
-    assert_converted_when_accepted(&src, s, &["later parts look stretched or squashed"]);
-
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("r.ts");
-    let args = |format| ["-c:v", "libx264", "-pix_fmt", format, "-c:a", "aac"];
-    let (a, b) = (args("yuv420p"), args("yuv420p10le"));
-    spliced(&src, &[(VIDEO, &a, 0), (VIDEO, &b, 0)]);
-    let s = settings("replace", dir.path(), ENCODE);
-    assert_converted_when_accepted(&src, s, &["Smooth colour gradients may show bands"]);
+    assert_converted(&src, settings("replace", dir.path(), ENCODE));
 }
 
 #[test]
-fn accepted_sound_changes_are_converted() {
+fn fewer_channels_do_not_keep_the_original() {
     if !setup() {
         return;
     }
-    let fewer = "Surround sound plays on fewer speakers";
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("s.mkv");
     make(
@@ -2277,60 +2133,13 @@ fn accepted_sound_changes_are_converted() {
         VIDEO,
         &["-c:v", "libx264", "-c:a", "flac", "-ac", "8"],
     );
-    let s = mp4_settings("replace", dir.path(), ENCODE);
-    assert_converted_when_accepted(&src, s, &[fewer]);
-
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("r.ts");
-    changing_audio(&src, &["2", "6"]);
-    let mut s = settings("replace", dir.path(), ENCODE);
-    s.audio_encoder = "aac".into();
-    assert_converted_when_accepted(&src, s, &[fewer]);
-
-    for (threshold, says) in [
-        (COPY, "it plays at the wrong speed and pitch"),
-        (ENCODE, "it plays at the wrong speed and pitch"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("r.ts");
-        changing_aac(&src, &[("2", "48000"), ("2", "44100")]);
-        let s = settings("replace", dir.path(), threshold);
-        assert_converted_when_accepted(&src, s, &[says]);
-    }
-}
-
-/// A copy whose sound does not decode is broken, whatever was accepted.
-#[test]
-fn accepted_changes_never_excuse_sound_that_does_not_decode() {
-    if !setup() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("r.ts");
-    changing_aac(&src, &[("6", "48000"), ("2", "48000")]);
-    let mut s = settings("replace", dir.path(), COPY);
-    s.data_loss = "convert".into();
-    assert_original_kept(&src, &s, "the new file does not decode");
-}
-
-#[test]
-fn an_accepted_cut_short_subtitle_line_is_converted() {
-    if !setup() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("s.mkv");
-    let subs =
-        b"1\n00:00:01,000 --> 00:00:05,000\nlong line\n\n2\n00:00:02,000 --> 00:00:03,000\nshort\n";
-    make_subbed(&src, "s.srt", subs);
-    let s = mp4_settings("replace", dir.path(), ENCODE);
-    assert_converted_when_accepted(&src, s, &["Some subtitle lines disappear early"]);
+    assert_converted(&src, mp4_settings("replace", dir.path(), ENCODE));
 }
 
 /// A transport stream whose header already states the later channel count: the
 /// encode still starts from the first.
 #[test]
-fn channels_the_header_states_but_the_first_frame_lacks_are_listed() {
+fn channels_the_first_frame_lacks_do_not_keep_the_original() {
     if !setup() {
         return;
     }
@@ -2342,7 +2151,7 @@ fn channels_the_header_states_but_the_first_frame_lacks_are_listed() {
     spliced(&src, &[(&part("0.5"), &two, 0), (&part("8"), &six, 0)]);
     let mut s = settings("replace", dir.path(), ENCODE);
     s.audio_encoder = "aac".into();
-    assert_converted_when_accepted(&src, s, &["Surround sound plays on fewer speakers"]);
+    assert_converted(&src, s);
 }
 
 /// AC-3 and E-AC-3 hold 5.1. Left to choose, ffmpeg 6.1 writes 5.0 of anything
@@ -2359,7 +2168,7 @@ fn more_than_six_channels_keep_the_bass_channel() {
         let args = ["-c:v", "libx264", "-c:a", "flac", "-af", &sound];
         make(&src, VIDEO, &args);
         let s = mp4_settings("replace", dir.path(), ENCODE);
-        assert_converted_when_accepted(&src, s, &["Surround sound plays on fewer speakers"]);
+        assert_converted(&src, s);
         let out = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "a", "-show_entries"])
             .args(["stream=channels,channel_layout", "-of", "csv=p=0"])
@@ -2391,10 +2200,8 @@ fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
         threads: 0,
         low_priority: false,
         webp: None,
-        compat: false,
-        may_lose_colour: false,
+        tonemapped: false,
         may_lose_fields: false,
-        accepted: Default::default(),
         duration_secs: 6.0,
     };
     let rt = tokio::runtime::Runtime::new().unwrap();

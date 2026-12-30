@@ -113,14 +113,12 @@ fn convert_to(source: &Path, out: &Path, extra: &[&str]) {
 
 async fn check(source: &Path, output: &Path) -> Result<(), String> {
     let check = Check {
-        accepted: Default::default(),
         source,
         output,
         threads: 0,
         low_priority: false,
         webp: None,
-        compat: false,
-        may_lose_colour: false,
+        tonemapped: false,
         may_lose_fields: false,
         duration_secs: 0.0,
     };
@@ -234,8 +232,6 @@ async fn replace(size: &str, encoders: &[EncoderInfo]) -> (QueueItemStatus, Stri
         force_local: false,
         full_colour: String::new(),
         interlaced: String::new(),
-        data_loss: "ask".into(),
-        listed_losses: None,
         video_encoder: "auto".into(),
         codec_family: "auto".into(),
         audio_encoder: "auto".into(),

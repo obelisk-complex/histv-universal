@@ -98,30 +98,6 @@ const TRACK_OWN: [&str; 11] = [
     "reel_name",
 ];
 
-/// The same language under ISO 639-2's two codes.
-const LANGUAGE_PAIRS: [(&str, &str); 20] = [
-    ("alb", "sqi"),
-    ("arm", "hye"),
-    ("baq", "eus"),
-    ("bur", "mya"),
-    ("chi", "zho"),
-    ("cze", "ces"),
-    ("dut", "nld"),
-    ("fre", "fra"),
-    ("geo", "kat"),
-    ("ger", "deu"),
-    ("gre", "ell"),
-    ("ice", "isl"),
-    ("mac", "mkd"),
-    ("mao", "mri"),
-    ("may", "msa"),
-    ("per", "fas"),
-    ("rum", "ron"),
-    ("slo", "slk"),
-    ("tib", "bod"),
-    ("wel", "cym"),
-];
-
 /// Every ISO 639-1 code, each followed by its ISO 639-2 one.
 const SHORT_LANGUAGES: &str = "\
      aa aar ab abk ae ave af afr ak aka am amh an arg ar ara as asm av ava ay aym \
@@ -336,200 +312,21 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
     Ok(parse(&out.stdout))
 }
 
-fn same_language(a: &str, b: &str) -> bool {
-    a == b
-        || LANGUAGE_PAIRS
-            .iter()
-            .any(|&(x, y)| (a, b) == (x, y) || (a, b) == (y, x))
-}
-
-/// The moment an ISO 8601 time names, to the second, as MP4 holds it: seconds
-/// on a scale of its own, good for comparing two of them.
-fn instant(time: &str) -> Option<i64> {
-    let number = |from: usize, to: usize| time.get(from..to)?.parse::<i64>().ok();
-    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
-    let seconds = number(11, 13)? * 3600 + number(14, 16)? * 60 + number(17, 19)?;
-    // What follows: a fraction, then "Z" or the offset from UTC.
-    let zone = time
-        .get(19..)?
-        .trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
-    let offset = match zone.split_at_checked(1)? {
-        ("Z", "") => 0,
-        (sign @ ("+" | "-"), digits) => {
-            let digits = digits.replace(':', "");
-            let both: i64 = digits.parse().ok().filter(|_| digits.len() == 4)?;
-            let offset = (both / 100) * 3600 + (both % 100) * 60;
-            if sign == "+" {
-                offset
-            } else {
-                -offset
-            }
-        }
-        _ => return None,
-    };
-    // Days since a fixed date, in the Gregorian calendar.
-    let (year, month) = if month > 2 {
-        (year, month - 3)
-    } else {
-        (year - 1, month + 9)
-    };
-    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day;
-    Some(days * 86_400 + seconds - offset)
-}
-
-/// Latitude, longitude and altitude (0 if not given) of an ISO 6709 point.
-fn point(location: &str) -> Option<[f64; 3]> {
-    let text = location.trim().trim_end_matches('/');
-    let starts: Vec<usize> = text.match_indices(['+', '-']).map(|(i, _)| i).collect();
-    if starts.first() != Some(&0) || !(2..=3).contains(&starts.len()) {
-        return None;
-    }
-    let mut point = [0.0; 3];
-    for (n, &start) in starts.iter().enumerate() {
-        let end = starts.get(n + 1).copied().unwrap_or(text.len());
-        point[n] = text[start..end].parse().ok()?;
-    }
-    Some(point)
-}
-
-/// Whether `has` says what `had` did, though a muxer may write it another way.
-fn same_value(key: &str, had: &str, has: &str) -> bool {
-    let (had, has) = (had.trim(), has.trim());
-    if had == has {
-        return true;
-    }
-    match key.to_ascii_lowercase().as_str() {
-        RECORDED => instant(had).is_some_and(|t| instant(has) == Some(t)),
-        // movenc holds these in 16.16 fixed point.
-        "location" | "location-eng" => point(had)
-            .zip(point(has))
-            .is_some_and(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001)),
-        "track" | "disc" | "season_number" | "episode_sort" => {
-            let numbers = |v: &str| {
-                v.split('/')
-                    .map(|n| n.trim().parse::<u32>().ok())
-                    .collect::<Option<Vec<_>>>()
-            };
-            numbers(had).is_some_and(|n| numbers(has) == Some(n))
-        }
-        _ => false,
-    }
-}
-
-/// `Err` names the first tag, track name or language of `source` that `output`
-/// does not have.
+/// `Err` names the first forced mark of `source` that `output` does not have.
+/// Other tags, names, languages and chapters may be left behind.
 pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
-    for (key, value) in &source.file {
-        if !source.mp4 && key.eq_ignore_ascii_case(RECORDED) {
-            continue;
-        }
-        // Matroska writes a key's spaces as underscores.
-        let name = key.replace(' ', "_");
-        let kept = output.file.iter().any(|(k, v)| {
-            k.replace(' ', "_").eq_ignore_ascii_case(&name) && same_value(key, value, v)
-        });
-        if !kept {
-            return Err(format!("the output loses the {key} tag"));
-        }
-    }
     for (kind, word) in [('v', "video"), ('a', "audio"), ('s', "subtitle")] {
         let pairs = source.of(kind).zip(output.of(kind));
         for (n, (had, has)) in pairs.enumerate() {
-            let name = had.name(source.mp4).trim();
-            if !name.is_empty() && has.title.trim() != name && has.handler.trim() != name {
+            if had.flags.contains(&"forced") && !has.flags.contains(&"forced") {
                 return Err(format!(
-                    "the output loses the name of {word} track {}",
+                    "the output loses the forced flag of {word} track {}",
                     n + 1
                 ));
             }
-            if !had.language.is_empty() && !same_language(&had.code(), &has.code()) {
-                return Err(format!(
-                    "the output loses the language of {word} track {}",
-                    n + 1
-                ));
-            }
-            if let Some(flag) = had.flags.iter().find(|f| !has.flags.contains(f)) {
-                return Err(format!(
-                    "the output loses the {} flag of {word} track {}",
-                    flag.replace('_', " "),
-                    n + 1
-                ));
-            }
-            let lost = had.custom.iter().find(|(key, value)| {
-                !has.custom
-                    .iter()
-                    .any(|(k, v)| k.eq_ignore_ascii_case(key) && v == value)
-            });
-            if let Some((key, _)) = lost {
-                return Err(format!(
-                    "the output loses the {key} tag of {word} track {}",
-                    n + 1
-                ));
-            }
-        }
-    }
-    let mut shown = output.chapters.as_slice();
-    // The blank chapter `chapters::fill_start` puts ahead of a late first one.
-    let late = source
-        .chapters
-        .first()
-        .is_some_and(|c| c.start > CHAPTER_TOLERANCE_SECS);
-    if output.mp4 && late && shown.len() == source.chapters.len() + 1 {
-        if let Some((blank, rest)) = shown.split_first() {
-            if blank.title.is_empty() && blank.start <= CHAPTER_TOLERANCE_SECS {
-                shown = rest;
-            }
-        }
-    }
-    let (had, has) = (source.chapters.len(), shown.len());
-    if has < had {
-        return Err(format!("the output has {has} of {had} chapters"));
-    }
-    for (n, (had, has)) in source.chapters.iter().zip(shown).enumerate() {
-        if (had.start - has.start).abs() > CHAPTER_TOLERANCE_SECS {
-            return Err(format!(
-                "the output moves the start of chapter {} from {:.1}s to {:.1}s",
-                n + 1,
-                had.start,
-                has.start
-            ));
-        }
-        if !had.title.trim().is_empty() && had.title.trim() != has.title.trim() {
-            return Err(format!("the output loses the title of chapter {}", n + 1));
         }
     }
     Ok(())
-}
-
-impl Tags {
-    /// What is still asked of an output once `accepted` is given up.
-    pub(crate) fn accepting(&self, accepted: &crate::losses::Losses) -> Tags {
-        use crate::losses::Loss;
-        let mut tags = self.clone();
-        if accepted.contains(&Loss::PictureSubtitles) {
-            tags.tracks
-                .retain(|t| !crate::completeness::BITMAP_SUBTITLES.contains(&t.codec.as_str()));
-        }
-        if accepted.contains(&Loss::ForcedMarks) {
-            for track in &mut tags.tracks {
-                track.flags.retain(|f| *f != "forced");
-            }
-        }
-        if accepted.contains(&Loss::Chapters) {
-            tags.chapters.clear();
-        }
-        if accepted.contains(&Loss::Tags) {
-            tags.file.clear();
-            for track in &mut tags.tracks {
-                track.title.clear();
-                track.handler.clear();
-                track.language.clear();
-                track.flags.retain(|f| *f == "forced");
-                track.custom.clear();
-            }
-        }
-        tags
-    }
 }
 
 /// Arguments that keep, in what ffmpeg writes from a file with `tags`, what it
@@ -643,136 +440,6 @@ mod tests {
         parse(json.as_bytes())
     }
 
-    /// Muxers write their own tags, which an output need not repeat.
-    #[test]
-    fn generated_tags_are_not_compared() {
-        let source = tags(
-            r#"{"format":{"format_name":"matroska,webm","tags":{"ENCODER":"x",
-            "creation_time":"2026-01-01","_STATISTICS_WRITING_APP":"mkvmerge",
-            "com.android.version":"14"}},
-            "streams":[{"codec_type":"audio","tags":{"language":"fre","BPS-eng":"9",
-            "handler_name":"SoundHandler"}}]}"#,
-        );
-        let output = tags(
-            r#"{"format":{"format_name":"mov,mp4,m4a"},
-            "streams":[{"codec_type":"audio","tags":{"language":"fra"}}]}"#,
-        );
-        assert_eq!(survive(&source, &output), Ok(()));
-    }
-
-    #[test]
-    fn a_camera_file_keeps_its_recording_time() {
-        let source = tags(
-            r#"{"format":{"format_name":"mov,mp4,m4a","tags":{"creation_time":"2026-01-01"}}}"#,
-        );
-        assert!(survive(&source, &Tags::default()).is_err());
-    }
-
-    /// What a muxer writes another way is the same tag.
-    #[test]
-    fn a_rewritten_value_is_not_a_lost_one() {
-        let source = tags(
-            r#"{"format":{"format_name":"mov,mp4,m4a","tags":{
-            "creation_time":"2020-05-05T10:00:00Z","track":"03/10","disc":"01",
-            "location":"+51.5074-000.1278+012.345/","My Key":"v ","title":"Film "}},
-            "streams":[{"codec_type":"audio","tags":{"title":"Surround "}}],
-            "chapters":[{"tags":{"title":"One "}}]}"#,
-        );
-        let output = tags(
-            r#"{"format":{"format_name":"matroska,webm","tags":{
-            "creation_time":"2020-05-05T10:00:00.000000Z","track":"3/10","disc":"1",
-            "location":"+51.5074-000.1278+12.344986/","MY_KEY":"v","title":"Film"}},
-            "streams":[{"codec_type":"audio","tags":{"handler_name":"Surround"}}],
-            "chapters":[{"tags":{"title":"One"}}]}"#,
-        );
-        assert_eq!(survive(&source, &output), Ok(()));
-        // An offset from UTC, across a leap day.
-        assert_eq!(
-            instant("2024-02-29T23:30:00-01:00"),
-            instant("2024-03-01T00:30:00.000000Z")
-        );
-        assert_eq!(
-            instant("2024-03-01T05:30:00+0530"),
-            instant("2024-03-01T00:00:00Z")
-        );
-    }
-
-    #[test]
-    fn a_changed_value_is_a_lost_one() {
-        let of = |key: &str, value: &str| {
-            tags(&format!(
-                r#"{{"format":{{"format_name":"mov,mp4,m4a","tags":{{"{key}":"{value}"}}}}}}"#
-            ))
-        };
-        for (key, had, has) in [
-            (
-                "creation_time",
-                "2020-05-05T10:00:00Z",
-                "2020-05-05T11:00:00Z",
-            ),
-            (
-                "creation_time",
-                "2020-03-01T00:00:00Z",
-                "2020-02-28T00:00:00Z",
-            ),
-            ("location", "+51.5074-000.1278/", "+51.5074+000.1278/"),
-            (
-                "location",
-                "+51.5074-000.1278+012.345/",
-                "+51.5074-000.1278/",
-            ),
-            ("track", "3/10", "3"),
-            ("compilation", "true", "0"),
-        ] {
-            assert!(
-                survive(&of(key, had), &of(key, has)).is_err(),
-                "{key} {had}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_output_without_every_chapter_is_refused() {
-        let two = tags(r#"{"chapters":[{"id":0},{"id":1}]}"#);
-        let one = tags(r#"{"chapters":[{"id":0}]}"#);
-        assert_eq!(
-            survive(&two, &one),
-            Err("the output has 1 of 2 chapters".to_string())
-        );
-        assert_eq!(survive(&one, &two), Ok(()));
-    }
-
-    #[test]
-    fn a_moved_chapter_start_is_refused_and_a_blank_one_ahead_allowed() {
-        let of = |mp4: bool, chapters: &[(f64, &str)]| Tags {
-            mp4,
-            chapters: chapters
-                .iter()
-                .map(|&(start, title)| Chapter {
-                    start,
-                    end: start + 1.0,
-                    title: title.into(),
-                })
-                .collect(),
-            ..Tags::default()
-        };
-        let source = of(false, &[(2.0, "One"), (4.0, "Two")]);
-        let moved = of(true, &[(0.0, "One"), (4.0, "Two")]);
-        assert_eq!(
-            survive(&source, &moved),
-            Err("the output moves the start of chapter 1 from 2.0s to 0.0s".to_string())
-        );
-        let filled = of(true, &[(0.0, ""), (2.0, "One"), (4.0, "Two")]);
-        assert_eq!(survive(&source, &filled), Ok(()));
-        let interior = of(true, &[(0.0, ""), (2.0, "One"), (5.0, "Two")]);
-        assert!(survive(&source, &interior).is_err());
-        // Sound that starts just ahead of the picture shifts every time.
-        assert_eq!(
-            survive(&source, &of(false, &[(2.023, "One"), (4.023, "Two")])),
-            Ok(())
-        );
-    }
-
     /// MP4Box writes 0 for a number it cannot read.
     #[test]
     fn mp4box_is_given_no_value_it_would_change() {
@@ -783,17 +450,6 @@ mod tests {
         assert_eq!(mp4box_tags(&source), "episode=5\n");
     }
 
-    #[test]
-    fn a_padded_season_or_episode_number_is_not_lost() {
-        let of = |season: &str, episode: &str| {
-            tags(&format!(
-                r#"{{"format":{{"tags":{{"season_number":"{season}","episode_sort":"{episode}"}}}}}}"#
-            ))
-        };
-        assert_eq!(survive(&of("01", "05"), &of("1", "5")), Ok(()));
-        assert!(survive(&of("01", "05"), &of("1", "6")).is_err());
-    }
-
     /// MP4Box writes all four bytes, but ffprobe reads the last one only.
     #[test]
     fn mp4box_is_given_whole_seasons_and_episodes() {
@@ -802,12 +458,35 @@ mod tests {
     }
 
     #[test]
-    fn accepting_tag_loss_still_asks_for_the_forced_mark() {
+    fn a_lost_forced_mark_keeps_the_original_and_lost_names_do_not() {
         let had = parse(
-            br#"{"streams":[{"codec_type":"subtitle","codec_name":"subrip",
+            br#"{"format":{"tags":{"title":"Film"}},
+                "streams":[{"codec_type":"subtitle","codec_name":"subrip",
+                "tags":{"title":"Signs","language":"eng"},
                 "disposition":{"forced":1,"default":1}}]}"#,
         );
-        let wanted = had.accepting(&crate::losses::Losses::from([crate::losses::Loss::Tags]));
-        assert_eq!(wanted.tracks[0].flags, ["forced"]);
+        let with = |forced: u8| {
+            let json = format!(
+                r#"{{"streams":[{{"codec_type":"subtitle","disposition":{{"forced":{forced}}}}}]}}"#
+            );
+            parse(json.as_bytes())
+        };
+        assert_eq!(survive(&had, &with(1)), Ok(()));
+        let why = survive(&had, &with(0)).unwrap_err();
+        assert!(why.contains("forced flag"), "{why}");
+    }
+
+    #[test]
+    fn tags_and_chapters_left_behind_do_not_keep_the_original() {
+        let had = tags(
+            r#"{"format":{"format_name":"mov,mp4,m4a","tags":{
+            "creation_time":"2026-01-01","title":"Film","My Key":"v"}},
+            "streams":[{"codec_type":"audio","tags":{"title":"Surround","language":"fre"},
+            "disposition":{"comment":1}}],
+            "chapters":[{"id":0,"tags":{"title":"One"}},{"id":1}]}"#,
+        );
+        assert_eq!(survive(&had, &Tags::default()), Ok(()));
+        let bare = tags(r#"{"streams":[{"codec_type":"audio"}]}"#);
+        assert_eq!(survive(&had, &bare), Ok(()));
     }
 }

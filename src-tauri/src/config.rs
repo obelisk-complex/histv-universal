@@ -1,3 +1,6 @@
+use crate::encoder::{
+    default_full_colour, default_interlaced, full_colour_choice, interlaced_choice,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -45,21 +48,18 @@ pub struct AppConfig {
     pub preserve_av1: bool,
     #[serde(default)]
     pub force_local: bool,
-    /// "ask", "preserve" or "fast".
-    #[serde(default = "ask")]
+    /// "preserve" or "fast".
+    #[serde(
+        default = "default_full_colour",
+        deserialize_with = "full_colour_choice"
+    )]
     pub full_colour: String,
-    /// "ask", "h264", "keep-codec" or "skip".
-    #[serde(default = "ask")]
+    /// "h264", "keep-codec" or "skip".
+    #[serde(default = "default_interlaced", deserialize_with = "interlaced_choice")]
     pub interlaced: String,
-    #[serde(default = "ask")]
-    pub data_loss: String,
     /// No settings were saved before this run.
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     pub first_run: bool,
-}
-
-fn ask() -> String {
-    "ask".to_string()
 }
 
 impl Default for AppConfig {
@@ -94,9 +94,8 @@ impl Default for AppConfig {
             compatibility_mode: false,
             preserve_av1: false,
             force_local: false,
-            full_colour: ask(),
-            interlaced: ask(),
-            data_loss: ask(),
+            full_colour: default_full_colour(),
+            interlaced: default_interlaced(),
             first_run: false,
         }
     }

@@ -1,4 +1,3 @@
-pub mod atoms;
 pub mod chapters;
 pub mod completeness;
 pub mod covers;
@@ -14,7 +13,6 @@ pub mod fidelity;
 pub mod hdr10plus_pipeline;
 pub mod hdr_static;
 pub mod hevc_utils;
-pub mod losses;
 pub mod mkv_tags;
 pub mod output_install;
 pub mod probe;
@@ -526,70 +524,8 @@ mod gui_commands {
             preserve_hdr: settings.pix_fmt == "p010le",
         };
         let mut warnings = encoder::preflight_scan(&q);
-        {
-            let detected = state.detected_video_encoders.read().await;
-            let name = encoder::resolve_file_settings("hevc", "mkv", &settings, &detected);
-            encoder::mark_vaapi_hdr10plus(&mut warnings, &q, out, &name.encoder_name).await;
-        }
         encoder::mark_kept_originals(&mut warnings, &q, out, &settings);
         Ok(warnings)
-    }
-
-    /// What the pending files would lose that the user can choose about.
-    #[tauri::command]
-    pub async fn encode_questions(
-        app: tauri::AppHandle,
-        state: tauri::State<'_, Arc<AppState>>,
-        settings: encoder::BatchRequest,
-    ) -> Result<fidelity::Questions, String> {
-        let settings = settings.into_batch_settings();
-        // Copies: probing a slow share must not hold up the queue.
-        let queue = state.queue.read().await.clone();
-        let detected = state.detected_video_encoders.read().await.clone();
-        STOP_READING.store(false, Ordering::SeqCst);
-        let sink = tauri_sink::TauriSink::new(app);
-        let control = Stoppable(&STOP_READING);
-        Ok(fidelity::questions(&queue, &settings, &detected, &control, &sink).await)
-    }
-
-    /// Stop the reading `encode_questions` does.
-    #[tauri::command]
-    pub async fn cancel_questions() -> Result<(), String> {
-        STOP_READING.store(true, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// Set by the Cancel button while files are read ahead of a batch.
-    static STOP_READING: AtomicBool = AtomicBool::new(false);
-
-    /// The reading ahead of a batch, which can only be cancelled.
-    struct Stoppable(&'static AtomicBool);
-
-    impl BatchControl for Stoppable {
-        fn should_cancel_current(&self) -> bool {
-            false
-        }
-        fn should_cancel_all(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
-        }
-        fn is_paused(&self) -> bool {
-            false
-        }
-        fn clear_cancel_current(&self) {}
-        fn overwrite_always(&self) -> bool {
-            false
-        }
-        fn set_overwrite_always(&self) {}
-        fn overwrite_prompt(&self, _: &str) -> String {
-            "no".into()
-        }
-        fn hw_fallback_offered(&self) -> bool {
-            false
-        }
-        fn set_hw_fallback_offered(&self) {}
-        fn fallback_prompt(&self, _: &str) -> String {
-            "no".into()
-        }
     }
 
     #[tauri::command]
@@ -975,8 +911,6 @@ pub fn run() {
             repair_tags,
             deep_repair_tags,
             preflight_check,
-            encode_questions,
-            cancel_questions,
             start_batch,
             cancel_current,
             cancel_all,
