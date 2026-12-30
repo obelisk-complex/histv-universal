@@ -1,5 +1,6 @@
 pub mod chapters;
 pub mod completeness;
+pub mod copy_faults;
 pub mod covers;
 pub mod disk_monitor;
 #[cfg(feature = "dovi")]
@@ -79,6 +80,7 @@ pub struct AppState {
 #[cfg(feature = "custom-protocol")]
 mod gui_commands {
     use super::*;
+    use crate::copy_faults::{self, CopyFault};
     use crate::events::IndexMappingSink;
     use tauri::Emitter;
 
@@ -529,6 +531,40 @@ mod gui_commands {
         Ok(warnings)
     }
 
+    /// The pending files whose copy is known to come out wrong, when the
+    /// settings would then remove the original.
+    #[tauri::command]
+    pub async fn unclean_copies(
+        state: tauri::State<'_, Arc<AppState>>,
+        settings: encoder::BatchRequest,
+    ) -> Result<Vec<UncleanCopy>, String> {
+        let settings = settings.into_batch_settings();
+        let pending: Vec<_> = {
+            let q = state.queue.read().await;
+            let pending = q.iter().filter(|i| i.status == QueueItemStatus::Pending);
+            pending.cloned().collect()
+        };
+        let mut found = Vec::new();
+        for item in pending {
+            let fault = copy_faults::planned(&item.full_path, &item.probe, &settings).await;
+            // One that could not be read is kept, and there is nothing to ask.
+            if let Some(fault) = fault.filter(|f| !matches!(f, CopyFault::Unread(_))) {
+                found.push(UncleanCopy {
+                    file_name: item.file_name,
+                    fault: fault.to_string(),
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct UncleanCopy {
+        file_name: String,
+        fault: String,
+    }
+
     #[tauri::command]
     pub async fn start_batch(
         app: tauri::AppHandle,
@@ -912,6 +948,7 @@ pub fn run() {
             repair_tags,
             deep_repair_tags,
             preflight_check,
+            unclean_copies,
             start_batch,
             cancel_current,
             cancel_all,

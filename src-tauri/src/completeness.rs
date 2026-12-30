@@ -54,6 +54,8 @@ pub struct Check<'a> {
     pub tonemapped: bool,
     /// The user chose a codec that drops the interlacing.
     pub may_lose_fields: bool,
+    /// The user chose a copy that shows what the source hides.
+    pub shows_hidden: bool,
     /// The picture was encoded and not copied.
     pub encoded_video: bool,
     /// The audio tracks of the source that were encoded and not copied.
@@ -214,8 +216,10 @@ pub async fn verify(
         .next()
         .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "mjpeg" | "webp"));
     // A copy into Matroska shows what a cut file hides, so one that hides
-    // more than `FIRST` covers keeps its original.
-    let past_hidden = check.encoded_video || check.output.extension().is_some_and(|e| e == "mp4");
+    // more than `FIRST` covers keeps its original, unless the user chose it.
+    let past_hidden = check.encoded_video
+        || check.shows_hidden
+        || check.output.extension().is_some_and(|e| e == "mp4");
     same_picture_size(check.source, check.output, animation, past_hidden, control).await?;
     // An MP4 header states one curve for the whole file.
     let one_curve =
@@ -742,6 +746,7 @@ pub(crate) async fn field_orders(
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs,
@@ -1033,6 +1038,7 @@ pub(crate) async fn audio_rates(
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs,
@@ -1992,6 +1998,7 @@ mod tests {
             webp: None,
             tonemapped: false,
             may_lose_fields: false,
+            shows_hidden: false,
             encoded_video,
             encoded_audio,
             duration_secs: 0.0,

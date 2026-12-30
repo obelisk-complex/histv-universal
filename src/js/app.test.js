@@ -51,6 +51,7 @@ const DIALOG_BUTTONS = {
   'modal-preflight': ['#pf-download', '#pf-continue', '#pf-cancel'],
   'modal-unknown-codec': ['#uc-continue', '#uc-cancel'],
   'modal-start-notice': ['#sn-ok'],
+  'modal-unclean': ['#uq-always', '#uq-keep', '#uq-copy', '#uq-transcode', '#uq-cancel'],
   'modal-ffmpeg-missing': ['#ffmpeg-dl-yes', '#ffmpeg-dl-no'],
 };
 
@@ -361,6 +362,166 @@ describe('Replace source confirmation', () => {
     await app.click('#rc-yes');
     assert.equal(app.dialogOpen(), true);
     assert.deepEqual(app.commands(), []);
+  });
+});
+
+describe('Files that do not copy cleanly', () => {
+  const MODE = 'input[name="output-mode"]:checked';
+  const found = () => Promise.resolve([
+    { fileName: 'film.avi', fault: 'Frames play out of order' },
+    { fileName: 'holiday.mp4', fault: '1.2 s of trimmed footage returns' },
+  ]);
+  // Delete source ticked and confirmed, then the dialog.
+  const atDialog = async (options = {}) => {
+    const app = loadApp({ ...options, replies: { unclean_copies: found, ...options.replies } });
+    app.run('setTimeout = fn => { fn(); return 0; };');
+    app.$('#sel-unclean').value = 'ask';
+    app.$('#chk-delete-source').checked = true;
+    await app.click('#btn-start');
+    await app.click('#dc-yes');
+    return app;
+  };
+  const asking = app => app.$('#modal-unclean').classList.contains('visible');
+  const sent = app => app.startCalls().map(c => c.args.settings.uncleanCopies);
+  const saved = app => app.calls.filter(c => c.command === 'save_config').map(c => c.args.config.uncleanCopies);
+
+  it('lists each file with its fault in one dialog before anything starts', async () => {
+    const app = await atDialog();
+    assert.equal(asking(app), true);
+    assert.equal(app.$('#modal-unclean-title').textContent, '2 files do not copy cleanly');
+    assert.equal(app.$('#unclean-files').textContent,
+      'film.avi: Frames play out of orderholiday.mp4: 1.2 s of trimmed footage returns');
+    assert.equal(app.startCalls().length, 0);
+  });
+
+  it('says "1 file does" for one', async () => {
+    const one = () => Promise.resolve([{ fileName: 'film.avi', fault: 'Frames play out of order' }]);
+    const app = await atDialog({ replies: { unclean_copies: one } });
+    assert.equal(app.$('#modal-unclean-title').textContent, '1 file does not copy cleanly');
+  });
+
+  it('puts keyboard focus on the button that keeps the originals', async () => {
+    const app = await atDialog();
+    assert.equal(app.doc.activeElement, app.$('#uq-keep'));
+  });
+
+  it('keeps Tab inside the dialog', async () => {
+    const app = await atDialog();
+    app.$('#uq-cancel').focus();
+    app.$('#modal-unclean').dispatch('keydown', { key: 'Tab' });
+    assert.equal(app.doc.activeElement, app.$('#uq-always'));
+    app.$('#modal-unclean').dispatch('keydown', { key: 'Tab', shiftKey: true });
+    assert.equal(app.doc.activeElement, app.$('#uq-cancel'));
+  });
+
+  for (const [how, cancel] of [['Cancel', app => app.click('#uq-cancel')], ['Escape', app => app.escape()]]) {
+    it(`starts nothing on ${how}, even with "Always do this" ticked, and asks again`, async () => {
+      const app = await atDialog();
+      app.$('#uq-always').checked = true;
+      await cancel(app);
+      assert.equal(asking(app), false);
+      assert.equal(app.startCalls().length, 0);
+      assert.equal(app.$('#btn-start').disabled, false);
+      assert.equal(app.$('#sel-unclean').value, 'ask');
+      await app.click('#btn-start');
+      await app.click('#dc-yes');
+      assert.equal(asking(app), true);
+      assert.equal(app.$('#uq-always').checked, false);
+    });
+  }
+
+  for (const [button, choice] of [['#uq-keep', 'keep'], ['#uq-copy', 'copy'], ['#uq-transcode', 'transcode']]) {
+    it(`starts with "${choice}" and saves nothing`, async () => {
+      const app = await atDialog();
+      await app.click(button);
+      assert.deepEqual(sent(app), [choice]);
+      assert.equal(app.$('#sel-unclean').value, 'ask');
+      assert.equal(saved(app).includes(choice), false);
+    });
+
+    it(`saves "${choice}" with "Always do this", and does not ask again`, async () => {
+      const app = await atDialog();
+      app.$('#uq-always').checked = true;
+      await app.click(button);
+      assert.equal(app.$('#sel-unclean').value, choice);
+      assert.equal(saved(app).at(-1), choice);
+      await app.emit('batch-started');
+      await app.emit('batch-finished', {});
+      await app.click('#btn-start');
+      await app.click('#dc-yes');
+      assert.equal(asking(app), false);
+      assert.deepEqual(sent(app), [choice, choice]);
+    });
+  }
+
+  it('gives files added to the batch the same answer', async () => {
+    const app = await atDialog();
+    await app.click('#uq-copy');
+    await app.finishBatch();
+    assert.equal(asking(app), false);
+    assert.deepEqual(sent(app), ['copy', 'copy']);
+  });
+
+  it('asks about an added file when the batch had none to ask about', async () => {
+    let calls = 0;
+    const later = () => (calls++ ? found() : Promise.resolve([]));
+    const app = await atDialog({ replies: { unclean_copies: later } });
+    assert.equal(asking(app), false);
+    await app.finishBatch();
+    assert.equal(asking(app), true);
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  it('forgets the answer at the next Start', async () => {
+    const app = await atDialog();
+    await app.click('#uq-copy');
+    await app.emit('batch-started');
+    await app.emit('batch-finished', {});
+    await app.click('#btn-start');
+    await app.click('#dc-yes');
+    assert.equal(asking(app), true);
+  });
+
+  it('asks in Replace mode', async () => {
+    const app = loadApp({ replies: { unclean_copies: found } });
+    app.$(MODE).value = 'replace';
+    app.$('#sel-unclean').value = 'ask';
+    await app.click('#btn-start');
+    await app.click('#rc-yes');
+    assert.equal(asking(app), true);
+  });
+
+  it('does not look when nothing would be removed', async () => {
+    const app = loadApp({ replies: { unclean_copies: found } });
+    app.$('#sel-unclean').value = 'ask';
+    await app.click('#btn-start');
+    assert.equal(asking(app), false);
+    assert.equal(app.commands().includes('unclean_copies'), false);
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  // The backend keeps the original of a file nobody was asked about.
+  it('starts with "ask" when the files could not be looked at', async () => {
+    const broken = () => Promise.reject(new Error('no ffprobe'));
+    const app = await atDialog({ replies: { unclean_copies: broken } });
+    assert.deepEqual(sent(app), ['ask']);
+  });
+
+  it('shows the saved setting and saves a change to it', async () => {
+    const app = loadApp({ replies: { get_config: () => Promise.resolve({ uncleanCopies: 'keep' }) } });
+    await app.run('loadConfig()');
+    assert.equal(app.$('#sel-unclean').value, 'keep');
+    app.run('setTimeout = fn => { fn(); return 0; };');
+    app.$('#sel-unclean').value = 'ask';
+    app.$('#sel-unclean').dispatch('change');
+    await app.settle();
+    assert.equal(saved(app).at(-1), 'ask');
+  });
+
+  it('asks by default', async () => {
+    const app = loadApp({ replies: { get_config: () => Promise.resolve({}) } });
+    await app.run('loadConfig()');
+    assert.equal(app.$('#sel-unclean').value, 'ask');
   });
 });
 

@@ -89,6 +89,7 @@
     const chkPreserveAv1  = $('#chk-preserve-av1');
     const selFullColour   = $('#sel-full-colour');
     const selInterlaced   = $('#sel-interlaced');
+    const selUnclean      = $('#sel-unclean');
     const chkCompat       = $('#chk-compat');
     const progressBarContainer = $('#progress-bar-container');
     const batchProgressBarContainer = $('#batch-progress-bar-container');
@@ -235,6 +236,7 @@
         chkLowPriority.checked = cfg.lowPriority || false;
         txtOutputFolder.value = cfg.outputFolder || 'output';
         setOutputMode(cfg.outputMode || 'folder');
+        selUnclean.value = ['keep', 'copy', 'transcode'].includes(cfg.uncleanCopies) ? cfg.uncleanCopies : 'ask';
         chkOverwrite.checked = cfg.overwrite || false;
         chkDeleteSource.checked = cfg.deleteSource || false;
         skipReplaceConfirm = cfg.skipReplaceConfirm === true;
@@ -298,6 +300,7 @@
             preserveAv1: chkPreserveAv1.checked,
             fullColour: selFullColour.value,
             interlaced: selInterlaced.value,
+            uncleanCopies: selUnclean.value || 'ask',
             threads: parseInt(numThreads.value, 10) || 0,
             lowPriority: chkLowPriority.checked,
             logDrawerOpen: bottomPanelBody.classList.contains('open'),
@@ -530,7 +533,7 @@
       return onWhite >= onBlack ? '#ffffff' : '#000000';
     }
 
-    for (const el of [selFullColour, selInterlaced]) {
+    for (const el of [selFullColour, selInterlaced, selUnclean]) {
       el.addEventListener('change', scheduleConfigSave);
     }
 
@@ -2446,6 +2449,7 @@
         forceLocal: chkForceLocal.checked,
         fullColour: selFullColour.value,
         interlaced: selInterlaced.value,
+        uncleanCopies: uncleanChoice(),
       };
     }
 
@@ -2455,6 +2459,37 @@
     // The same for replacing sources, and the saved "Don't ask again".
     let replaceConfirmed = false;
     let skipReplaceConfirm = false;
+
+    // The answer given for this batch to files that do not copy cleanly.
+    let uncleanAnswer = null;
+
+    function uncleanChoice() {
+      const saved = selUnclean.value;
+      return saved && saved !== 'ask' ? saved : uncleanAnswer || 'ask';
+    }
+
+    // False when the dialog was closed without a choice.
+    async function settleUncleanCopies() {
+      const removes = getOutputMode() === 'replace' || chkDeleteSource.checked;
+      if (!removes || uncleanChoice() !== 'ask') return true;
+      let files;
+      try {
+        files = await invoke('unclean_copies', { settings: batchSettings() });
+      } catch (e) {
+        // The batch then keeps the original of each such file.
+        appendLog('WARNING: Could not check for files that do not copy cleanly: ' + e);
+        return true;
+      }
+      if (!files || files.length === 0) return true;
+      const answer = await showUncleanDialog(files);
+      if (!answer) return false;
+      uncleanAnswer = answer.choice;
+      if (answer.always) {
+        selUnclean.value = answer.choice;
+        scheduleConfigSave();
+      }
+      return true;
+    }
 
     // Replace mode never starts without one of the two.
     function replaceRefused() {
@@ -2506,6 +2541,7 @@
     // which then has to end it.
     async function prepareBatch(skipDeleteConfirm, continuing) {
       if (!continuing) {
+        uncleanAnswer = null;
         replaceConfirmed = false;
         if (getOutputMode() === 'replace' && !skipReplaceConfirm) {
           if (!await showReplaceConfirm()) return false;
@@ -2548,6 +2584,8 @@
           console.error('Preflight check error:', e);
         }
       }
+
+      if (!await settleUncleanCopies()) return false;
 
       // Check for unknown/empty codecs in pending items
       const knownCodecs = ['h264', 'hevc', 'h265', 'av1', 'mpeg2video', 'mpeg4', 'vc1',
@@ -2753,6 +2791,9 @@
           case 'modal-preflight':
             $('#pf-cancel').click();
             break;
+          case 'modal-unclean':
+            $('#uq-cancel').click();
+            break;
           case 'modal-countdown':
             $('#cd-cancel').click();
             break;
@@ -2843,6 +2884,39 @@
         function onNo()  { cleanup(); resolve(false); }
         yesBtn.addEventListener('click', onYes);
         noBtn.addEventListener('click', onNo);
+      });
+    }
+
+    // Resolves with { choice, always }, or null when closed without one.
+    function showUncleanDialog(files) {
+      return new Promise((resolve) => {
+        const modal = $('#modal-unclean');
+        $('#modal-unclean-title').textContent =
+          `${files.length} ${files.length === 1 ? 'file does' : 'files do'} not copy cleanly`;
+        $('#unclean-files').replaceChildren(...files.map(f => {
+          const row = document.createElement('li');
+          row.textContent = `${f.fileName}: ${f.fault}`;
+          return row;
+        }));
+        const always = $('#uq-always');
+        always.checked = false;
+        modal.classList.add('visible');
+        trapFocusInModal(modal);
+        // A repeated Enter from the Start button must lose nothing.
+        $('#uq-keep').focus();
+        const buttons = [['#uq-keep', 'keep'], ['#uq-copy', 'copy'],
+          ['#uq-transcode', 'transcode'], ['#uq-cancel', null]]
+          .map(([id, choice]) => {
+            const button = $(id);
+            const onClick = () => {
+              releaseFocusTrap(modal);
+              modal.classList.remove('visible');
+              for (const [b, fn] of buttons) b.removeEventListener('click', fn);
+              resolve(choice && { choice, always: always.checked });
+            };
+            return [button, onClick];
+          });
+        for (const [b, fn] of buttons) b.addEventListener('click', fn);
       });
     }
 

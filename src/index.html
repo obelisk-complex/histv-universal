@@ -246,6 +246,16 @@
               </select>
             </div>
 
+            <div class="form-row">
+              <label for="sel-unclean">Files that do not copy cleanly</label>
+              <select id="sel-unclean">
+                <option value="ask">Ask</option>
+                <option value="keep">Keep originals</option>
+                <option value="copy">Copy and remove originals</option>
+                <option value="transcode">Fix by transcoding</option>
+              </select>
+            </div>
+
             <div class="section-header">Performance</div>
 
             <div class="form-row">
@@ -450,6 +460,26 @@
           <button class="btn btn-primary" id="pf-download">Download tools</button>
           <button class="btn" id="pf-continue">Encode anyway</button>
           <button class="btn" id="pf-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ═══ Modal: Files that do not copy cleanly ═══ -->
+    <div class="modal-overlay" id="modal-unclean" role="dialog" aria-modal="true" aria-labelledby="modal-unclean-title" aria-describedby="unclean-files">
+      <div class="modal-box modal-wide">
+        <div class="modal-title" id="modal-unclean-title">Files do not copy cleanly</div>
+        <div class="modal-body">
+          <ul id="unclean-files" class="unclean-files" tabindex="0" aria-label="Files"></ul>
+          <div class="checkbox-row">
+            <input type="checkbox" id="uq-always" />
+            <label for="uq-always">Always do this</label>
+          </div>
+        </div>
+        <div class="modal-buttons">
+          <button class="btn btn-primary" id="uq-keep">Keep originals</button>
+          <button class="btn" id="uq-copy">Copy and remove originals</button>
+          <button class="btn" id="uq-transcode">Fix by transcoding</button>
+          <button class="btn" id="uq-cancel">Cancel</button>
         </div>
       </div>
     </div>

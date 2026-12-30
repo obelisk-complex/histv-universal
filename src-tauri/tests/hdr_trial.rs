@@ -193,6 +193,8 @@ fn job(
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "mkv".into(),
+        choice: Default::default(),
+        fault: None,
     };
     let encoders = vec![EncoderInfo {
         name: encoder.into(),

@@ -133,6 +133,8 @@ exec sleep 60
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "auto".into(),
+        choice: Default::default(),
+        fault: None,
     };
     let task = tokio::spawn(async move {
         let encoders = [EncoderInfo {

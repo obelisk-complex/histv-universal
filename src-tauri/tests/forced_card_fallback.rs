@@ -156,6 +156,8 @@ case "$last" in *.mkv|*.mp4) printf encoded > "$last" ;; esac
                 audio_encoder: "auto".into(),
                 audio_cap: 640,
                 output_container: "auto".into(),
+                choice: Default::default(),
+                fault: None,
             };
             let encoders = [EncoderInfo {
                 name: encoder.into(),

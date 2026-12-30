@@ -1,4 +1,5 @@
 #[cfg(feature = "dovi")]
+use crate::copy_faults::{CopyChoice, CopyFault};
 use crate::dovi_pipeline;
 use crate::events::{BatchControl, EventSink};
 use crate::ffmpeg as ffbin;
@@ -1154,7 +1155,7 @@ pub(crate) fn encode_decision(
     let compat = settings.compatibility_mode;
     let tonemaps = probe.is_hdr && (settings.pix_fmt != "p010le" || compat);
     let not_compat = compat && !crate::probe::is_compat_video(std::path::Path::new(path));
-    if tonemaps || not_compat {
+    if tonemaps || not_compat || settings.avoids_fault() {
         encode_instead_of_copy(decision, &rc)
     } else {
         decision
@@ -1170,6 +1171,23 @@ pub(crate) fn copies_video(
 ) -> bool {
     let decision = encode_decision(path, probe, family, settings);
     matches!(decision, EncodeDecision::Copy)
+}
+
+/// The container `path` is written in, when its video is to be copied.
+pub(crate) fn planned_copy(
+    path: &str,
+    probe: &crate::probe::ProbeResult,
+    settings: &BatchSettings,
+) -> Option<&'static str> {
+    let source_ext = std::path::Path::new(path)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    // The family a source is read as does not depend on the encoders found.
+    let resolved = resolve_file_settings(&probe.video_codec, &source_ext, settings, &[]);
+    let preserve_hdr = settings.pix_fmt == "p010le";
+    copies_video(path, probe, &resolved.source_family, settings)
+        .then(|| resolve_output_ext(path, probe, settings, preserve_hdr))
 }
 
 /// Determine codec, encoder, container, and audio strategy for a single file
@@ -1483,6 +1501,9 @@ pub struct BatchRequest {
     pub full_colour: String,
     #[serde(default = "default_interlaced", deserialize_with = "interlaced_choice")]
     pub interlaced: String,
+    /// "keep", "copy" or "transcode". Anything else is "ask".
+    #[serde(default)]
+    pub unclean_copies: String,
     // GUI-only post-batch fields (not part of BatchSettings)
     #[serde(default)]
     pub show_toast: bool,
@@ -1583,6 +1604,10 @@ impl BatchRequest {
             force_local: self.force_local,
             full_colour: self.full_colour,
             interlaced: self.interlaced,
+            // The window asks before it starts. A file nobody was asked about
+            // keeps its original.
+            choice: CopyChoice::parse(&self.unclean_copies).unwrap_or(CopyChoice::Keep),
+            fault: None,
         }
     }
 }
@@ -1619,6 +1644,47 @@ pub struct BatchSettings {
     pub audio_encoder: String,
     pub audio_cap: u32,
     pub output_container: String,
+    /// For files that do not copy cleanly.
+    pub choice: CopyChoice,
+    /// The fault of the file being converted. The batch sets it per file.
+    pub fault: Option<CopyFault>,
+}
+
+impl BatchSettings {
+    /// Whether originals are replaced or deleted.
+    pub fn removes_originals(&self) -> bool {
+        self.output_mode == "replace" || self.delete_source
+    }
+
+    /// This file's original stays, because of its fault.
+    fn keeps_original(&self) -> bool {
+        match self.fault {
+            Some(CopyFault::Unread(_)) => true,
+            Some(_) => self.choice == CopyChoice::Keep,
+            None => false,
+        }
+    }
+
+    /// This file is encoded to avoid its fault.
+    fn avoids_fault(&self) -> bool {
+        self.fault.is_some() && self.choice == CopyChoice::Transcode
+    }
+
+    /// This file is copied knowing that hidden footage will show.
+    fn shows_hidden(&self) -> bool {
+        matches!(self.fault, Some(CopyFault::HiddenFootage { .. }))
+            && matches!(self.choice, CopyChoice::Copy | CopyChoice::Unasked)
+    }
+
+    /// Whether this file's original is to be replaced.
+    fn replaces(&self) -> bool {
+        self.output_mode == "replace" && !self.keeps_original()
+    }
+
+    /// Whether this file's original is to be deleted.
+    fn deletes(&self) -> bool {
+        self.delete_source && !self.keeps_original()
+    }
 }
 
 /// A profile 5 stream in MP4 needs a `dvhe` sample entry, which ffmpeg
@@ -1695,6 +1761,22 @@ impl MetadataLoss {
 fn incomplete_message(file_name: &str, why: &str, output: &std::path::Path) -> String {
     format!(
         "  WARNING: {file_name}: Original kept: {why} (output: {})",
+        output.display()
+    )
+}
+
+/// The reason for an original kept because its copy would not be clean.
+fn kept_by_choice_message(
+    file_name: &str,
+    settings: &BatchSettings,
+    output: &std::path::Path,
+) -> String {
+    let why = match &settings.fault {
+        Some(fault @ CopyFault::Unread(_)) => fault.to_string(),
+        _ => "you chose to keep it, as it does not copy cleanly".to_string(),
+    };
+    format!(
+        "  {file_name}: Original kept: {why} (output: {})",
         output.display()
     )
 }
@@ -2103,12 +2185,23 @@ async fn handle_post_encode(
         // Compatibility mode never puts back video it would not itself write.
         let keeps_source_video = !settings.compatibility_mode
             || crate::probe::is_compat_video(std::path::Path::new(item_full_path));
-        if dst_size > src_size + deadband
+        let mut remux = dst_size > src_size + deadband
             && src_size > 0
             && !is_image_source
             && !is_copy
             && keeps_source_video
-        {
+            && !settings.avoids_fault();
+        // Nor a copy with a fault where the original then goes.
+        if remux && settings.removes_originals() {
+            let path = std::path::Path::new(item_full_path);
+            if !matches!(crate::copy_faults::of(path, ext).await, Ok(None)) {
+                let msg = "  Output larger than source. Kept the encode: a copy of this file would not come out clean";
+                sink.log(msg);
+                write_log(log_writer, msg);
+                remux = false;
+            }
+        }
+        if remux {
             // The MP4 was for the encode. A copy of a Dolby Vision file goes
             // in the container asked for, or the file is left as it is.
             if queue[idx].probe.dovi_profile.is_some()
@@ -2429,7 +2522,7 @@ async fn handle_post_encode(
         }
 
         // The last step before the source can be removed or written over.
-        let delete_source = settings.delete_source && batch_control.delete_source_allowed();
+        let delete_source = settings.deletes() && batch_control.delete_source_allowed();
         let removes_source = is_replace_mode || (delete_source && loss.is_empty() && !input_staged);
         let incomplete = if removes_source {
             let msg = format!("  Checking the output against {}", queue[idx].file_name);
@@ -2457,6 +2550,7 @@ async fn handle_post_encode(
                         low_priority: settings.low_priority,
                         tonemapped: tonemaps && !copied,
                         may_lose_fields,
+                        shows_hidden: settings.shows_hidden(),
                         encoded_video: !copied,
                         encoded_audio: &encoded_audio,
                         duration_secs: item_duration_secs,
@@ -2584,7 +2678,7 @@ async fn handle_post_encode(
             );
         }
 
-        if input_staged && settings.delete_source && !is_replace_mode {
+        if input_staged && settings.deletes() && !is_replace_mode {
             let msg = "  Source kept: delete source does not remove files copied from a network share for encoding";
             sink.log(msg);
             write_log(log_writer, msg);
@@ -2612,8 +2706,7 @@ async fn handle_post_encode(
             };
             sink.log(&msg);
             write_log(log_writer, &msg);
-        } else if settings.delete_source && loss.is_empty() && !input_staged && output_file.exists()
-        {
+        } else if settings.deletes() && loss.is_empty() && !input_staged && output_file.exists() {
             // Normal delete-source mode. The box is read again: the check
             // above takes a while. Without the check, nothing is deleted.
             if !(delete_source && batch_control.delete_source_allowed()) {
@@ -2635,7 +2728,13 @@ async fn handle_post_encode(
             }
         }
 
-        if loss.is_empty() {
+        if loss.is_empty() && settings.keeps_original() {
+            let msg = kept_by_choice_message(&queue[idx].file_name, settings, output_file);
+            sink.log(&msg);
+            write_log(log_writer, &msg);
+            queue[idx].status = QueueItemStatus::OriginalKept;
+            sink.queue_item_updated(idx, "OriginalKept");
+        } else if loss.is_empty() {
             queue[idx].status = QueueItemStatus::Done;
             sink.queue_item_updated(idx, "Done");
         } else {
@@ -2676,12 +2775,28 @@ fn destination_path(item: &QueueItem, settings: &BatchSettings) -> std::path::Pa
         settings,
         settings.pix_fmt == "p010le",
     );
-    match settings.output_mode.as_str() {
+    let destination = match settings.output_mode.as_str() {
         "replace" => source_dir.to_path_buf(),
         "beside" => source_dir.join("output"),
         _ => std::path::PathBuf::from(&settings.output_folder),
     }
-    .join(format!("{}.{}", item.base_name, ext))
+    .join(format!("{}.{}", item.base_name, ext));
+    clear_of_source(destination, &item.full_path, settings)
+}
+
+/// Where an output goes in Replace mode when it has its source's name and the
+/// source stays: beside it, as other kept originals have theirs.
+fn clear_of_source(
+    destination: std::path::PathBuf,
+    source: &str,
+    settings: &BatchSettings,
+) -> std::path::PathBuf {
+    let kept = settings.output_mode == "replace" && settings.keeps_original();
+    if kept && may_be_same_file(&destination, std::path::Path::new(source)) {
+        crate::output_install::unverified_path(&destination)
+    } else {
+        destination
+    }
 }
 
 /// Removes an unfinished encode unless disarmed.
@@ -3127,7 +3242,7 @@ async fn encode_single_file(
     sink.queue_item_updated(idx, "Encoding");
 
     let ext = file_ext.as_str();
-    let is_replace_mode = settings.output_mode == "replace";
+    let is_replace_mode = settings.replaces();
 
     // Where the output finally lands: `sources` holds the paths from before
     // staging, so this is never the staged copy of a source.
@@ -3140,11 +3255,12 @@ async fn encode_single_file(
         _ => std::path::PathBuf::from(&settings.output_folder),
     }
     .join(format!("{}.{}", item_base_name, ext));
+    let destination = clear_of_source(destination, &sources[idx], settings);
     // A staged file encodes into its own local folder, which the wave loop
     // copies to `destination`. ffmpeg always writes to `temp_output_file`;
     // only a finished encode is renamed onto `output_file`.
     let output_file = match output_dir_override {
-        Some(d) => d.join(format!("{}.{}", item_base_name, ext)),
+        Some(d) => d.join(destination.file_name().unwrap_or_default()),
         None => destination.clone(),
     };
     if let Some(out_dir) = output_file.parent() {
@@ -3169,6 +3285,22 @@ async fn encode_single_file(
     let log_msg = format!("[{}/{}] {}", file_counter, total, item_file_name);
     sink.log(&log_msg);
     write_log(log_writer, &log_msg);
+    if let Some(fault) = &settings.fault {
+        let msg = match fault {
+            CopyFault::Unread(_) => format!("  {fault}. The original is kept"),
+            _ => format!(
+                "  Does not copy cleanly: {fault}. Choice: {}",
+                settings.choice
+            ),
+        };
+        sink.log(&msg);
+        write_log(log_writer, &msg);
+    }
+    for stream in &mut queue[idx].probe.audio_streams {
+        stream.trimmed = settings.avoids_fault()
+            && matches!(&settings.fault, Some(CopyFault::HiddenFootage { sound, .. })
+                if sound.contains(&stream.index));
+    }
 
     let decision = encode_decision(
         &item_full_path,
@@ -4694,8 +4826,7 @@ async fn run_encode_loop_impl(
         // to its destination. A file whose staging failed writes in place.
         let needs_local_output = settings.output_mode != "folder" || stage_folder_output;
         // (index, local folder, destination existed before the encode)
-        let mut awaiting_delivery: Vec<(usize, std::path::PathBuf, bool, MetadataLoss)> =
-            Vec::new();
+        let mut awaiting_delivery = Vec::new();
         let mut wave_out_dirs: Vec<std::path::PathBuf> = Vec::new();
 
         // ── Encode each file in this work unit ────────────────
@@ -4747,16 +4878,23 @@ async fn run_encode_loop_impl(
                 }
                 _ => None,
             };
+            let fault =
+                crate::copy_faults::planned(&queue[idx].full_path, &queue[idx].probe, settings)
+                    .await;
+            let file_settings = BatchSettings {
+                fault,
+                ..settings.clone()
+            };
             let mut original = queue[idx].clone();
             original.full_path.clone_from(&sources[idx]);
             let mut loss = MetadataLoss::default();
-            let destination = destination_path(&original, settings);
+            let destination = destination_path(&original, &file_settings);
             let dest_existed = destination.exists();
 
             let result = encode_single_file(
                 idx,
                 queue,
-                settings,
+                &file_settings,
                 item_out_dir.as_deref(),
                 detected_encoders,
                 preserve_hdr,
@@ -4782,7 +4920,8 @@ async fn run_encode_loop_impl(
             match result {
                 // Counted once it has been delivered.
                 EncodeFileResult::Done if item_out_dir.is_some() => {
-                    awaiting_delivery.extend(item_out_dir.map(|d| (idx, d, dest_existed, loss)));
+                    awaiting_delivery
+                        .extend(item_out_dir.map(|d| (idx, d, dest_existed, loss, file_settings)));
                 }
                 EncodeFileResult::Done => {
                     done_count += 1;
@@ -4806,13 +4945,13 @@ async fn run_encode_loop_impl(
         for (idx, mut ctx, original_path) in wave_staging_contexts.drain(..) {
             queue[idx].full_path = original_path;
             if let Some(pos) = awaiting_delivery.iter().position(|a| a.0 == idx) {
-                let (_, out_dir, dest_existed, loss) = awaiting_delivery.swap_remove(pos);
-                let destination = destination_path(&queue[idx], settings);
+                let (_, out_dir, dest_existed, loss, settings) = awaiting_delivery.swap_remove(pos);
+                let destination = destination_path(&queue[idx], &settings);
                 let local_output = out_dir.join(destination.file_name().unwrap_or_default());
                 // An output not known to be whole goes beside whatever is
                 // there, and removes nothing.
                 let destination = match loss.incomplete {
-                    Some(_) if settings.output_mode == "replace" || destination.exists() => {
+                    Some(_) if settings.replaces() || destination.exists() => {
                         crate::output_install::unverified_path(&destination)
                     }
                     _ => destination,
@@ -4830,7 +4969,7 @@ async fn run_encode_loop_impl(
                     source,
                     &destination,
                     dest_existed,
-                    settings.output_mode == "replace" && loss.incomplete.is_none(),
+                    settings.replaces() && loss.incomplete.is_none(),
                     &other_sources,
                     &sole_copies,
                     batch_control,
@@ -4850,10 +4989,16 @@ async fn run_encode_loop_impl(
                     Delivery::Delivered => {
                         done_count += 1;
                         let sole_copy_name = destination.to_string_lossy().into_owned();
+                        let kept =
+                            kept_by_choice_message(&queue[idx].file_name, &settings, &destination);
                         if !source.exists() || may_be_same_file(source, &destination) {
                             sole_copies.push(destination);
                         }
-                        if loss.is_empty() {
+                        if loss.is_empty() && settings.keeps_original() {
+                            sink.log(&kept);
+                            write_log(&mut log_writer, &kept);
+                            QueueItemStatus::OriginalKept
+                        } else if loss.is_empty() {
                             QueueItemStatus::Done
                         } else {
                             let msg = loss.kept_message(
@@ -5466,7 +5611,7 @@ async fn keep_picture_times(args: &mut Vec<String>, source: &str) {
 /// Whether the opening of `path` holds the mark DivX and Xvid leave on packed
 /// B-frames: "DivX", a version and build, then "p". A file that cannot be read
 /// counts as marked.
-fn marked_packed(path: &std::path::Path) -> bool {
+pub(crate) fn marked_packed(path: &std::path::Path) -> bool {
     use std::io::Read;
     let mut head = Vec::new();
     let read = std::fs::File::open(path).and_then(|f| f.take(1 << 20).read_to_end(&mut head));
@@ -5978,6 +6123,7 @@ fn copies_audio(
     container_ext: &str,
 ) -> bool {
     stream.resample_to.is_none()
+        && !stream.trimmed
         && match strategy {
             AudioStrategy::CopyCapped { cap_kbps } => {
                 stream.bitrate_kbps <= *cap_kbps
@@ -6060,7 +6206,9 @@ pub(crate) fn build_audio_args_from_probe(
                         };
                     // A track encoded for its rate is not raised to the cap.
                     let target_br = match stream.bitrate_kbps {
-                        had @ 1.. if stream.resample_to.is_some() => target_br.min(had),
+                        had @ 1.. if stream.resample_to.is_some() || stream.trimmed => {
+                            target_br.min(had)
+                        }
                         _ => target_br,
                     };
                     codec_args.extend([
@@ -7143,6 +7291,7 @@ mod tests {
             bitrate_kbps: 448,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7159,6 +7308,7 @@ mod tests {
             bitrate_kbps: 768,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7177,6 +7327,7 @@ mod tests {
             bitrate_kbps: 640,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7194,6 +7345,7 @@ mod tests {
             bitrate_kbps: 768,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7210,6 +7362,7 @@ mod tests {
             bitrate_kbps: 4000,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7225,6 +7378,7 @@ mod tests {
             bitrate_kbps: 256,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7240,6 +7394,7 @@ mod tests {
             bitrate_kbps: 768,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7257,6 +7412,7 @@ mod tests {
             bitrate_kbps: 448,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7274,6 +7430,7 @@ mod tests {
             bitrate_kbps: 768,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7300,6 +7457,7 @@ mod tests {
             bitrate_kbps: 0,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7318,6 +7476,7 @@ mod tests {
                 bitrate_kbps: 384,
                 wide_lfe: false,
                 resample_to: None,
+                trimmed: false,
             },
             AudioStreamInfo {
                 index: 1,
@@ -7325,6 +7484,7 @@ mod tests {
                 bitrate_kbps: 768,
                 wide_lfe: false,
                 resample_to: None,
+                trimmed: false,
             },
         ];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
@@ -7650,6 +7810,7 @@ mod tests {
             bitrate_kbps: 200,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7667,6 +7828,7 @@ mod tests {
             bitrate_kbps: 300,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7684,6 +7846,7 @@ mod tests {
             bitrate_kbps: 200,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -7701,6 +7864,7 @@ mod tests {
             bitrate_kbps: 800,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -8041,6 +8205,7 @@ mod tests {
             bitrate_kbps: 1509,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -8066,6 +8231,7 @@ mod tests {
             bitrate_kbps: 4000,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -8091,6 +8257,7 @@ mod tests {
             bitrate_kbps: 448,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let sink = NoopSink;
         let (_, codec_args) = build_audio_args_from_probe(
@@ -8116,6 +8283,7 @@ mod tests {
             bitrate_kbps: 1509,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -8134,6 +8302,7 @@ mod tests {
             bitrate_kbps: 4000,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -8151,6 +8320,7 @@ mod tests {
             bitrate_kbps: 1509,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CopyCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -8167,6 +8337,7 @@ mod tests {
             bitrate_kbps: 256,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };
         let sink = NoopSink;
@@ -8184,6 +8355,7 @@ mod tests {
                 bitrate_kbps: 256,
                 wide_lfe: false,
                 resample_to: None,
+                trimmed: false,
             },
             AudioStreamInfo {
                 index: 1,
@@ -8191,6 +8363,7 @@ mod tests {
                 bitrate_kbps: 1509,
                 wide_lfe: false,
                 resample_to: None,
+                trimmed: false,
             },
         ];
         let strategy = AudioStrategy::CompatCapped { cap_kbps: 640 };

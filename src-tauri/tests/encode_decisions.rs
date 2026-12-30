@@ -50,6 +50,8 @@ fn base_settings() -> BatchSettings {
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
         output_container: "auto".to_string(),
+        choice: Default::default(),
+        fault: None,
     }
 }
 

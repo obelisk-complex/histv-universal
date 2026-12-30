@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+use histv_lib::copy_faults::{self, CopyChoice, CopyFault};
 use histv_lib::encoder::{self, EncodeDecision, EncoderInfo};
 use histv_lib::events::EventSink;
 use histv_lib::queue::{self, QueueItem, QueueItemStatus};
@@ -404,6 +405,8 @@ fn file_settings(
             audio_encoder: args.audio.to_string(),
             audio_cap: args.audio_cap,
             output_container: args.container.to_string(),
+            choice: Default::default(),
+            fault: None,
         },
         detected_encoders,
     )
@@ -960,9 +963,11 @@ fn run_batch(
 
     // Build settings struct
     let output_folder_str = args.output.to_string_lossy().to_string();
-    let batch_settings = encoder::BatchSettings {
+    let mut batch_settings = encoder::BatchSettings {
         output_folder: output_folder_str.clone(),
         output_container: args.container.to_string(),
+        choice: CopyChoice::parse(&args.unclean_copies).unwrap_or_default(),
+        fault: None,
         output_mode: args.output_mode.to_string(),
         threshold: args.bitrate,
         qp_i: args.qp_i,
@@ -991,6 +996,13 @@ fn run_batch(
         interlaced: args.interlaced.clone(),
         force_local: false,
     };
+
+    if batch_settings.choice == CopyChoice::Unasked {
+        match rt.block_on(ask_about_unclean_copies(queue_items, &batch_settings)) {
+            Some(choice) => batch_settings.choice = choice,
+            None => return 2,
+        }
+    }
 
     // ── Wave-based remote staging + encoding loop ─────────────
 
@@ -1118,6 +1130,39 @@ fn run_batch(
     } else {
         0
     }
+}
+
+/// At a terminal, lists the files that do not copy cleanly and asks what to do
+/// with them. `None` when the batch is not to start.
+async fn ask_about_unclean_copies(
+    items: &[QueueItem],
+    settings: &encoder::BatchSettings,
+) -> Option<CopyChoice> {
+    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        return Some(CopyChoice::Unasked);
+    }
+    let mut found = Vec::new();
+    for item in items
+        .iter()
+        .filter(|i| i.status == QueueItemStatus::Pending)
+    {
+        let fault = copy_faults::planned(&item.full_path, &item.probe, settings).await;
+        if let Some(fault) = fault.filter(|f| !matches!(f, CopyFault::Unread(_))) {
+            found.push((&item.file_name, fault));
+        }
+    }
+    if found.is_empty() {
+        return Some(CopyChoice::Unasked);
+    }
+    let (noun, verb) = match found.len() {
+        1 => ("file", "does"),
+        _ => ("files", "do"),
+    };
+    eprintln!("\n  {} {noun} {verb} not copy cleanly:", found.len());
+    for (name, fault) in &found {
+        eprintln!("    {name}: {fault}");
+    }
+    batch_control::ask_copy_choice()
 }
 
 // ── Helper functions ───────────────────────────────────────────
@@ -1271,6 +1316,9 @@ fn merge_job_into_args(args: &mut cli::CliArgs, job: &cli::JobFile) {
     }
     if let Some(notice) = data_loss_notice(job) {
         eprintln!("{notice}");
+    }
+    if let Some(choice) = &job.unclean_copies {
+        args.unclean_copies = choice.clone();
     }
     if let Some(choice) = &job.interlaced {
         args.interlaced = choice.clone();

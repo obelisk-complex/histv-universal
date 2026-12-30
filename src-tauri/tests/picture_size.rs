@@ -120,6 +120,7 @@ async fn check(source: &Path, output: &Path) -> Result<(), String> {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs: 0.0,
@@ -239,6 +240,8 @@ async fn replace(size: &str, encoders: &[EncoderInfo]) -> (QueueItemStatus, Stri
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "auto".into(),
+        choice: Default::default(),
+        fault: None,
     };
     run_encode_loop(&sink, &Control, &mut queue, &settings, encoders, None, None).await;
     let log = sink.0.lock().unwrap().join("\n");

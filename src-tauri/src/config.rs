@@ -1,3 +1,4 @@
+use crate::copy_faults::CopyChoice;
 use crate::encoder::{
     default_full_colour, default_interlaced, full_colour_choice, interlaced_choice,
 };
@@ -59,6 +60,12 @@ pub struct AppConfig {
     /// "h264", "keep-codec" or "skip".
     #[serde(default = "default_interlaced", deserialize_with = "interlaced_choice")]
     pub interlaced: String,
+    /// "ask", "keep", "copy" or "transcode".
+    #[serde(
+        default = "default_unclean_copies",
+        deserialize_with = "unclean_copies_choice"
+    )]
+    pub unclean_copies: String,
     /// No settings were saved before this run.
     #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
     pub first_run: bool,
@@ -99,9 +106,23 @@ impl Default for AppConfig {
             force_local: false,
             full_colour: default_full_colour(),
             interlaced: default_interlaced(),
+            unclean_copies: default_unclean_copies(),
             first_run: false,
         }
     }
+}
+
+fn default_unclean_copies() -> String {
+    "ask".into()
+}
+
+/// A saved setting. Anything but a known choice asks.
+fn unclean_copies_choice<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Error> {
+    let saved = String::deserialize(value)?;
+    Ok(match CopyChoice::parse(&saved) {
+        Some(_) => saved,
+        None => default_unclean_copies(),
+    })
 }
 
 /// Get the directory where config.json lives.
@@ -281,6 +302,23 @@ mod tests {
         assert!(serde_json::to_string(&told)
             .unwrap()
             .contains(r#""startNoticeDismissed":true"#));
+    }
+
+    /// An older config, or an unknown value, asks.
+    #[test]
+    fn files_that_do_not_copy_cleanly_are_asked_about_until_a_choice_is_saved() {
+        for (saved, read) in [
+            (r#"{}"#, "ask"),
+            (r#"{"uncleanCopies":"delete"}"#, "ask"),
+            (r#"{"uncleanCopies":"keep"}"#, "keep"),
+            (r#"{"uncleanCopies":"copy"}"#, "copy"),
+            (r#"{"uncleanCopies":"transcode"}"#, "transcode"),
+        ] {
+            let config: AppConfig = serde_json::from_str(saved).unwrap();
+            assert_eq!(config.unclean_copies, read, "{saved}");
+            let written = serde_json::to_string(&config).unwrap();
+            assert!(written.contains(&format!(r#""uncleanCopies":"{read}""#)));
+        }
     }
 
     #[test]

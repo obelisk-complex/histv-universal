@@ -239,6 +239,8 @@ async fn convert(source: Source, options: Options, encoders: &[EncoderInfo]) -> 
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "auto".into(),
+        choice: Default::default(),
+        fault: None,
     };
     run_encode_loop(&sink, &Control, &mut queue, &settings, encoders, None, None).await;
 

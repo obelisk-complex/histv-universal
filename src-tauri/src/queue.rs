@@ -78,6 +78,9 @@ pub struct AudioStreamInfo {
     /// copy states one rate over all of it, so it is encoded at this one.
     #[serde(default)]
     pub resample_to: Option<u32>,
+    /// Encoded so that sound an edit list hides stays out. Set per run.
+    #[serde(default)]
+    pub trimmed: bool,
 }
 
 /// Batch control state, shared between the UI thread and the encoding task.

@@ -446,6 +446,8 @@ fn replace_with_audio(meta: Meta, ext: &str, audio: &str, seconds: &dyn Fn(usize
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
         output_container: "auto".to_string(),
+        choice: Default::default(),
+        fault: None,
     };
     let sink = Sink::default();
     let mut queue = vec![item];

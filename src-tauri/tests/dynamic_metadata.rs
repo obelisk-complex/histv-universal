@@ -254,6 +254,7 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
                 bitrate_kbps: 128,
                 wide_lfe: false,
                 resample_to: None,
+                trimmed: false,
             }],
             duration_secs: 1.0,
             dovi_profile: matches!(meta, Meta::Dovi).then_some(8),
@@ -291,6 +292,8 @@ fn job(name: &str, meta: Meta, mode: &str, encoder: &str) -> Job {
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
         output_container: "mp4".to_string(),
+        choice: Default::default(),
+        fault: None,
     };
     Job {
         dir,

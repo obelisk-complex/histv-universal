@@ -122,6 +122,8 @@ fn settings(out: &std::path::Path) -> BatchSettings {
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "auto".into(),
+        choice: Default::default(),
+        fault: None,
     }
 }
 

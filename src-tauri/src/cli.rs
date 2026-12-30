@@ -191,6 +191,18 @@ pub struct CliArgs {
           value_parser = ["h264", "keep-codec", "skip"])]
     pub interlaced: String,
 
+    /// Files known not to copy cleanly, when --output-mode replace or
+    /// --delete-source would remove the original: H.264 or packed B-frames
+    /// from AVI, VOB or MPG into MP4 play out of order, and a trimmed MP4 or
+    /// MOV copied into MKV shows what was cut from its start. "keep": converts
+    /// them and leaves the original. "copy": copies and removes the original.
+    /// "transcode": re-encodes these files with your quality settings instead
+    /// of copying them. "ask": asks at a terminal; without one, the same as
+    /// "copy", and each fault is logged.
+    #[arg(long = "unclean-copies", default_value = "ask", value_name = "CHOICE",
+          value_parser = ["ask", "keep", "copy", "transcode"])]
+    pub unclean_copies: String,
+
     /// HW encoder failure policy
     #[arg(long = "fallback", default_value = "ask", value_name = "POLICY")]
     pub fallback: FallbackPolicy,
@@ -424,6 +436,8 @@ pub struct JobFile {
     pub full_colour: Option<String>,
     #[serde(default)]
     pub interlaced: Option<String>,
+    #[serde(default)]
+    pub unclean_copies: Option<String>,
     /// No longer a setting: read so that a job which asked to keep originals
     /// can be told.
     #[serde(default, skip_serializing)]
@@ -437,7 +451,11 @@ pub fn load_job_file(path: &std::path::Path) -> Result<JobFile, String> {
     let mut job: JobFile = serde_json::from_str(&contents)
         .map_err(|e| format!("Invalid job file '{}': {e}", path.display()))?;
     // An empty value, or "ask", leaves the default.
-    for value in [&mut job.full_colour, &mut job.interlaced] {
+    for value in [
+        &mut job.full_colour,
+        &mut job.interlaced,
+        &mut job.unclean_copies,
+    ] {
         value.take_if(|v| v.is_empty() || v == "ask");
     }
     for (key, value, allowed) in [
@@ -446,6 +464,11 @@ pub fn load_job_file(path: &std::path::Path) -> Result<JobFile, String> {
             "interlaced",
             &job.interlaced,
             &["h264", "keep-codec", "skip"],
+        ),
+        (
+            "uncleanCopies",
+            &job.unclean_copies,
+            &["keep", "copy", "transcode"],
         ),
     ] {
         if let Some(value) = value.as_deref().filter(|v| !allowed.contains(v)) {
@@ -505,6 +528,7 @@ pub fn export_job_file(args: &CliArgs, path: &std::path::Path) -> Result<(), Str
         preserve_av1: Some(args.preserve_av1),
         full_colour: Some(args.full_colour.clone()),
         interlaced: Some(args.interlaced.clone()),
+        unclean_copies: Some(args.unclean_copies.clone()),
         data_loss: None,
     };
 

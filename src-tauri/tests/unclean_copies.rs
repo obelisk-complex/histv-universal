@@ -1,0 +1,523 @@
+//! Stream copies known to come out wrong: what is detected, and what each
+//! choice does with the original. Run against the real CLI and ffmpeg.
+#![cfg(all(unix, feature = "cli"))]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use histv_lib::copy_faults::{of, CopyFault};
+
+fn ffmpeg(args: &[&str], out: &Path) {
+    let done = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-y"])
+        .args(args)
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+}
+
+fn case() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
+    if !common::require_ffmpeg() {
+        common::skipped("ffmpeg not found");
+        return None;
+    }
+    Some((tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()))
+}
+
+/// The top half states the frame's number as two shades of grey.
+fn numbered(secs: u32) -> String {
+    format!(
+        "testsrc=size=320x240:rate=25:d={secs},format=yuv420p,geq=cb='cb(X,Y)':cr='cr(X,Y)'\
+         :lum='if(gt(Y,H/2),lum(X,Y),if(lt(X,W/2),16+mod(N,25)*8,16+floor(N/25)*8))'"
+    )
+}
+
+/// Four seconds of numbered pictures with AC-3 sound.
+fn film(dir: &Path, name: &str, video: &[&str]) -> PathBuf {
+    let out = dir.join(name);
+    let pictures = numbered(4);
+    let mut args = vec!["-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i"];
+    args.extend(["sine=d=4", "-c:a", "ac3", "-b:a", "96k"]);
+    args.extend(video);
+    ffmpeg(&args, &out);
+    out
+}
+
+/// H.264 with B-frames in AVI, VOB or MPG.
+fn reordered(dir: &Path, ext: &str) -> PathBuf {
+    let muxer: &[&str] = match ext {
+        "vob" => &["-f", "vob"],
+        "mpg" => &["-f", "mpeg"],
+        _ => &[],
+    };
+    let video = [&["-c:v", "libx264", "-bf", "2"][..], muxer].concat();
+    film(dir, &format!("film.{ext}"), &video)
+}
+
+/// An MPEG-4 AVI marked as holding packed B-frames.
+fn marked(dir: &Path) -> PathBuf {
+    let path = film(dir, "packed.avi", &["-c:v", "mpeg4", "-bf", "1"]);
+    let mut file = std::fs::read(&path).unwrap();
+    let at = (4..file.len() - 13)
+        .find(|&i| file[i..].starts_with(b"Lavc") && file[i - 4..i] == [0, 0, 1, 0xB2])
+        .expect("no encoder mark in the pictures");
+    let length = file[at..]
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'.')
+        .count();
+    file[at..at + length].fill(0);
+    file[at..at + 13].copy_from_slice(b"DivX503b1393p");
+    std::fs::write(&path, &file).unwrap();
+    path
+}
+
+/// An MP4 cut `hidden` frames after a keyframe, as trimming tools cut: its
+/// edit list hides that much picture and sound.
+fn trimmed(dir: &Path, hidden: u32) -> PathBuf {
+    let whole = dir.join("whole.mp4");
+    let pictures = numbered(14);
+    #[rustfmt::skip]
+    ffmpeg(&["-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i", "sine=d=14",
+        "-c:v", "libx264", "-g", "125", "-sc_threshold", "0", "-bf", "0",
+        "-c:a", "aac", "-b:a", "128k"], &whole);
+    let from = format!("{}", 5.0 + f64::from(hidden) * 0.04);
+    let cut = dir.join("cut.mp4");
+    let whole_name = whole.to_str().unwrap();
+    ffmpeg(
+        &["-ss", &from, "-i", whole_name, "-map", "0", "-c", "copy"],
+        &cut,
+    );
+    std::fs::remove_file(whole).unwrap();
+    cut
+}
+
+/// An MP4 whose edit list hides `secs` of sound and no picture.
+fn sound_trimmed(dir: &Path, secs: f64) -> PathBuf {
+    let whole = film(dir, "whole.mp4", &["-c:v", "libx264", "-c:a", "aac"]);
+    let out = dir.join("sound.mp4");
+    let (name, offset) = (whole.to_str().unwrap(), format!("-{secs}"));
+    #[rustfmt::skip]
+    ffmpeg(&["-i", name, "-itsoffset", &offset, "-i", name,
+        "-map", "0:v", "-map", "1:a", "-c", "copy"], &out);
+    out
+}
+
+fn fault_of(path: &Path, ext: &str) -> Option<CopyFault> {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(of(path, ext)).unwrap()
+}
+
+#[test]
+fn h264_and_packed_b_frames_from_avi_and_program_streams_are_out_of_order_in_mp4() {
+    let Some((_home, dir)) = case() else { return };
+    let mut files: Vec<_> = ["avi", "vob", "mpg"]
+        .iter()
+        .map(|ext| reordered(dir.path(), ext))
+        .collect();
+    files.push(marked(dir.path()));
+    for file in files {
+        let fault = fault_of(&file, "mp4");
+        assert!(matches!(fault, Some(CopyFault::OutOfOrder)), "{file:?}");
+        // ffmpeg fails a copy of these into Matroska, or times it rightly.
+        assert_eq!(fault_of(&file, "mkv"), None, "{file:?}");
+    }
+}
+
+#[test]
+fn a_trimmed_mp4_or_mov_shows_its_hidden_start_in_matroska() {
+    let Some((_home, dir)) = case() else { return };
+    // One frame, one second, and more than the check's first two seconds.
+    for hidden in [1, 25, 75] {
+        let cut = trimmed(dir.path(), hidden);
+        let mov = cut.with_extension("mov");
+        ffmpeg(&["-i", cut.to_str().unwrap(), "-c", "copy"], &mov);
+        for file in [cut, mov] {
+            let Some(CopyFault::HiddenFootage { secs, sound }) = fault_of(&file, "mkv") else {
+                panic!("{hidden} frames of {file:?} not found");
+            };
+            // ffmpeg keeps about a second of sound ahead of a cut.
+            let picture = f64::from(hidden) * 0.04;
+            assert!(secs > picture - 0.001 && secs < picture + 0.1, "{secs}");
+            assert_eq!(sound, [0]);
+            assert_eq!(fault_of(&file, "mp4"), None);
+        }
+    }
+    let file = sound_trimmed(dir.path(), 0.5);
+    let Some(CopyFault::HiddenFootage { secs, .. }) = fault_of(&file, "mkv") else {
+        panic!("hidden sound not found");
+    };
+    assert!((secs - 0.52).abs() < 0.05, "{secs}");
+}
+
+/// Encoder delay, B-frame offsets and short sound trims are not faults.
+#[test]
+fn ordinary_files_are_not_faults() {
+    let Some((_home, dir)) = case() else { return };
+    let dir = dir.path();
+    let x264 = |bf| ["-c:v", "libx264", "-bf", bf];
+    for (name, video, sound) in [
+        ("a.mp4", x264("2"), "aac"),
+        ("b.mp4", x264("16"), "aac"),
+        ("c.mp4", x264("0"), "aac"),
+        ("d.mp4", x264("2"), "libmp3lame"),
+        ("e.mp4", x264("2"), "ac3"),
+        ("f.mov", x264("2"), "aac"),
+    ] {
+        let video = [&video[..], &["-c:a", sound]].concat();
+        let file = film(dir, name, &video);
+        assert_eq!(fault_of(&file, "mkv"), None, "{name} {sound}");
+    }
+    for (name, video) in [
+        ("g.avi", x264("0")),
+        ("h.avi", ["-c:v", "mpeg4", "-bf", "2"]),
+        ("i.ts", x264("2")),
+        ("j.mkv", x264("2")),
+    ] {
+        let file = film(dir, name, &video);
+        assert_eq!(fault_of(&file, "mp4"), None, "{name}");
+    }
+    let file = film(
+        dir,
+        "k.vob",
+        &["-c:v", "mpeg2video", "-bf", "2", "-f", "vob"],
+    );
+    assert_eq!(fault_of(&file, "mp4"), None);
+    // 0.1 s of sound is within what an encoder may hide of its own.
+    assert_eq!(fault_of(&sound_trimmed(dir, 0.1), "mkv"), None);
+}
+
+/// The numbers of the pictures a player shows, their times, and the seconds of
+/// sound.
+fn shown(path: &Path) -> (Vec<u32>, Vec<f64>, f64) {
+    let run = |args: &[&str]| {
+        Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "info", "-copyts", "-i"])
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let small = "format=yuv420p,crop=iw:ih/2:0:0,scale=4:2:flags=area,showinfo";
+    let pictures = |sync: &str| {
+        #[rustfmt::skip]
+        let out = run(&["-map", "0:v:0", sync, "passthrough", "-vf", small,
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]);
+        out
+    };
+    // ffmpeg 4.4 has no `-fps_mode`, and ffmpeg 9 no `-vsync`.
+    let mut video = pictures("-fps_mode");
+    if video.stdout.is_empty() {
+        video = pictures("-vsync");
+    }
+    let shade = |v: u8| ((f64::from(v) - 16.0) / 8.0).round() as u32;
+    // Twelve bytes a 4x2 picture.
+    let numbers = video.stdout.chunks_exact(12);
+    let numbers = numbers.map(|p| shade(p[0]) + 25 * shade(p[3])).collect();
+    let times = String::from_utf8_lossy(&video.stderr)
+        .split("pts_time:")
+        .skip(1)
+        .filter_map(|after| after.split_whitespace().next()?.parse().ok())
+        .collect();
+    #[rustfmt::skip]
+    let sound = run(&["-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "-"]);
+    (numbers, times, sound.stdout.len() as f64 / 96_000.0)
+}
+
+/// The same pictures, in order, at times that only go forward, and as much
+/// sound. A program stream leaves pictures untimed, and any encode of one may
+/// drop a few.
+fn assert_shows_the_same(source: &(Vec<u32>, Vec<f64>, f64), new: &Path, log: &str) {
+    let (numbers, times, sound) = shown(new);
+    assert!(
+        numbers.windows(2).all(|w| w[0] <= w[1]),
+        "{numbers:?} {log}"
+    );
+    assert!(times.windows(2).all(|w| w[0] < w[1]), "{times:?} {log}");
+    let distinct = |mut n: Vec<u32>| {
+        n.dedup();
+        n
+    };
+    let (kept, had) = (distinct(numbers), distinct(source.0.clone()));
+    assert!(kept.iter().all(|n| had.contains(n)), "{kept:?} {log}");
+    assert!(kept.len() * 100 >= had.len() * 95, "{kept:?} {log}");
+    assert_eq!(kept.first(), had.first(), "{log}");
+    assert!(
+        (sound - source.2).abs() < 0.1,
+        "{sound} {}: {log}",
+        source.2
+    );
+}
+
+/// Runs the CLI in Replace mode, unless `args` chooses another.
+fn convert(home: &Path, src: &Path, container: &str, args: &[&str]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_histv-cli"));
+    cmd.args(["--overwrite", "yes", "--fallback", "yes"])
+        .args(["--save-log", "false", "--audio-cap", "640"])
+        .args(["--container", container]);
+    if !args.contains(&"--output-mode") {
+        cmd.args(["--output-mode", "replace"]);
+    }
+    if !args.contains(&"-b") {
+        cmd.args(["-b", "100"]);
+    }
+    let out = cmd
+        .args(args)
+        .arg(src)
+        .env("HOME", home)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .current_dir(home)
+        .output()
+        .unwrap();
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// A faulted file of each kind, and the container that brings out the fault.
+fn faulted(dir: &Path) -> [(PathBuf, &'static str, &'static str); 2] {
+    [
+        (reordered(dir, "avi"), "mp4", "Frames play out of order"),
+        // More than the two seconds that used to keep the original.
+        (trimmed(dir, 75), "mkv", "3.0 s of trimmed footage returns"),
+    ]
+}
+
+#[test]
+fn keeping_the_original_converts_as_planned_and_leaves_it() {
+    for which in 0..2 {
+        for mode in [&[][..], &["--output-mode", "folder", "--delete-source"]] {
+            let Some((home, dir)) = case() else { return };
+            let (src, container, fault) = faulted(dir.path()).into_iter().nth(which).unwrap();
+            let before = std::fs::read(&src).unwrap();
+            let out = dir.path().join("new");
+            let folder = ["--output", out.to_str().unwrap()];
+            let args = [mode, &folder, &["--unclean-copies", "keep"]].concat();
+            let log = convert(home.path(), &src, container, &args);
+            assert!(std::fs::read(&src).unwrap() == before, "{log}");
+            let new = src.with_extension(container);
+            let new = match mode.is_empty() {
+                true => new,
+                false => out.join(new.file_name().unwrap()),
+            };
+            assert!(new.exists(), "{log}");
+            assert!(log.contains("-c:v copy"), "{log}");
+            let line = format!("Does not copy cleanly: {fault}. Choice: keep the original");
+            assert!(log.contains(&line), "{log}");
+            assert!(log.contains("Original kept: you chose to keep it"), "{log}");
+        }
+    }
+}
+
+#[test]
+fn copy_and_remove_does_what_the_settings_say() {
+    for which in 0..2 {
+        // Chosen, and not chosen with no terminal to ask at.
+        for (flags, choice) in [
+            (
+                &["--unclean-copies", "copy"][..],
+                "copy and remove the original",
+            ),
+            (&[], "copy and remove the original (no choice given)"),
+        ] {
+            let Some((home, dir)) = case() else { return };
+            let (src, container, fault) = faulted(dir.path()).into_iter().nth(which).unwrap();
+            let log = convert(home.path(), &src, container, flags);
+            let new = src.with_extension(container);
+            assert!(!src.exists() && new.exists(), "{log}");
+            assert!(log.contains("-c:v copy"), "{log}");
+            let line = format!("Does not copy cleanly: {fault}. Choice: {choice}");
+            assert!(log.contains(&line), "{log}");
+        }
+        let Some((home, dir)) = case() else { return };
+        let (src, container, _) = faulted(dir.path()).into_iter().nth(which).unwrap();
+        let out = dir.path().join("new");
+        let folder = ["--output-mode", "folder", "--delete-source"];
+        let args = [&folder[..], &["--output", out.to_str().unwrap()]].concat();
+        let log = convert(home.path(), &src, container, &args);
+        assert!(!src.exists(), "{log}");
+    }
+}
+
+/// Fill a stretch of the middle of the file with rubbish.
+fn spoil(path: &Path) {
+    let mut file = std::fs::read(path).unwrap();
+    let from = file.len() / 3;
+    for (n, byte) in file[from..from + 6000].iter_mut().enumerate() {
+        *byte = (n * 37 % 251) as u8;
+    }
+    std::fs::write(path, file).unwrap();
+}
+
+#[test]
+fn copy_and_remove_still_keeps_an_original_with_another_fault() {
+    for which in 0..2 {
+        let Some((home, dir)) = case() else { return };
+        let (src, container, _) = faulted(dir.path()).into_iter().nth(which).unwrap();
+        spoil(&src);
+        let before = std::fs::read(&src).unwrap();
+        let log = convert(home.path(), &src, container, &["--unclean-copies", "copy"]);
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("Original kept:"), "{log}");
+    }
+}
+
+#[test]
+fn transcoding_replaces_the_original_with_frames_in_order_and_the_cut_kept() {
+    let Some((home, dir)) = case() else { return };
+    let dir = dir.path();
+    let mut files: Vec<_> = ["avi", "vob", "mpg"]
+        .iter()
+        .map(|ext| (reordered(dir, ext), "mp4"))
+        .collect();
+    files.push((marked(dir), "mp4"));
+    files.push((trimmed(dir, 75), "mkv"));
+    // Ten times as long, over which more of a program stream's pictures
+    // have no time.
+    let long = dir.join("long.mpg");
+    let pictures = numbered(20);
+    #[rustfmt::skip]
+    ffmpeg(&["-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i", "sine=d=20",
+        "-c:a", "ac3", "-c:v", "libx264", "-bf", "2", "-g", "25", "-f", "mpeg"], &long);
+    files.push((long, "mp4"));
+    for (n, (src, container)) in files.into_iter().enumerate() {
+        let source = shown(&src);
+        let log = convert(
+            home.path(),
+            &src,
+            container,
+            &["--unclean-copies", "transcode"],
+        );
+        let new = src.with_extension(container);
+        assert!(!src.exists() && new.exists(), "{n}: {log}");
+        assert!(!log.contains("-c:v copy"), "{log}");
+        assert!(log.contains("Choice: fix by transcoding"), "{log}");
+        assert_shows_the_same(&source, &new, &log);
+    }
+}
+
+/// An encode larger than its source is normally replaced by a copy, which
+/// would bring the fault back.
+#[test]
+fn a_transcode_larger_than_its_source_is_kept_at_the_users_quality() {
+    for (rc, flags, quality) in [
+        ("qp", ["--qp-i", "4", "--qp-p", "4"], "-qp 4"),
+        ("crf", ["--crf", "4", "--qp-p", "30"], "-crf 4"),
+    ] {
+        for which in 0..2 {
+            let Some((home, dir)) = case() else { return };
+            let (src, container, _) = faulted(dir.path()).into_iter().nth(which).unwrap();
+            let source = shown(&src);
+            let had = std::fs::metadata(&src).unwrap().len();
+            let choice = ["--unclean-copies", "transcode", "--rc", rc, "--precision"];
+            // Precision mode takes the software encoder, which has CRF.
+            let choice = &choice[..if rc == "crf" { 5 } else { 4 }];
+            let args = [&flags[..], choice].concat();
+            let log = convert(home.path(), &src, container, &args);
+            let new = src.with_extension(container);
+            assert!(!src.exists(), "{log}");
+            assert!(std::fs::metadata(&new).unwrap().len() > had, "{log}");
+            assert!(!log.contains("remuxing"), "{log}");
+            assert!(log.contains(quality), "{log}");
+            assert_shows_the_same(&source, &new, &log);
+        }
+    }
+}
+
+/// Staged files are asked about and treated as local ones are.
+#[test]
+fn a_staged_file_gets_the_same_choice() {
+    for choice in ["keep", "copy", "transcode"] {
+        let Some((home, dir)) = case() else { return };
+        let src = reordered(dir.path(), "avi");
+        let source = shown(&src);
+        let local = home.path().join("staging");
+        let args = [
+            "--remote",
+            "always",
+            "--local-tmp",
+            local.to_str().unwrap(),
+            "--unclean-copies",
+            choice,
+        ];
+        let log = convert(home.path(), &src, "mp4", &args);
+        let new = src.with_extension("mp4");
+        assert!(new.exists() && log.contains("Choice:"), "{log}");
+        assert_eq!(src.exists(), choice == "keep", "{log}");
+        assert_eq!(
+            log.contains("Original kept: you chose"),
+            choice == "keep",
+            "{log}"
+        );
+        if choice == "transcode" {
+            assert_shows_the_same(&source, &new, &log);
+        }
+    }
+}
+
+/// An AVI that is named as the output would be.
+#[test]
+fn a_kept_original_with_the_outputs_name_is_not_written_over() {
+    let Some((home, dir)) = case() else { return };
+    let avi = reordered(dir.path(), "avi");
+    let src = avi.with_extension("mp4");
+    std::fs::rename(&avi, &src).unwrap();
+    let before = std::fs::read(&src).unwrap();
+    let log = convert(home.path(), &src, "mp4", &["--unclean-copies", "keep"]);
+    assert!(std::fs::read(&src).unwrap() == before, "{log}");
+    let others = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(others, 2, "{log}");
+    assert!(log.contains("Original kept: you chose"), "{log}");
+}
+
+/// With nothing to remove there is no choice to make.
+#[test]
+fn a_run_that_removes_nothing_says_nothing_of_it() {
+    let Some((home, dir)) = case() else { return };
+    let src = reordered(dir.path(), "avi");
+    let out = dir.path().join("new");
+    let args = [
+        "--output-mode",
+        "folder",
+        "--output",
+        out.to_str().unwrap(),
+        "--unclean-copies",
+        "transcode",
+    ];
+    let log = convert(home.path(), &src, "mp4", &args);
+    assert!(src.exists() && log.contains("-c:v copy"), "{log}");
+    assert!(!log.contains("copy cleanly"), "{log}");
+}
+
+#[test]
+fn a_job_file_gives_the_choice() {
+    let Some((home, dir)) = case() else { return };
+    let src = reordered(dir.path(), "avi");
+    let job = dir.path().join("job.json");
+    let text = serde_json::json!({
+        "files": [src], "uncleanCopies": "keep", "outputMode": "replace",
+        "container": "mp4", "bitrate": 100.0,
+    });
+    std::fs::write(&job, text.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .args(["--save-log", "false", "--job"])
+        .arg(&job)
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        src.exists() && log.contains("Original kept: you chose"),
+        "{log}"
+    );
+}

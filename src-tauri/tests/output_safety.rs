@@ -161,6 +161,8 @@ fn settings(mode: &str, out: &Path, encoder: &str, family: &str) -> BatchSetting
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
         output_container: "mkv".to_string(),
+        choice: Default::default(),
+        fault: None,
     }
 }
 
@@ -207,6 +209,7 @@ fn source(path: &Path) -> QueueItem {
                 bitrate_kbps: 128,
                 wide_lfe: false,
                 resample_to: None,
+                trimmed: false,
             }],
             duration_secs: 1.0,
             dovi_profile: None,

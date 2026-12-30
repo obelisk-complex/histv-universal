@@ -202,6 +202,8 @@ fn settings(mode: &str, out: &Path, threshold: f64) -> BatchSettings {
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
         output_container: "auto".to_string(),
+        choice: Default::default(),
+        fault: None,
     }
 }
 
@@ -695,6 +697,7 @@ fn an_output_with_a_subtitle_line_cut_short_is_refused() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs: 6.0,
@@ -1348,6 +1351,7 @@ fn missing_hdr_brightness_limits_do_not_keep_the_original() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs: 6.0,
@@ -2153,6 +2157,7 @@ fn a_copy_of_aac_that_changes_sample_rate_is_refused() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs: 12.0,
@@ -2410,6 +2415,7 @@ fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        shows_hidden: false,
         encoded_video: false,
         encoded_audio: &[],
         duration_secs: 6.0,
@@ -2543,6 +2549,7 @@ fn checked(source: &Path, output: &Path) -> Result<(), String> {
     let sink = Sink::default();
     let control = Control(&sink);
     let check = histv_lib::completeness::Check {
+        shows_hidden: false,
         source,
         output,
         threads: 0,

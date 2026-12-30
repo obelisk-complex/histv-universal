@@ -141,6 +141,8 @@ async fn check(root: &Path, cases: &[Case]) {
                 audio_encoder: "auto".into(),
                 audio_cap: 640,
                 output_container: "auto".into(),
+                choice: Default::default(),
+                fault: None,
             };
             let encoders: Vec<_> = detected
                 .iter()

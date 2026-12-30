@@ -210,6 +210,8 @@ fn replace(rt: &tokio::runtime::Runtime, queue: &mut [QueueItem], container: &st
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: container.into(),
+        choice: Default::default(),
+        fault: None,
     };
     let encoders = [EncoderInfo {
         name: "libx265".into(),

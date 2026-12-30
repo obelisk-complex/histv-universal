@@ -5,6 +5,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use histv_lib::copy_faults::CopyChoice;
 use histv_lib::events::BatchControl;
 
 use crate::cli::{FallbackPolicy, OverwritePolicy};
@@ -159,6 +160,18 @@ impl BatchControl for CliBatchControl {
             "y" | "yes" => "yes".to_string(),
             _ => "no".to_string(),
         }
+    }
+}
+
+/// The choice for files that do not copy cleanly. `None` cancels the batch.
+pub fn ask_copy_choice() -> Option<CopyChoice> {
+    eprint!("  [k]eep originals / [c]opy and remove originals / [t]ranscode / c[a]ncel batch: ");
+    let _ = std::io::stderr().flush();
+    match read_tty_line().trim().to_lowercase().as_str() {
+        "c" | "copy" => Some(CopyChoice::Copy),
+        "t" | "transcode" => Some(CopyChoice::Transcode),
+        "a" | "cancel" => None,
+        _ => Some(CopyChoice::Keep), // keeping loses nothing
     }
 }
 

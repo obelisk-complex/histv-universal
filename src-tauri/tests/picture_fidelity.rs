@@ -114,6 +114,8 @@ fn settings(encoder: &str, case: &Case) -> BatchSettings {
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: case.container.into(),
+        choice: Default::default(),
+        fault: None,
     }
 }
 

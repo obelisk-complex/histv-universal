@@ -134,6 +134,8 @@ printf encoded > "$last"
             audio_encoder: "auto".into(),
             audio_cap: 640,
             output_container: "auto".into(),
+            choice: Default::default(),
+            fault: None,
         };
         let encoders = [EncoderInfo {
             name: "h264_nvenc".into(),

@@ -104,6 +104,26 @@ Dynamic metadata that cannot be kept is otherwise left out. A step fails if its 
 
 Converting a file discards some of its data. `--output-mode replace` and `--delete-source` remove the original even though the new file may not keep tags, chapters, captions, cover art, attachments, data tracks, subtitle styling, transparency, 3D layout, audio channels and sample rate, colour detail, bit depth, HDR, HDR10+, and Dolby Vision where an HDR10, HLG or standard-range picture remains without it. Convert one test file and check it before converting the rest.
 
+### Files that do not copy cleanly
+
+Two kinds of stream copy come out wrong in a way the CLI can tell before it starts. It looks for them when the video would be copied and `--output-mode replace` or `--delete-source` would remove the original:
+
+| Fault | Files |
+|---|---|
+| Frames play out of order | MP4 output from H.264 with B-frames in AVI, VOB or MPG, or from an AVI with packed B-frames |
+| Trimmed footage returns | MKV output from an MP4 or MOV cut by a trimming tool: what was cut from the start shows again. Any hidden picture counts; sound alone counts above 0.15 s |
+
+`--unclean-copies`, or `uncleanCopies` in a job file, chooses what happens to them:
+
+| Value | Result |
+|---|---|
+| `keep` | Converts as planned and keeps the original, shown as `Original kept`. If the output would have the original's name, it is saved as `name.unverified.ext` |
+| `copy` | Copies and removes the original. Every other check still applies |
+| `transcode` | Re-encodes these files with your quality settings instead of copying them |
+| `ask` (default) | Lists the files and asks. With no terminal to ask at, the same as `copy` |
+
+The log states the fault and the choice for each file, including files that are staged locally. A file that cannot be checked keeps its original. `--dry-run` does not list faults.
+
 Before removing an original, the CLI decodes the original and the new file and compares them. The original is kept, the file is shown as `Original kept`, and it counts as failed, if the original has read errors, ends before its declared length or has a sound track that is empty or scrambled; the output does not decode, is shorter, lacks a video or audio track, a text subtitle track or a subtitle line (picture subtitles cannot go into MP4), shows a subtitle line at the wrong time, is labelled with the wrong colours or HDR, loses a forced subtitle flag, plays sound at the wrong speed, has a picture that runs longer or shorter or has a longer or shorter gap than the original's, changes the picture's size or shape, loses interlacing or its field order, or does not follow the original where its colours, HDR curve or picture shape change partway; the output is not rotated or mirrored as the original is; or a check could not run or was cancelled.
 
 The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
@@ -140,6 +160,7 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--preserve-av1` | | Keep AV1 sources as AV1 instead of converting to HEVC. Conflicts with `--compat`. |
 | `--full-colour` | `fast` | Source with more colour detail than 4:2:0 (4:2:2, 4:4:4, RGB) and a GPU encoder chosen. `fast` encodes on the GPU: fast, loses half to 75% of the colour data. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. |
 | `--interlaced` | `h264` | Interlaced source headed for HEVC or AV1, which drop the interlaced label. `h264`: stays interlaced, larger file. `keep-codec`: smaller file, but moving edges can show comb-shaped lines. `skip`: the file is not converted. |
+| `--unclean-copies <CHOICE>` | `ask` | [Files that do not copy cleanly](#files-that-do-not-copy-cleanly): `ask`, `keep`, `copy` or `transcode`. |
 
 </details>
 
@@ -235,6 +256,7 @@ A JSON file with the same settings as CLI flags, plus a `files` array. All field
   "deleteSource": false,
   "compatibilityMode": false,
   "preserveAv1": false,
+  "uncleanCopies": "ask",
   "fallback": "ask",
   "remote": "auto",
   "precisionMode": false,

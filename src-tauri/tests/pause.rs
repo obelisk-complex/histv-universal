@@ -163,6 +163,8 @@ async fn pause_and_cancel(source: &Path, pid_file: &Path) {
         audio_encoder: "auto".into(),
         audio_cap: 640,
         output_container: "auto".into(),
+        choice: Default::default(),
+        fault: None,
     };
     let task = tokio::spawn(async move {
         let encoders = [EncoderInfo {

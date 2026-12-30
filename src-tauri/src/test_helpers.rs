@@ -241,6 +241,8 @@ pub fn default_settings() -> BatchSettings {
         audio_encoder: "auto".to_string(),
         audio_cap: 640,
         output_container: "auto".to_string(),
+        choice: Default::default(),
+        fault: None,
     }
 }
 
@@ -301,6 +303,7 @@ pub fn synthetic_probe(
             bitrate_kbps: 128,
             wide_lfe: false,
             resample_to: None,
+            trimmed: false,
         }],
         duration_secs,
         dovi_profile: None,
