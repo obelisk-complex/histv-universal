@@ -311,6 +311,17 @@ fn with_marks(mut flags: Vec<bool>, mp4: &Mp4Subtitles) -> Result<Vec<bool>, Str
     Ok(flags)
 }
 
+/// Why a forced mark was lost, and what would keep it. ffmpeg 4.4 writes none,
+/// so it takes a newer one or MP4Box.
+fn cannot_mark(why: &str, no_mp4box: bool) -> String {
+    let lost = "MP4 output cannot keep the forced subtitle flag";
+    if no_mp4box {
+        format!("{lost}. Install MP4Box, or use a newer ffmpeg, to keep it")
+    } else {
+        format!("{lost} ({why}). A newer ffmpeg would keep it")
+    }
+}
+
 /// Keep the forced flag of each subtitle track of `source` in `output`.
 /// ffmpeg 4.4 writes none into MP4, so MP4Box marks the tracks there. An
 /// error means the output lacks a flag the source has.
@@ -344,7 +355,7 @@ pub(crate) async fn keep_forced(
     if !mp4 {
         return Err("the output lacks the forced subtitle flag".into());
     }
-    let cannot = |why: &str| format!("MP4 output cannot keep the forced subtitle flag ({why})");
+    let cannot = |why: &str| cannot_mark(why, false);
     let tracks = mp4_subtitle_tracks(output)
         .map_err(|e| cannot(&e.to_string()))?
         .tracks;
@@ -364,7 +375,10 @@ pub(crate) async fn keep_forced(
         .stderr(std::process::Stdio::null());
     let done = crate::suspend::scope(control, crate::suspend::helper_output(&mut mp4box))
         .await
-        .map_err(|e| cannot(&format!("MP4Box: {e}")))?;
+        .map_err(|e| {
+            let missing = e.kind() == std::io::ErrorKind::NotFound;
+            cannot_mark(&format!("MP4Box: {e}"), missing)
+        })?;
     if !done.status.success() {
         return Err(cannot("MP4Box failed"));
     }
@@ -643,6 +657,22 @@ pub async fn merge_overlaps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_mark_that_cannot_be_kept_names_what_would_keep_it() {
+        let missing = cannot_mark("MP4Box: not found", true);
+        assert_eq!(
+            missing,
+            "MP4 output cannot keep the forced subtitle flag. \
+             Install MP4Box, or use a newer ffmpeg, to keep it"
+        );
+        let failed = cannot_mark("MP4Box failed", false);
+        assert_eq!(
+            failed,
+            "MP4 output cannot keep the forced subtitle flag (MP4Box failed). \
+             A newer ffmpeg would keep it"
+        );
+    }
 
     /// A mark that cannot be put on one stream keeps the original.
     #[test]
