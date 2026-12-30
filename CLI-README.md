@@ -110,8 +110,8 @@ Two kinds of stream copy come out wrong in a way the CLI can tell before it star
 
 | Fault | Files |
 |---|---|
-| Frames play out of order | MP4 output from H.264 with B-frames in AVI, VOB or MPG, or from an AVI with packed B-frames |
-| Trimmed footage returns | MKV output from a trimmed or edited MP4 or MOV: what was cut shows again. MP4 output where the cut is in the middle or at the end. The report states how much returns, and how many pictures play over others. Any hidden picture counts; sound alone counts above 0.15 s |
+| Frames play out of order in a copy | MP4 output from H.264 with B-frames in AVI, VOB or MPG, or from an AVI with packed B-frames |
+| Trimmed footage plays in a copy | MKV output from a trimmed or edited MP4 or MOV: what was cut shows again. MP4 output where the cut is in the middle or at the end. The line states the seconds of trimmed footage and the count of overlapping pictures. Any hidden picture counts; sound alone counts above 0.15 s |
 
 `--unclean-copies`, or `uncleanCopies` in a job file, chooses what happens to them:
 
@@ -122,7 +122,7 @@ Two kinds of stream copy come out wrong in a way the CLI can tell before it star
 | `transcode` | Re-encodes these files with your quality settings instead of copying them |
 | `ask` (default) | Lists the files and asks. With no terminal to ask at, the same as `copy` |
 
-The log states the fault and the choice for each file, including files that are staged locally. A file that cannot be checked keeps its original. `--dry-run` does not list faults.
+For each file the log states the fault, with the choice in brackets: `film.avi: Frames play out of order in a copy (Keep originals)`. This includes files that are staged locally. A file that cannot be checked keeps its original. `--dry-run` does not list faults.
 
 Before removing an original, the CLI decodes the original and the new file and compares them. The original is kept, the file is shown as `Original kept`, and it counts as failed, if the original has read errors, ends before its declared length or has a sound track that is empty or scrambled; the output does not decode, is shorter, lacks a video or audio track, a text subtitle track or a subtitle line (picture subtitles cannot go into MP4), shows a subtitle line at the wrong time, is labelled with the wrong colours or HDR, loses a forced subtitle flag, plays sound at the wrong speed, has a picture that runs longer or shorter or has a longer or shorter gap than the original's, has fewer pictures where the original's clock jumps, changes the picture's size or shape, loses interlacing or its field order, or does not follow the original where its colours, HDR curve or picture shape change partway; the output is not rotated or mirrored as the original is; or a check could not run or was cancelled.
 

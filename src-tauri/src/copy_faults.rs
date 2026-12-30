@@ -31,23 +31,34 @@ pub enum CopyFault {
     Unread(String),
 }
 
-impl std::fmt::Display for CopyFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl CopyFault {
+    /// What is wrong, to follow a comma. `copy` is "a copy" or "the copy".
+    pub fn phrase(&self, copy: &str) -> String {
         match self {
-            Self::OutOfOrder => write!(f, "Frames play out of order"),
+            Self::OutOfOrder => format!("frames play out of order in {copy}"),
             Self::HiddenFootage {
                 secs, overlapping, ..
             } => {
                 let places = if *secs < 0.995 { 2 } else { 1 };
-                write!(f, "{secs:.places$} s of trimmed footage returns")?;
+                let hidden = format!("{secs:.places$} s of trimmed footage");
                 match overlapping {
-                    0 => Ok(()),
-                    1 => write!(f, ", with 1 picture playing over another"),
-                    n => write!(f, ", with {n} pictures playing over others"),
+                    0 => format!("{hidden} plays in {copy}"),
+                    1 => format!("{hidden} and 1 overlapping picture play in {copy}"),
+                    n => format!("{hidden} and {n} overlapping pictures play in {copy}"),
                 }
             }
-            Self::Unread(why) => write!(f, "Could not be checked: {why}"),
+            Self::Unread(why) => format!("copy faults not checked ({why})"),
         }
+    }
+}
+
+/// The phrase about "a copy", to start a line.
+impl std::fmt::Display for CopyFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let phrase = self.phrase("a copy");
+        let mut rest = phrase.chars();
+        let first = rest.next().into_iter().flat_map(char::to_uppercase);
+        f.write_str(&first.chain(rest).collect::<String>())
     }
 }
 
@@ -76,18 +87,15 @@ impl CopyChoice {
             _ => None,
         }
     }
-}
 
-impl std::fmt::Display for CopyChoice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Unasked => "copy and remove the original (no choice given)",
-            Self::Keep => "keep the original",
-            Self::Copy => "copy and remove the original",
-            Self::Transcode => "fix by transcoding",
-            Self::NoAnswer => "no choice was made, so the original is kept",
-            Self::Unchecked => "none, as the files could not be checked. The original is kept",
-        })
+    /// The button naming the choice in use. `None` when there is none.
+    pub fn button(&self) -> Option<&'static str> {
+        match self {
+            Self::Unasked | Self::Copy => Some("Copy and remove originals"),
+            Self::Keep => Some("Keep originals"),
+            Self::Transcode => Some("Fix by transcoding"),
+            Self::NoAnswer | Self::Unchecked => None,
+        }
     }
 }
 
@@ -353,7 +361,7 @@ async fn has_b_pictures(path: &Path) -> Result<bool, String> {
 }
 
 pub(crate) async fn probe(path: &Path, how: &[&str]) -> Result<serde_json::Value, String> {
-    let unread = |e: String| format!("ffprobe could not read it ({e})");
+    let unread = |e: String| format!("ffprobe failed: {e}");
     let mut probe = crate::ffmpeg::ffprobe_command();
     probe
         .args(["-v", "error", "-of", "json"])

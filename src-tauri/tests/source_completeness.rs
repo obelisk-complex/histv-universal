@@ -291,7 +291,7 @@ fn assert_kept(name: &str, mode: &str, threshold: f64, damage: &dyn Fn(&Path), s
         "source changed: {tag}"
     );
     assert_eq!(item.status, QueueItemStatus::OriginalKept, "{tag}");
-    assert!(log.contains("Original kept: "), "{tag}");
+    assert!(log.contains("Original kept, "), "{tag}");
     let kept_in = if mode == "replace" {
         dir.path()
     } else {
@@ -398,7 +398,7 @@ fn an_output_missing_a_track_does_not_replace_its_source() {
     let src = dir.path().join("m.mkv");
     make(&src, VIDEO, &["-c:v", "gif", "-c:a", "libmp3lame"]);
     let s = settings("replace", dir.path(), ENCODE);
-    assert_original_kept(&src, &s, "Original kept: ");
+    assert_original_kept(&src, &s, "Original kept, ");
 }
 
 #[test]
@@ -610,7 +610,7 @@ fn assert_survives_mp4(src: &Path) {
         assert_original_kept(
             src,
             &mp4_settings("replace", dir, threshold),
-            "Original kept: ",
+            "Original kept, ",
         );
         // Left there, it would stop the next run before it encoded.
         std::fs::remove_file(src.with_extension("unverified.mp4")).unwrap();
@@ -2780,8 +2780,8 @@ fn a_picture_ffmpeg_moved_to_fit_a_change_of_sample_rate_keeps_the_original() {
         return;
     }
     for (rates, ext, why) in [
-        (["24000", "48000"], "mkv", "picture runs"),
-        (["24000", "48000"], "mp4", "picture runs"),
+        (["24000", "48000"], "mkv", "video is "),
+        (["24000", "48000"], "mp4", "video is "),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let (src, out) = (
@@ -2815,7 +2815,7 @@ fn a_picture_that_freezes_or_starts_late_keeps_the_original() {
             "select='not(between(t,3,3.3))'",
             "gap between pictures",
         ),
-        ("late", "select='gte(t,1)'", "picture runs"),
+        ("late", "select='gte(t,1)'", "video is "),
     ] {
         let out = dir.path().join(name).with_extension("mkv");
         let args = ["-vf", filter, "-c:v", "libx264", "-c:a", "copy"];
@@ -2885,7 +2885,7 @@ fn sound_lost_from_aac_that_changes_sample_rate_keeps_the_original() {
     converted(&src, &args, &out);
     let refused = checked(&src, &out);
     assert!(
-        refused.as_ref().is_err_and(|e| e.contains("of sound")),
+        refused.as_ref().is_err_and(|e| e.contains("sound is ")),
         "{refused:?}"
     );
 }

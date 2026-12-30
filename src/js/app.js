@@ -2480,7 +2480,7 @@
         files = await invoke('unclean_copies', { settings: batchSettings() });
       } catch (e) {
         // At Start, the batch then keeps the original of each such file.
-        appendLog('WARNING: Could not check for files that do not copy cleanly: ' + e);
+        appendLog(`WARNING: Copy faults not checked (${e})`);
         if (!continuing) uncleanAnswer = 'unchecked';
         return true;
       }
@@ -2489,7 +2489,8 @@
         const pending = queueData.filter(i => (i.status || '').toLowerCase() === 'pending');
         if (files.length < pending.length) return true;
         for (const f of files) {
-          appendLog(`${f.fileName}: left in the queue. No choice was made, and it does not copy cleanly: ${f.fault}`);
+          const fault = f.fault.charAt(0).toLowerCase() + f.fault.slice(1);
+          appendLog(`${f.fileName}: Not converted, ${fault} (press Start to choose)`);
         }
         return false;
       }

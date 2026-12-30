@@ -283,7 +283,7 @@ fn a_cut_through_a_line_on_screen_keeps_the_original_or_every_line_in_place() {
         let log = run(home.path(), &src, flags, "mp4");
         assert!(std::fs::read(&src).unwrap() == before, "{log}");
         let why =
-            "Original kept: the output shows the subtitle line \"ONSCREEN\" at the wrong time";
+            "Original kept, the output shows the subtitle line \"ONSCREEN\" at the wrong time";
         assert!(log.contains(why), "{log}");
     }
 }
@@ -323,7 +323,7 @@ fn a_copy_that_would_bring_back_a_long_hidden_part_can_keep_the_original() {
         let keep = [COPY, &["--unclean-copies", "keep"]].concat();
         let log = run(home.path(), &src, &keep, "mkv");
         assert!(std::fs::read(&src).unwrap() == before, "{log}");
-        assert!(log.contains("Original kept:"), "{log}");
+        assert!(log.contains("Original kept,"), "{log}");
     }
 }
 

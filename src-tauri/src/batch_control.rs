@@ -165,7 +165,7 @@ impl BatchControl for CliBatchControl {
 
 /// The choice for files that do not copy cleanly. `None` cancels the batch.
 pub fn ask_copy_choice() -> Option<CopyChoice> {
-    eprint!("  [k]eep originals / [c]opy and remove originals / [t]ranscode / c[a]ncel batch: ");
+    eprint!("  [k]eep originals / [c]opy and remove originals / fix by [t]ranscoding / c[a]ncel: ");
     let _ = std::io::stderr().flush();
     match read_tty_line().trim().to_lowercase().as_str() {
         "c" | "copy" => Some(CopyChoice::Copy),

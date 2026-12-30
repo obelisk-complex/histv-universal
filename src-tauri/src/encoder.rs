@@ -1775,7 +1775,7 @@ impl MetadataLoss {
 /// whole.
 fn incomplete_message(file_name: &str, why: &str, output: &std::path::Path) -> String {
     format!(
-        "  WARNING: {file_name}: Original kept: {why} (output: {})",
+        "  WARNING: {file_name}: Original kept, {why}\n  {file_name}: New file saved as {}",
         output.display()
     )
 }
@@ -1786,19 +1786,13 @@ fn kept_by_choice_message(
     settings: &BatchSettings,
     output: &std::path::Path,
 ) -> String {
-    let why = match &settings.fault {
-        Some(fault @ CopyFault::Unread(_)) => fault.to_string(),
-        _ => match settings.choice {
-            CopyChoice::NoAnswer => "it does not copy cleanly and no choice was made",
-            CopyChoice::Unchecked => {
-                "it could not be checked before the batch started, and does not copy cleanly"
-            }
-            _ => "you chose to keep it, as it does not copy cleanly",
-        }
-        .to_string(),
-    };
+    let why = settings
+        .fault
+        .as_ref()
+        .map(|fault| fault.phrase("the copy"));
     format!(
-        "  {file_name}: Original kept: {why} (output: {})",
+        "  {file_name}: Original kept, {}\n  {file_name}: New file saved as {}",
+        why.unwrap_or_default(),
         output.display()
     )
 }
@@ -2216,10 +2210,14 @@ async fn handle_post_encode(
         // Nor a copy with a fault where the original then goes.
         if remux && settings.removes_originals() {
             let path = std::path::Path::new(item_full_path);
-            if !matches!(crate::copy_faults::of(path, ext).await, Ok(None)) {
-                let msg = "  Output larger than source. Kept the encode: a copy of this file would not come out clean";
-                sink.log(msg);
-                write_log(log_writer, msg);
+            let found = crate::copy_faults::of(path, ext).await;
+            let fault = found.unwrap_or_else(|why| Some(CopyFault::Unread(why)));
+            if let Some(fault) = fault {
+                let name = &queue[idx].file_name;
+                let why = fault.phrase("a copy");
+                let msg = format!("  {name}: Larger encode saved, {why}");
+                sink.log(&msg);
+                write_log(log_writer, &msg);
                 remux = false;
             }
         }
@@ -2633,8 +2631,10 @@ async fn handle_post_encode(
                 }
             };
             let msg = incomplete_message(&queue[idx].file_name, &why, &kept_at);
-            sink.log(&msg);
-            write_log(log_writer, &msg);
+            for line in msg.lines() {
+                sink.log(line);
+                write_log(log_writer, line);
+            }
             queue[idx].status = QueueItemStatus::OriginalKept;
             sink.queue_item_updated(idx, "OriginalKept");
             return false;
@@ -2753,8 +2753,10 @@ async fn handle_post_encode(
 
         if loss.is_empty() && settings.keeps_original() {
             let msg = kept_by_choice_message(&queue[idx].file_name, settings, output_file);
-            sink.log(&msg);
-            write_log(log_writer, &msg);
+            for line in msg.lines() {
+                sink.log(line);
+                write_log(log_writer, line);
+            }
             queue[idx].status = QueueItemStatus::OriginalKept;
             sink.queue_item_updated(idx, "OriginalKept");
         } else if loss.is_empty() {
@@ -3310,13 +3312,12 @@ async fn encode_single_file(
     sink.log(&log_msg);
     write_log(log_writer, &log_msg);
     if let Some(fault) = &settings.fault {
-        let msg = match fault {
-            CopyFault::Unread(_) => format!("  {fault}. The original is kept"),
-            _ => format!(
-                "  Does not copy cleanly: {fault}. Choice: {}",
-                settings.choice
-            ),
+        let chosen = match fault {
+            CopyFault::Unread(_) => None,
+            _ => settings.choice.button(),
         };
+        let chosen = chosen.map(|b| format!(" ({b})")).unwrap_or_default();
+        let msg = format!("  {item_file_name}: {fault}{chosen}");
         sink.log(&msg);
         write_log(log_writer, &msg);
     }
@@ -5017,8 +5018,10 @@ async fn run_encode_loop_impl(
                         fail_count += 1;
                         let why = loss.incomplete.as_deref().unwrap_or_default();
                         let msg = incomplete_message(&queue[idx].file_name, why, &destination);
-                        sink.log(&msg);
-                        write_log(&mut log_writer, &msg);
+                        for line in msg.lines() {
+                            sink.log(line);
+                            write_log(&mut log_writer, line);
+                        }
                         QueueItemStatus::OriginalKept
                     }
                     Delivery::Delivered => {
@@ -5033,8 +5036,10 @@ async fn run_encode_loop_impl(
                             sole_copies.push(destination);
                         }
                         if loss.is_empty() && settings.keeps_original() {
-                            sink.log(&kept);
-                            write_log(&mut log_writer, &kept);
+                            for line in kept.lines() {
+                                sink.log(line);
+                                write_log(&mut log_writer, line);
+                            }
                             QueueItemStatus::OriginalKept
                         } else if loss.is_empty() {
                             QueueItemStatus::Done

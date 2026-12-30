@@ -453,9 +453,17 @@ fn convert(home: &Path, src: &Path, container: &str, args: &[&str]) -> String {
 /// A faulted file of each kind, and the container that brings out the fault.
 fn faulted(dir: &Path) -> [(PathBuf, &'static str, &'static str); 2] {
     [
-        (reordered(dir, "avi"), "mp4", "Frames play out of order"),
+        (
+            reordered(dir, "avi"),
+            "mp4",
+            "Frames play out of order in a copy",
+        ),
         // More than the two seconds that used to keep the original.
-        (trimmed(dir, 75), "mkv", "3.0 s of trimmed footage returns"),
+        (
+            trimmed(dir, 75),
+            "mkv",
+            "3.0 s of trimmed footage plays in a copy",
+        ),
     ]
 }
 
@@ -478,9 +486,10 @@ fn keeping_the_original_converts_as_planned_and_leaves_it() {
             };
             assert!(new.exists(), "{log}");
             assert!(log.contains("-c:v copy"), "{log}");
-            let line = format!("Does not copy cleanly: {fault}. Choice: keep the original");
+            let line = format!(": {fault} (Keep originals)");
             assert!(log.contains(&line), "{log}");
-            assert!(log.contains("Original kept: you chose to keep it"), "{log}");
+            let kept = fault.replace("in a copy", "in the copy").to_lowercase();
+            assert!(log.contains(&format!("Original kept, {kept}")), "{log}");
         }
     }
 }
@@ -492,9 +501,9 @@ fn copy_and_remove_does_what_the_settings_say() {
         for (flags, choice) in [
             (
                 &["--unclean-copies", "copy"][..],
-                "copy and remove the original",
+                "Copy and remove originals",
             ),
-            (&[], "copy and remove the original (no choice given)"),
+            (&[], "Copy and remove originals"),
         ] {
             let Some((home, dir)) = case() else { return };
             let (src, container, fault) = faulted(dir.path()).into_iter().nth(which).unwrap();
@@ -502,7 +511,7 @@ fn copy_and_remove_does_what_the_settings_say() {
             let new = src.with_extension(container);
             assert!(!src.exists() && new.exists(), "{log}");
             assert!(log.contains("-c:v copy"), "{log}");
-            let line = format!("Does not copy cleanly: {fault}. Choice: {choice}");
+            let line = format!(": {fault} ({choice})");
             assert!(log.contains(&line), "{log}");
         }
         let Some((home, dir)) = case() else { return };
@@ -534,7 +543,7 @@ fn copy_and_remove_still_keeps_an_original_with_another_fault() {
         let before = std::fs::read(&src).unwrap();
         let log = convert(home.path(), &src, container, &["--unclean-copies", "copy"]);
         assert!(std::fs::read(&src).unwrap() == before, "{log}");
-        assert!(log.contains("Original kept:"), "{log}");
+        assert!(log.contains("Original kept,"), "{log}");
     }
 }
 
@@ -567,7 +576,7 @@ fn transcoding_replaces_the_original_with_frames_in_order_and_the_cut_kept() {
         let new = src.with_extension(container);
         assert!(!src.exists() && new.exists(), "{n}: {log}");
         assert!(!log.contains("-c:v copy"), "{log}");
-        assert!(log.contains("Choice: fix by transcoding"), "{log}");
+        assert!(log.contains("(Fix by transcoding)"), "{log}");
         assert_shows_the_same(&source, &new, &log);
     }
 }
@@ -676,15 +685,11 @@ fn a_file_nobody_was_asked_about_waits_and_the_others_start() {
 /// and "unchecked" when it could not look. Neither is the user's choice.
 #[test]
 fn a_file_nobody_was_asked_about_is_not_logged_as_the_users_choice() {
-    for (sent, says) in [
-        ("ask", "no choice was made"),
-        ("unchecked", "could not be checked"),
-    ] {
+    for sent in ["ask", "unchecked"] {
         let request = serde_json::json!({ "outputMode": "replace", "uncleanCopies": sent });
         let settings: BatchRequest = serde_json::from_value(request).unwrap();
-        let choice = settings.into_batch_settings().choice.to_string();
-        assert!(choice.contains(says), "{sent}: {choice}");
-        assert!(!choice.contains("chose"), "{choice}");
+        let choice = settings.into_batch_settings().choice;
+        assert_eq!(choice.button(), None, "{sent}");
     }
 }
 
@@ -706,10 +711,13 @@ fn a_staged_file_gets_the_same_choice() {
         ];
         let log = convert(home.path(), &src, "mp4", &args);
         let new = src.with_extension("mp4");
-        assert!(new.exists() && log.contains("Choice:"), "{log}");
+        assert!(
+            new.exists() && log.contains("out of order in a copy ("),
+            "{log}"
+        );
         assert_eq!(src.exists(), choice == "keep", "{log}");
         assert_eq!(
-            log.contains("Original kept: you chose"),
+            log.contains("Original kept, frames play out of order in the copy"),
             choice == "keep",
             "{log}"
         );
@@ -731,7 +739,10 @@ fn a_kept_original_with_the_outputs_name_is_not_written_over() {
     assert!(std::fs::read(&src).unwrap() == before, "{log}");
     let others = std::fs::read_dir(dir.path()).unwrap().count();
     assert_eq!(others, 2, "{log}");
-    assert!(log.contains("Original kept: you chose"), "{log}");
+    assert!(
+        log.contains("Original kept, frames play out of order in the copy"),
+        "{log}"
+    );
 }
 
 /// An ffprobe that cannot read packets: only a file that could have a fault is
@@ -776,7 +787,10 @@ fn a_file_that_cannot_be_looked_at_keeps_its_original() {
         .unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(std::fs::read(&src).unwrap() == before, "{log}");
-    assert!(log.contains("Could not be checked"), "{log}");
+    assert!(
+        log.contains("Copy faults not checked (ffprobe failed"),
+        "{log}"
+    );
     assert!(log.contains("Done: 0, Failed: 1"), "{log}");
 }
 
@@ -801,14 +815,14 @@ fn a_cut_from_the_middle_or_end_can_be_copied_or_transcoded() {
                 let source = shown(&src);
                 let log = convert(home.path(), &src, container, &["--unclean-copies", choice]);
                 let case = format!("{name} {container} {choice}\n{log}");
-                assert!(log.contains("trimmed footage returns"), "{case}");
+                assert!(log.contains("of trimmed footage"), "{case}");
                 if choice == "keep" {
                     assert!(std::fs::read(&src).unwrap() == before, "{case}");
                     continue;
                 }
                 // ffmpeg 4.4 states the uncut length for such a file, and it
                 // is kept as cut short, as before.
-                if old_ffmpeg() && log.contains("Original kept: the original ends at") {
+                if old_ffmpeg() && log.contains("Original kept, the original ends at") {
                     assert!(std::fs::read(&src).unwrap() == before, "{case}");
                     continue;
                 }
@@ -860,7 +874,7 @@ fn a_job_file_gives_the_choice() {
         .unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(
-        src.exists() && log.contains("Original kept: you chose"),
+        src.exists() && log.contains("Original kept, frames play out of order in the copy"),
         "{log}"
     );
 }

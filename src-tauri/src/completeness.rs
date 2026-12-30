@@ -1092,7 +1092,7 @@ async fn same_sample_rates(
         }
         if !copied && has.secs + TOLERANCE_SECS < had.secs {
             return Err(format!(
-                "the new file holds {:.1}s of sound and the original {:.1}s",
+                "sound is {:.1} s long (original {:.1} s)",
                 has.secs, had.secs
             ));
         }
@@ -1316,9 +1316,7 @@ fn count(line: &str) -> Option<u64> {
 /// output does. Its length and gaps are judged too loosely to show them lost.
 fn same_picture_count(jumps: usize, had: u64, has: u64) -> Result<(), String> {
     if jumps > 0 && has + jumps as u64 * PICTURES_PER_JUMP < had {
-        return Err(format!(
-            "the new file has {has} pictures and the original {had}"
-        ));
+        return Err(format!("video has {has} pictures (original {had})"));
     }
     Ok(())
 }
@@ -1376,9 +1374,7 @@ fn runs_no_longer(output: &Scan, secs: f64) -> Result<(), String> {
     for stream in output.kind("video") {
         let span = timing(&stream.timed, false).span;
         if span > secs + SPAN_TOLERANCE_SECS {
-            return Err(format!(
-                "the new file's picture runs {span:.1}s and the original's {secs:.1}s"
-            ));
+            return Err(format!("video is {span:.1} s long (original {secs:.1} s)"));
         }
     }
     Ok(())
@@ -1428,7 +1424,7 @@ fn same_timing(
         .copied()
         .collect();
     if taken.is_empty() || has.timed.is_empty() {
-        return Err("the check could not run: the picture has no timestamps".into());
+        return Err("video not checked (pictures have no timestamps)".into());
     }
     // A recording that starts mid-picture loses what comes before its first
     // keyframe.
@@ -1451,7 +1447,7 @@ fn same_timing(
     let span = SPAN_TOLERANCE_SECS + all.jumps as f64 * PER_JUMP_SECS;
     if made.span > all.to_end + filled + span || made.span + span < least.span {
         return Err(format!(
-            "the new file's picture runs {:.1}s and the original's {:.1}s",
+            "video is {:.1} s long (original {:.1} s)",
             made.span, all.span
         ));
     }
@@ -1461,7 +1457,7 @@ fn same_timing(
     let squeezed = has.timed.len() <= taken.len() && made.gap + gap < least.gap;
     if made.gap > longest + gap || squeezed {
         return Err(format!(
-            "the new file's longest gap between pictures is {:.2}s and the original's {:.2}s",
+            "longest gap between pictures is {:.2} s (original {:.2} s)",
             made.gap, all.gap
         ));
     }

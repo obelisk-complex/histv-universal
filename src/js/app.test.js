@@ -368,8 +368,8 @@ describe('Replace source confirmation', () => {
 describe('Files that do not copy cleanly', () => {
   const MODE = 'input[name="output-mode"]:checked';
   const found = () => Promise.resolve([
-    { fileName: 'film.avi', fault: 'Frames play out of order' },
-    { fileName: 'holiday.mp4', fault: '1.2 s of trimmed footage returns' },
+    { fileName: 'film.avi', fault: 'Frames play out of order in a copy' },
+    { fileName: 'holiday.mp4', fault: '1.2 s of trimmed footage plays in a copy' },
   ]);
   // Delete source ticked and confirmed, then the dialog.
   const atDialog = async (options = {}) => {
@@ -390,12 +390,12 @@ describe('Files that do not copy cleanly', () => {
     assert.equal(asking(app), true);
     assert.equal(app.$('#modal-unclean-title').textContent, '2 files do not copy cleanly');
     assert.equal(app.$('#unclean-files').textContent,
-      'film.avi: Frames play out of orderholiday.mp4: 1.2 s of trimmed footage returns');
+      'film.avi: Frames play out of order in a copyholiday.mp4: 1.2 s of trimmed footage plays in a copy');
     assert.equal(app.startCalls().length, 0);
   });
 
   it('says "1 file does" for one', async () => {
-    const one = () => Promise.resolve([{ fileName: 'film.avi', fault: 'Frames play out of order' }]);
+    const one = () => Promise.resolve([{ fileName: 'film.avi', fault: 'Frames play out of order in a copy' }]);
     const app = await atDialog({ replies: { unclean_copies: one } });
     assert.equal(app.$('#modal-unclean-title').textContent, '1 file does not copy cleanly');
   });
@@ -464,7 +464,7 @@ describe('Files that do not copy cleanly', () => {
 
   const film = { fileName: 'film.avi', status: 'Pending', videoCodec: 'h264' };
   const clean = { fileName: 'new.mkv', status: 'Pending', videoCodec: 'h264' };
-  const fault = { fileName: 'film.avi', fault: 'Frames play out of order' };
+  const fault = { fileName: 'film.avi', fault: 'Frames play out of order in a copy' };
   // A batch with nothing to ask about, during which `added` join the queue.
   const addedDuring = async (added, options = {}) => {
     let queue = added;
@@ -498,7 +498,7 @@ describe('Files that do not copy cleanly', () => {
     assert.equal(asking(app), false);
     assert.equal(app.startCalls().length, 2);
     assert.match(logged(app),
-      /film\.avi: left in the queue\. No choice was made, and it does not copy cleanly: Frames play out of order/);
+      /film\.avi: Not converted, frames play out of order in a copy \(press Start to choose\)/);
   });
 
   it('asks about a file left queued at the next Start, before anything runs', async () => {
