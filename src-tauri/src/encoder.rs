@@ -1,5 +1,5 @@
-#[cfg(feature = "dovi")]
 use crate::copy_faults::{CopyChoice, CopyFault};
+#[cfg(feature = "dovi")]
 use crate::dovi_pipeline;
 use crate::events::{BatchControl, EventSink};
 use crate::ffmpeg as ffbin;

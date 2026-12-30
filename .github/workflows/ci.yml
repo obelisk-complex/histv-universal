@@ -73,7 +73,7 @@ jobs:
 
       - name: Feature combination check (CLI-only, no dovi)
         working-directory: src-tauri
-        run: cargo check --lib --bin histv-cli --features cli
+        run: cargo check --no-default-features --features cli --lib --bin histv-cli
 
       - name: Feature combination check (all features)
         working-directory: src-tauri
