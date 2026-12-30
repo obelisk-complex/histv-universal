@@ -7,8 +7,8 @@ use crate::encoder::BatchSettings;
 use crate::probe::ProbeResult;
 
 /// Sound an MP4 may hide before it counts as trimmed. Encoders hide their own
-/// start-up delay: 5 to 23 ms measured for AAC, AC-3, MP3 and Opus, 48 ms
-/// (2112 samples) for Apple's AAC and about 115 ms for HE-AAC.
+/// start-up delay: 5 to 23 ms measured for AAC, AC-3, MP3 and Opus. Published
+/// figures are 48 ms for Apple's AAC and about 115 ms for HE-AAC.
 pub const SOUND_DELAY_SECS: f64 = 0.15;
 
 /// Sound hidden beyond this is encoded again when the file is transcoded.

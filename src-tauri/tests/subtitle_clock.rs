@@ -313,14 +313,15 @@ fn a_long_hidden_lead_in_is_converted_and_stays_cut() {
     }
 }
 
-/// A copy into Matroska shows the hidden part, so a long one is not let through.
+/// A copy into Matroska shows the hidden part, so the user is asked.
 #[test]
-fn a_copy_that_would_bring_back_a_long_hidden_part_keeps_the_original() {
+fn a_copy_that_would_bring_back_a_long_hidden_part_can_keep_the_original() {
     for from in [7.12, 9.0] {
         let Some((home, dir)) = case() else { return };
         let src = cut_at(dir.path(), from, 125, true, "");
         let before = std::fs::read(&src).unwrap();
-        let log = run(home.path(), &src, COPY, "mkv");
+        let keep = [COPY, &["--unclean-copies", "keep"]].concat();
+        let log = run(home.path(), &src, &keep, "mkv");
         assert!(std::fs::read(&src).unwrap() == before, "{log}");
         assert!(log.contains("Original kept:"), "{log}");
     }
