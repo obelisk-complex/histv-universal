@@ -370,6 +370,59 @@ fn dolby_vision_that_cannot_be_packaged_does_not_keep_the_original() {
     assert!(!out.contains("Not converted"), "{out}");
 }
 
+/// Dolby Vision over a standard range picture: the 8.1 fixture's video with
+/// its stream saying BT.709 and its record saying profile 4.
+#[test]
+fn a_standard_range_dolby_vision_base_is_not_labelled_pq() {
+    let Some((home, dir)) = case() else { return };
+    let plain = dir.path().join("plain.mkv");
+    std::fs::write(&plain, include_bytes!("fixtures/dovi81.mkv")).unwrap();
+    let src = dir.path().join("film.mkv");
+    let bt709 = "hevc_metadata=colour_primaries=1:transfer_characteristics=1\
+                 :matrix_coefficients=1";
+    let from = plain.to_str().unwrap().to_string();
+    let args = ["-i", &from, "-map", "0:v", "-c", "copy", "-bsf:v", bt709];
+    ffmpeg(&[&args[..], &["-strict", "unofficial"]].concat(), &src);
+    if dovi_profile(&src).is_empty() {
+        return common::skipped("this ffmpeg drops the Dolby Vision record on a remux");
+    }
+    let mut data = std::fs::read(&src).unwrap();
+    // BlockAddIDExtraData: a size, two version bytes, then profile, level,
+    // flags and compatibility id.
+    let element = data.windows(2).position(|w| w == [0x41, 0xed]).unwrap();
+    let at = element + 3;
+    let level = ((data[at + 2] & 1) << 5) | (data[at + 3] >> 3);
+    data[at + 2] = (4 << 1) | (level >> 5);
+    data[at + 3] = ((level & 31) << 3) | (data[at + 3] & 7);
+    data[at + 4] = 2 << 4;
+    std::fs::write(&src, data).unwrap();
+    assert_eq!(dovi_profile(&src), "4");
+
+    let out = replace(home.path(), &src, &["-e", "libx265", "-b", "0.05"]);
+    assert!(out.contains("Done: 1"), "{out}");
+    let new = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.file_stem().unwrap() == "film")
+        .unwrap();
+    // The picture's own label, then the container's.
+    assert_eq!(transfer(&new), "bt709", "{out}");
+    let header = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-nofind_stream_info",
+            "-select_streams",
+            "v:0",
+        ])
+        .args(["-show_entries", "stream=color_transfer", "-of", "compact"])
+        .arg(&new)
+        .output()
+        .unwrap();
+    let header = String::from_utf8_lossy(&header.stdout);
+    assert!(!header.contains("smpte2084"), "{header}: {out}");
+}
+
 /// A film between two adverts: the second sound track is only in the middle.
 fn late_track(dir: &Path, ext: &str, muxer: &str) -> PathBuf {
     let mut joined = Vec::new();
@@ -466,7 +519,9 @@ fn transfer(path: &Path) -> String {
         .arg(path)
         .output()
         .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    // A stream with side data ends its line with a comma.
+    let found = String::from_utf8_lossy(&out.stdout);
+    found.trim().trim_end_matches(',').to_string()
 }
 
 #[test]

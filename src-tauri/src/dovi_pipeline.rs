@@ -556,7 +556,8 @@ pub fn dv_profile_mapping(
                     .filter(|c| matches!(c, 1 | 2 | 4))
                     .unwrap_or(1),
             ),
-            _ => (8, 1),
+            // The base layer keeps its curve: SDR (profile 4) is not PQ.
+            _ => (8, source_compat.filter(|c| matches!(c, 2 | 4)).unwrap_or(1)),
         }
     }
 }
@@ -662,6 +663,7 @@ mod tests {
     fn test_mapping_keeps_the_base_of_profile_8() {
         assert_eq!(dv_profile_mapping(8, Some(2), false), (8, 2));
         assert_eq!(dv_profile_mapping(8, Some(4), false), (8, 4));
+        assert_eq!(dv_profile_mapping(4, Some(2), false), (8, 2));
     }
 
     // ── dv_profile_string ──────────────────────────────────────

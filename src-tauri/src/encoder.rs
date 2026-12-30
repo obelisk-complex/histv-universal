@@ -2965,7 +2965,7 @@ async fn encode_single_file(
     // detection (some DV containers omit smpte2084 from container-level metadata).
     let force_sdr = settings.compatibility_mode;
     let (file_pix_fmt, tonemap_filter): (&str, Option<&'static str>) = if is_dovi_tier1 {
-        if !item_is_hdr {
+        if !item_is_hdr && queue[idx].probe.dovi_bl_compat_id != Some(2) {
             sink.log("  Dolby Vision requires 10-bit output - forcing p010le (source container omitted HDR colour metadata)");
         }
         ("p010le", None)
@@ -3686,8 +3686,10 @@ async fn encode_single_file(
         let colour_metadata = if uses_vaapi_hwaccel_decode
             && (is_dovi_tier1 || (item_is_hdr && preserve_hdr && !force_sdr))
         {
-            let colour_primaries = if is_dovi_tier1 {
-                "bt2020" // DV always uses BT.2020
+            // A packaged standard range base is BT.709, any other PQ or HLG.
+            let dovi_compat = queue[idx].probe.dovi_bl_compat_id;
+            let colour_primaries = if is_dovi_tier1 && dovi_compat != Some(2) {
+                "bt2020"
             } else {
                 match queue[idx].probe.color_transfer.as_str() {
                     "smpte2084" => "bt2020",
@@ -3695,8 +3697,10 @@ async fn encode_single_file(
                     _ => "bt709",               // fallback
                 }
             };
-            let colour_trc = if is_dovi_tier1 {
-                "smpte2084" // Dolby Vision packaging uses PQ
+            let colour_trc = if is_dovi_tier1 && dovi_compat == Some(4) {
+                "arib-std-b67"
+            } else if is_dovi_tier1 && dovi_compat != Some(2) {
+                "smpte2084"
             } else {
                 match queue[idx].probe.color_transfer.as_str() {
                     "smpte2084" => "smpte2084",
@@ -3707,7 +3711,11 @@ async fn encode_single_file(
             Some(ColourMetadata {
                 primaries: colour_primaries,
                 trc: colour_trc,
-                matrix: "bt2020nc",
+                matrix: if colour_primaries == "bt709" {
+                    "bt709"
+                } else {
+                    "bt2020nc"
+                },
                 range: "tv",
             })
         } else {

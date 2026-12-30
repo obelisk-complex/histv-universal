@@ -237,11 +237,16 @@ fn hdr_curve_kept(tonemapped: bool, source: &Scan, output: &Scan) -> Result<(), 
         video.map_or_else(String::new, |s| s.transfer.clone())
     };
     let (had, has) = (transfer(source), transfer(output));
-    if tonemapped && is_hdr_transfer(&has) {
+    if tonemapped && (is_hdr_transfer(&has) || output.header_hdr) {
         return Err("the output is still labelled HDR after tonemapping".into());
     }
     if !tonemapped && is_hdr_transfer(&had) && has != had {
         return Err("the output is not in HDR".into());
+    }
+    let stated = !matches!(had.as_str(), "" | "unknown");
+    let sdr = stated && !is_hdr_transfer(&had);
+    if sdr && (is_hdr_transfer(&has) || output.header_hdr) {
+        return Err("the output is labelled HDR and the original is not".into());
     }
     Ok(())
 }
@@ -335,6 +340,8 @@ struct Scan {
     start_time: f64,
     streams: Vec<Stream>,
     error: Option<String>,
+    /// Whether the container labels the picture PQ or HLG.
+    header_hdr: bool,
 }
 
 /// "8.5" or "00:00:08.500000000".
@@ -410,10 +417,12 @@ impl Scan {
         else {
             return;
         };
+        let Some(label) = crate::probe::container_hdr_label(path).await else {
+            return;
+        };
+        self.header_hdr = true;
         if matches!(self.streams[at].transfer.as_str(), "" | "unknown") {
-            if let Some(label) = crate::probe::container_hdr_label(path).await {
-                self.streams[at].transfer = label.transfer;
-            }
+            self.streams[at].transfer = label.transfer;
         }
     }
 
@@ -1414,6 +1423,15 @@ mod tests {
         }
         assert!(!check(false, "smpte2084", "arib-std-b67"));
         assert!(check(false, "bt709", "unknown"));
+        for hdr in ["smpte2084", "arib-std-b67"] {
+            assert!(!check(false, "bt709", hdr));
+            assert!(check(false, "unknown", hdr));
+        }
+        // Players may go by the container over an SDR picture.
+        let mut headed = with("bt709");
+        headed.header_hdr = true;
+        assert!(hdr_curve_kept(false, &with("bt709"), &headed).is_err());
+        assert!(hdr_curve_kept(true, &with("smpte2084"), &headed).is_err());
     }
 
     #[test]
