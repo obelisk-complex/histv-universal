@@ -241,6 +241,82 @@ fn a_transparent_animated_webp_is_not_kept() {
     c.drops(&src, &["-e", "libx265", "--container", "mkv"], "mkv");
 }
 
+/// The width and height of each frame stored in an animated WebP.
+fn webp_frames(file: &[u8]) -> Vec<(u32, u32)> {
+    let side = |at: usize| u32::from_le_bytes([file[at], file[at + 1], file[at + 2], 0]) + 1;
+    (0..file.len() - 4)
+        .filter(|&i| &file[i..i + 4] == b"ANMF")
+        .map(|i| (side(i + 14), side(i + 17)))
+        .collect()
+}
+
+/// A square moving over a flat ground, which the encoder stores as frames
+/// smaller than the canvas.
+fn moving_square(c: &Case) -> (PathBuf, &'static str) {
+    let shapes = "color=s=320x240:r=10:d=1,format=rgba,geq=a=255\
+        :r='if(between(X,N*24,N*24+79)*between(Y,80,159),230,40)'\
+        :g='if(between(X,N*24,N*24+79)*between(Y,80,159),230,40)'\
+        :b='if(between(X,N*24,N*24+79)*between(Y,80,159),230,40)'";
+    let src = c.path("film.webp");
+    #[rustfmt::skip]
+    ffmpeg(&["-f", "lavfi", "-i", shapes, "-c:v", "libwebp_anim", "-lossless", "1"], &src);
+    let frames = webp_frames(&std::fs::read(&src).unwrap());
+    assert!(frames.iter().any(|f| f.0 < 320), "{frames:?}");
+    (src, shapes)
+}
+
+fn grey_pictures(input: &[&str]) -> Vec<Vec<u8>> {
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin", "-v", "error"])
+        .args(input)
+        .args(["-vf", "fps=10,format=gray", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    out.stdout.chunks(320 * 240).map(<[u8]>::to_vec).collect()
+}
+
+#[test]
+fn every_picture_of_an_animated_webp_is_carried() {
+    if !common::has_encoder("libwebp_anim") {
+        return common::skipped("no libwebp_anim");
+    }
+    let Some(c) = case() else { return };
+    let (src, shapes) = moving_square(&c);
+    let had = grey_pictures(&["-f", "lavfi", "-i", shapes]);
+    let flags = ["-b", "2", "-e", "libx265", "--container", "mkv"];
+    let (new, log) = c.converts(&src, &flags, "mkv");
+    let has = grey_pictures(&["-i", text(&new)]);
+    assert_eq!((had.len(), has.len()), (10, 10), "{log}");
+    for (n, (a, b)) in had.iter().zip(&has).enumerate() {
+        let wrong = a
+            .iter()
+            .zip(b)
+            .filter(|(a, b)| a.abs_diff(**b) > 40)
+            .count();
+        assert!(wrong < a.len() / 100, "picture {n}: {wrong} pixels: {log}");
+    }
+}
+
+/// A frame stored larger than it is stated to be leaves bytes unread.
+#[test]
+fn a_webp_that_decodes_to_more_than_it_states_keeps_the_original() {
+    if !common::has_encoder("libwebp_anim") {
+        return common::skipped("no libwebp_anim");
+    }
+    let Some(c) = case() else { return };
+    let (src, _) = moving_square(&c);
+    let mut file = std::fs::read(&src).unwrap();
+    let last = file.windows(4).rposition(|w| w == b"ANMF").unwrap();
+    // The stated width, less one, is two less.
+    file[last + 14] -= 2;
+    std::fs::write(&src, file).unwrap();
+    c.keeps(
+        &src,
+        &["-e", "libx265", "--container", "mkv"],
+        "read errors in the original: the frames are not the sizes the file states",
+    );
+}
+
 fn has_stereo(video: &Path) -> bool {
     #[rustfmt::skip]
     let out = run("ffprobe", &[

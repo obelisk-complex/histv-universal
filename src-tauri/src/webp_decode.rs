@@ -577,6 +577,9 @@ pub async fn transcode_animated_webp(
             "rgba",
             "-v",
             "error",
+            // Frames differ in size, and ffmpeg 4.4 to 8.1 would scale each
+            // to the first one's.
+            "-noautoscale",
             "pipe:1",
         ])
         .stdin(std::process::Stdio::piped())
@@ -729,6 +732,11 @@ pub async fn transcode_animated_webp(
             (info.total_duration_ms as f64 / 1000.0) * (decoded_count as f64 / total_frames as f64);
         let total_secs = info.total_duration_ms as f64 / 1000.0;
         sink.file_progress(pct, elapsed_secs, total_secs, None);
+    }
+
+    // Anything left over means the frames were read from the wrong places.
+    if decoded_count as usize == total_frames && !matches!(dec_stdout.read(&mut [0]).await, Ok(0)) {
+        damaged.get_or_insert_with(|| "the frames are not the sizes the file states".into());
     }
 
     // Close encoder stdin to signal EOF
