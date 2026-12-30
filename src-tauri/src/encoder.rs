@@ -2392,6 +2392,8 @@ async fn handle_post_encode(
                 Some("the staged copy and the original differ in size".to_string())
             } else if let Some(why) = forced_lost {
                 Some(why)
+            } else if queue[idx].probe.label.unread {
+                Some("the colour label could not be read when the file was added".to_string())
             } else {
                 let encoded_audio: Vec<usize> = queue[idx]
                     .probe

@@ -460,6 +460,39 @@ fn an_encode_does_not_keep_an_original_with_an_hdr10_base() {
     assert!(std::fs::read(&src).ok() != Some(original), "{log}");
 }
 
+/// A file whose colour label cannot be read is still added, and its original
+/// is not removed.
+#[test]
+fn a_file_whose_label_cannot_be_read_is_added_and_its_original_kept() {
+    if !common::require_ffmpeg() {
+        return common::skipped("ffmpeg not found");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = common::create_test_source(dir.path(), 2).unwrap();
+    // Failing every time, then only for each run's first read, while the
+    // file is added.
+    let once = format!(
+        "[ -e '{0}'.$PPID ] || {{ : > '{0}'.$PPID; exit 1; }}",
+        text(&dir.path().join("failed"))
+    );
+    for fail in ["exit 1", &once] {
+        let ffprobe = format!(
+            "#!/bin/sh\ncase \"$*\" in *-nofind_stream_info*) {fail} ;; esac\nexec '{}' \"$@\"\n",
+            real("ffprobe").display()
+        );
+        let (_bin, cli) = stubbed_cli(&[("ffprobe", ffprobe)]);
+        keeps_in_both_modes(
+            &cli,
+            home.path(),
+            &src,
+            &["-b", "100"],
+            "could not be read when the file was added",
+        );
+        std::fs::remove_file(src.with_extension("unverified.mkv")).unwrap();
+    }
+}
+
 /// A label that cannot be read is not taken for no label.
 #[test]
 fn a_header_that_cannot_be_read_keeps_the_original() {

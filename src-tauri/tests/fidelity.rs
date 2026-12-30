@@ -1165,3 +1165,28 @@ fn positioned_or_coloured_webvtt_does_not_keep_the_original() {
         c.drops(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
     }
 }
+
+/// Many early Blu-rays hold VC-1, which ffprobe cannot open in a transport
+/// stream without decoding it.
+#[test]
+fn a_vc1_transport_stream_is_added_and_converted() {
+    let Some(c) = case() else { return };
+    let src = c.path("disc.m2ts");
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/vc1.m2ts"),
+        &src,
+    )
+    .unwrap();
+    // Kept beside the original: the made-up pictures do not decode cleanly.
+    let folder = c.path("out");
+    let into = [
+        "--output-mode",
+        "folder",
+        "-o",
+        text(&folder),
+        "-e",
+        "libx265",
+    ];
+    let log = c.run(&src, &into);
+    assert!(folder.join("disc.mkv").is_file(), "{log}");
+}

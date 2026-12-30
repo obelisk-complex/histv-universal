@@ -103,6 +103,8 @@ pub struct Label {
     pub from_header: bool,
     /// The transfer the header states.
     pub header_transfer: Option<String>,
+    /// The label could not be read when the file was added.
+    pub unread: bool,
 }
 
 impl Label {
@@ -133,6 +135,29 @@ impl Label {
     }
 }
 
+/// ffprobe's names for transport, program and raw streams, whose headers hold
+/// no colour label. ffprobe 6.1 and 8.1 cannot open VC-1 in one without
+/// decoding it, so their headers are not read.
+const NO_HEADER_LABEL: [&str; 17] = [
+    "mpegts",
+    "mpeg",
+    "mpegvideo",
+    "h264",
+    "hevc",
+    "vc1",
+    "m4v",
+    "av1",
+    "obu",
+    "vvc",
+    "evc",
+    "cavsvideo",
+    "avs2",
+    "avs3",
+    "dirac",
+    "h261",
+    "h263",
+];
+
 /// One ffprobe run over the first picture track of `path`, as JSON.
 async fn picture_json(path: &std::path::Path, how: &[&str]) -> Result<serde_json::Value, String> {
     let mut cmd = ffmpeg::ffprobe_command();
@@ -158,7 +183,8 @@ async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value)
     // between keyframes: neither gives a picture at once.
     let mut frames = serde_json::Value::Null;
     for interval in ["%+#1", "%+#64", "%+#1500"] {
-        frames = picture_json(path, &["-read_intervals", interval, "-show_frames"]).await?;
+        let how = ["-read_intervals", interval, "-show_frames", "-show_format"];
+        frames = picture_json(path, &how).await?;
         if frames["frames"].get(0).is_some() {
             break;
         }
@@ -168,7 +194,12 @@ async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value)
         .ok_or("no picture could be decoded")?;
     // ffmpeg 4.4 to 8.1: this leaves the header's values as they are. A file
     // whose header lists no track states none.
-    let header = picture_json(path, &["-nofind_stream_info", "-show_streams"]).await?;
+    let format = frames["format"]["format_name"].as_str().unwrap_or_default();
+    let header = if NO_HEADER_LABEL.contains(&format) {
+        serde_json::Value::Null
+    } else {
+        picture_json(path, &["-nofind_stream_info", "-show_streams"]).await?
+    };
     let header = &header["streams"][0];
     let value = |entry: &serde_json::Value, key: &str| {
         let value = entry[key].as_str()?;
@@ -188,6 +219,7 @@ async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value)
         matrix: merged("color_space"),
         header_transfer: value(header, "color_transfer"),
         from_header,
+        unread: false,
     };
     Ok((label, frames))
 }
@@ -757,7 +789,17 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
 
     let (label, first_frames) = read_label(std::path::Path::new(file_path))
         .await
-        .map_err(|e| format!("Could not read the colour label of '{file_path}': {e}"))?;
+        .unwrap_or_else(|e| {
+            sink.log(&format!(
+                "  WARNING: {file_path}: the colour label could not be read ({e}), so it \
+                 is converted as unlabelled and the original is kept"
+            ));
+            let label = Label {
+                unread: true,
+                ..Label::default()
+            };
+            (label, serde_json::Value::Null)
+        });
     let hdr = label.transfer.as_deref();
     let hdr = hdr.filter(|t| crate::completeness::is_hdr_transfer(t));
     let is_hdr = hdr.is_some();
