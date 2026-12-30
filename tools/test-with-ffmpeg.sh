@@ -43,4 +43,12 @@ for tool in ffmpeg ffprobe; do
 done
 echo "Testing with $wanted"
 
-cargo test --features dovi,cli "$@"
+# A test that returns early still passes, so its skips are counted.
+log="$target/test.log"
+{
+    status=0
+    cargo test --features dovi,cli "$@" 2>&1 || status=$?
+    echo "$status" > "$target/test.status"
+} | tee "$log"
+echo "Tests that skipped: $(grep -c '^skipped ' "$log" || true)"
+exit "$(cat "$target/test.status")"
