@@ -828,8 +828,9 @@ fn a_late_track_that_runs_to_the_end_is_carried_over() {
     assert_eq!(audio_tracks(&src.with_extension("mkv")), 2, "{out}");
 }
 
+/// An empty track cannot be told from a scrambled one.
 #[test]
-fn a_track_announced_with_no_data_does_not_stop_a_conversion() {
+fn a_track_announced_with_no_data_is_converted_and_the_original_kept() {
     for empty in 0..3 {
         for flags in [ENCODE, COPY] {
             let Some((home, dir)) = case() else { return };
@@ -840,11 +841,13 @@ fn a_track_announced_with_no_data_does_not_stop_a_conversion() {
                 film.extend(announced_only(bytes));
             }
             let src = dir.path().join("film.ts");
-            std::fs::write(&src, film).unwrap();
+            std::fs::write(&src, &film).unwrap();
             let out = replace(home.path(), &src, flags);
             let what = format!("part {empty} {flags:?}: {out}");
-            assert!(!src.exists(), "{what}");
-            assert_eq!(audio_tracks(&src.with_extension("mkv")), 1, "{what}");
+            assert_eq!(std::fs::read(&src).unwrap(), film, "{what}");
+            let new = src.with_extension("unverified.mkv");
+            assert_eq!(audio_tracks(&new), 1, "{what}");
+            assert!(out.contains("audio 1 has no data"), "{what}");
         }
     }
 }
@@ -1018,5 +1021,37 @@ fn yuv_video_is_never_relabelled_rgb() {
                 assert_ne!(frame_value(new, "color_space"), "gbr", "{what}");
             }
         }
+    }
+}
+
+/// The second sound track is scrambled: the bits are set and the data is not
+/// what was sent.
+fn scrambled(mut stream: Vec<u8>) -> Vec<u8> {
+    for packet in stream.chunks_mut(188) {
+        if pid(packet) != SECOND_SOUND {
+            continue;
+        }
+        let mut at = 4;
+        if packet[3] & 0x20 != 0 {
+            at += 1 + usize::from(packet[4]);
+        }
+        packet[3] |= 0x80;
+        for (n, byte) in packet[at..].iter_mut().enumerate() {
+            *byte ^= (n as u8).wrapping_mul(151) | 1;
+        }
+    }
+    stream
+}
+
+#[test]
+fn a_scrambled_sound_track_keeps_the_original() {
+    for flags in [ENCODE, COPY] {
+        let Some((home, dir)) = case() else { return };
+        let film = scrambled(part(dir.path(), "0", "8", 2));
+        let src = dir.path().join("film.ts");
+        std::fs::write(&src, &film).unwrap();
+        let out = replace(home.path(), &src, flags);
+        assert_eq!(std::fs::read(&src).unwrap(), film, "{out}");
+        assert!(out.contains("audio 1 has no data"), "{out}");
     }
 }
