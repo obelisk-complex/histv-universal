@@ -51,6 +51,8 @@ pub struct Check<'a> {
     pub tonemapped: bool,
     /// The user chose a codec that drops the interlacing.
     pub may_lose_fields: bool,
+    /// The picture was encoded and not copied.
+    pub encoded_video: bool,
     /// The audio tracks of the source that were encoded and not copied.
     pub encoded_audio: &'a [usize],
     /// The source's length as probed, for progress. Zero when not known.
@@ -213,15 +215,35 @@ pub async fn verify(
     }
     sink.check_progress("Checking the subtitles", 0.0);
     let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
-    let film = |scan: &Scan| scan.film_start() - scan.start_time;
-    let had = crate::subtitles::extract_on_film_clock(check.source, &from, film(&source), control)
-        .await?;
-    let has =
-        crate::subtitles::extract_on_film_clock(check.output, &to, film(&output), control).await?;
+    let shift = film_shift(&source, &output, check.encoded_video, check.encoded_audio);
+    let had = crate::subtitles::extract_with_lead(check.source, &from, control).await?;
+    let has = crate::subtitles::extract_with_lead(check.output, &to, control).await?;
     for (had, has) in had.iter().zip(&has) {
-        crate::subtitles::every_line_shown_on_film_clock(had, has)?;
+        crate::subtitles::shown_from(crate::subtitles::LEAD_MS, shift, had, has)?;
     }
     Ok(())
+}
+
+/// The seconds every line of the film has to have moved by: as far as the first
+/// sound did, or the picture of a silent film. A copy shows the packets an MP4
+/// marks as hidden, and an encode drops them.
+fn film_shift(source: &Scan, output: &Scan, encoded_video: bool, encoded_audio: &[usize]) -> f64 {
+    let moved = |kind, encoded: &dyn Fn(usize) -> bool| {
+        let pairs = source.kind(kind).zip(output.kind(kind)).enumerate();
+        pairs
+            .filter_map(|(n, (had, has))| {
+                let from = if encoded(n) {
+                    had.first_shown
+                } else {
+                    had.first
+                };
+                Some((has.first? - output.start_time) - (from? - source.start_time))
+            })
+            .next()
+    };
+    moved("audio", &|n| encoded_audio.contains(&n))
+        .or_else(|| moved("video", &|_| encoded_video))
+        .unwrap_or(0.0)
 }
 
 /// Whether `transfer` is one of the two HDR curves, PQ and HLG.
@@ -365,6 +387,8 @@ struct Stream {
     /// Where the header says the track starts.
     start_time: Option<f64>,
     first: Option<f64>,
+    /// The first packet a player shows: MP4 marks those it does not with `D`.
+    first_shown: Option<f64>,
     /// The first packet that holds more than MP4's two-byte empty subtitle
     /// sample, at zero if it is timed before that.
     cue: Option<f64>,
@@ -410,8 +434,12 @@ impl Scan {
                     return;
                 };
                 let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
+                let hidden = field("flags").is_some_and(|f| f.contains('D'));
                 let stream = self.stream(i);
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
+                if !hidden {
+                    stream.first_shown = Some(stream.first_shown.map_or(at, |f| f.min(at)));
+                }
                 stream.end = stream.end.max(end);
                 if index("size").is_some_and(|size| size > 2) {
                     let at = at.max(0.0);
@@ -469,15 +497,6 @@ impl Scan {
         ["video", "audio", "subtitle"]
             .into_iter()
             .flat_map(|k| self.kind(k))
-    }
-
-    /// Where the sound starts, or the picture of a silent film. An encode may
-    /// fill the picture out back to the file's start, never the sound.
-    fn film_start(&self) -> f64 {
-        let first = |kind| self.kind(kind).filter_map(|s| s.first).reduce(f64::min);
-        first("audio")
-            .or_else(|| first("video"))
-            .unwrap_or(self.start_time)
     }
 
     /// The subtitle tracks in the order ffmpeg numbers them.
@@ -624,6 +643,7 @@ pub(crate) async fn field_orders(
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs,
     };
@@ -878,6 +898,7 @@ pub(crate) async fn audio_rates(
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs,
     };
@@ -1081,7 +1102,7 @@ async fn scan(
         .arg(
             "format=format_name,duration,start_time:stream=index,codec_name,codec_type,duration,start_time\
              :stream_tags=DURATION:stream_disposition=attached_pic\
-             :packet=stream_index,pts_time,dts_time,duration_time,size",
+             :packet=stream_index,pts_time,dts_time,duration_time,size,flags",
         )
         .args(crate::late_tracks::input_args(path))
         .arg(path);
@@ -1542,5 +1563,139 @@ mod tests {
             .is_ok());
         let lost = same_picture_size(&wide, &square, false, &control).await;
         assert!(lost.is_err_and(|why| why.contains("pixel shape")));
+    }
+
+    fn has_ffmpeg() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok()
+    }
+
+    fn ffmpeg(args: &[&str], out: &Path) {
+        let done = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-y"])
+            .args(args)
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
+    async fn verdict(
+        source: &Path,
+        output: &Path,
+        encoded_video: bool,
+        encoded_audio: &[usize],
+    ) -> Result<(), String> {
+        let check = Check {
+            source,
+            output,
+            threads: 0,
+            low_priority: false,
+            webp: None,
+            tonemapped: false,
+            may_lose_fields: false,
+            encoded_video,
+            encoded_audio,
+            duration_secs: 0.0,
+        };
+        let sink = crate::test_helpers::NoopSink;
+        verify(&check, &crate::test_helpers::NoopBatchControl, &sink).await
+    }
+
+    /// For each way the film's clock is read, an output as it should be passes,
+    /// and one whose lines alone moved 0.4 s does not.
+    #[tokio::test]
+    async fn a_line_that_really_moved_keeps_the_original() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let text = |path: &Path| path.to_str().unwrap().to_string();
+        let cues = "1\n00:00:06,000 --> 00:00:07,000\nFIRST\n\n\
+                    2\n00:00:08,000 --> 00:00:09,000\nSECOND\n";
+        std::fs::write(at("s.srt"), cues).unwrap();
+        let subs = text(&at("s.srt"));
+        let mut args = vec!["-f", "lavfi", "-i", "testsrc=s=320x240:r=25:d=12"];
+        args.extend(["-f", "lavfi", "-i", "sine=d=12", "-i", &subs]);
+        args.extend(["-map", "0:v", "-map", "2:s", "-c:s", "mov_text"]);
+        args.extend(["-c:v", "libx264", "-g", "125", "-bf", "0"]);
+        ffmpeg(&args, &at("silent.mp4"));
+        args.extend(["-map", "1:a", "-c:a", "aac"]);
+        ffmpeg(&args, &at("sound.mp4"));
+
+        for (name, whole) in [("silent", "silent.mp4"), ("sound", "sound.mp4")] {
+            // Cut without re-encoding: 0.32 s is hidden before the start.
+            let src = at(&format!("{name}-cut.mp4"));
+            let whole = text(&at(whole));
+            ffmpeg(
+                &["-ss", "5.32", "-i", &whole, "-map", "0", "-c", "copy"],
+                &src,
+            );
+            for encoded in [false, true] {
+                let codecs: &[&str] = match encoded {
+                    true => &["-c:v", "libx264", "-c:a", "aac", "-c:s", "mov_text"],
+                    // Timed text is written anew, as HISTV writes it.
+                    false => &["-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text"],
+                };
+                let from = text(&src);
+                let good = at(&format!("{name}-{encoded}.mp4"));
+                let args = ["-i", &from, "-map", "0"];
+                ffmpeg(&[&args[..], codecs].concat(), &good);
+                let moved = at(&format!("{name}-{encoded}-moved.mp4"));
+                let late = text(&good);
+                let args = ["-i", &late, "-itsoffset", "0.4", "-i", &late];
+                let maps = ["-map", "0:v", "-map", "0:a?", "-map", "1:s"];
+                let copies = ["-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text"];
+                ffmpeg(&[&args[..], &maps, &copies].concat(), &moved);
+                let audio: &[usize] = if encoded && name == "sound" {
+                    &[0]
+                } else {
+                    &[]
+                };
+                let passed = verdict(&src, &good, encoded, audio).await;
+                assert_eq!(passed, Ok(()), "{name} {encoded}");
+                let refused = verdict(&src, &moved, encoded, audio).await;
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|why| why.contains("subtitle line")),
+                    "{name} {encoded}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_line_long_before_the_sound_is_still_looked_for() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let line = |from: &str, to: &str, text: &str| format!("1\n{from} --> {to}\n{text}\n\n");
+        let late = line("00:20:00,500", "00:20:01,500", "LATE");
+        let both = line("00:00:05,000", "00:00:06,000", "EARLY") + &late.replace("1\n", "2\n");
+        let film = |name: &str, cues: &str| {
+            std::fs::write(at("s.srt"), cues).unwrap();
+            let subs = at("s.srt").to_str().unwrap().to_string();
+            let mut args = vec!["-f", "lavfi", "-i", "testsrc=s=64x64:r=1:d=1203"];
+            args.extend(["-itsoffset", "1200", "-f", "lavfi", "-i", "sine=d=3"]);
+            args.extend(["-i", &subs, "-map", "0:v", "-map", "1:a", "-map", "2:s"]);
+            args.extend(["-c:v", "libx264", "-c:a", "aac", "-c:s", "mov_text"]);
+            ffmpeg(&args, &at(name));
+            at(name)
+        };
+        let source = film("source.mp4", &both);
+        let whole = film("whole.mp4", &both);
+        let dropped = film("dropped.mp4", &late);
+        assert_eq!(verdict(&source, &whole, false, &[]).await, Ok(()));
+        let why = verdict(&source, &dropped, false, &[]).await;
+        assert!(
+            why.as_ref().is_err_and(|why| why.contains("subtitle line")),
+            "{why:?}"
+        );
     }
 }

@@ -105,28 +105,33 @@ fn words(text: &str) -> Vec<String> {
 
 /// Every line of `source` is on screen in `output` for all of its own time.
 pub fn every_line_shown(source: &[Cue], output: &[Cue]) -> Result<(), String> {
-    shown_from(0, source, output)
+    shown_from(0, 0.0, source, output)
 }
 
-/// `every_line_shown` for cues `extract_on_film_clock` read.
-pub(crate) fn every_line_shown_on_film_clock(source: &[Cue], output: &[Cue]) -> Result<(), String> {
-    shown_from(LEAD_MS, source, output)
-}
-
-/// `zero` is where the film starts on the cues' clock, for the message.
-fn shown_from(zero: u64, source: &[Cue], output: &[Cue]) -> Result<(), String> {
+/// `every_line_shown` where the film has moved `shift` seconds, so each line is
+/// to have moved as far. `zero` is where the file starts on the cues' clock, for
+/// the message.
+pub(crate) fn shown_from(
+    zero: u64,
+    shift: f64,
+    source: &[Cue],
+    output: &[Cue],
+) -> Result<(), String> {
+    let shift = (shift * 1000.0).round() as i64;
+    let moved = |ms: u64| ms.saturating_add_signed(shift);
     let secs = |ms: u64| (ms as f64 - zero as f64) / 1000.0;
     let mut output: Vec<(&Cue, Vec<String>)> = output.iter().map(|c| (c, words(&c.text))).collect();
     output.sort_by_key(|(c, _)| c.from);
     for cue in source {
         for line in words(&cue.text) {
-            let mut shown_to = cue.from;
+            let (from, to) = (moved(cue.from), moved(cue.to));
+            let mut shown_to = from;
             for (other, lines) in &output {
                 if other.from <= shown_to + TOLERANCE_MS && lines.contains(&line) {
                     shown_to = shown_to.max(other.to);
                 }
             }
-            if shown_to + TOLERANCE_MS < cue.to {
+            if shown_to + TOLERANCE_MS < to {
                 return Err(format!(
                     "the output drops or cuts short the subtitle line at {:.1}s-{:.1}s",
                     secs(cue.from),
@@ -193,26 +198,18 @@ pub async fn extract(
     extract_with(path, tracks, &[], control).await
 }
 
-/// `extract`, with every time given from the film's start, `behind` seconds
-/// after what ffmpeg counts from, on a clock that begins at `LEAD_SECS`. The
-/// lead keeps ffmpeg from moving every line where one is timed before the film.
-pub async fn extract_on_film_clock(
+/// `extract` on a clock that begins at `LEAD_SECS`. The lead keeps ffmpeg from
+/// moving every line where one is timed before the file's start.
+pub(crate) async fn extract_with_lead(
     path: &Path,
     tracks: &[usize],
-    behind: f64,
     control: &dyn BatchControl,
 ) -> Result<Vec<Vec<Cue>>, String> {
-    let lead = ["-output_ts_offset", LEAD_SECS];
-    let mut found = extract_with(path, tracks, &lead, control).await?;
-    let moved = |ms: u64| ms.saturating_add_signed(-(behind * 1000.0).round() as i64);
-    for cue in found.iter_mut().flatten() {
-        (cue.from, cue.to) = (moved(cue.from), moved(cue.to));
-    }
-    Ok(found)
+    extract_with(path, tracks, &["-output_ts_offset", LEAD_SECS], control).await
 }
 
-const LEAD_SECS: &str = "1000";
-const LEAD_MS: u64 = 1_000_000;
+const LEAD_SECS: &str = "100000";
+pub(crate) const LEAD_MS: u64 = 100_000_000;
 
 async fn extract_with(
     path: &Path,

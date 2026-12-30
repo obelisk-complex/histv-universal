@@ -2408,6 +2408,7 @@ async fn handle_post_encode(
                         low_priority: settings.low_priority,
                         tonemapped: tonemaps && !copied,
                         may_lose_fields,
+                        encoded_video: !copied,
                         encoded_audio: &encoded_audio,
                         duration_secs: item_duration_secs,
                         webp: webp
@@ -5380,21 +5381,31 @@ pub async fn probe_crf_viability(
 /// for Matroska those that convert its timed text. A source whose tags cannot
 /// be read gets none, and the completeness check reads it again.
 async fn tag_args(source: &str, ext: &str) -> Vec<String> {
-    crate::tags::read(std::path::Path::new(source))
-        .await
-        .map(|tags| {
-            let mp4 = ext == "mp4";
-            let mut args = crate::tags::carry_args(&tags, mp4);
-            if !mp4 {
-                args.extend(timed_text_args(&tags));
-            } else if tags.late_picture && tags.of('s').any(|t| t.codec == "mov_text") {
-                // A line timed before the picture would otherwise move every
-                // line early.
-                args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
-            }
-            args
-        })
-        .unwrap_or_default()
+    let Ok(tags) = crate::tags::read(std::path::Path::new(source)).await else {
+        return Vec::new();
+    };
+    let mp4 = ext == "mp4";
+    let mut args = crate::tags::carry_args(&tags, mp4);
+    if !mp4 {
+        args.extend(timed_text_args(&tags));
+    } else if tags.late_picture && writes_timed_text(&tags) {
+        // A line timed before the picture would otherwise move every line
+        // early.
+        args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+        // With no sound, ffmpeg 4.4 and 6.1 repeat the first picture back to
+        // the file's start. ffmpeg 9 refuses `-vsync`.
+        if tags.of('a').next().is_none() && ffmpeg_major().await.is_some_and(|m| m < 8) {
+            args.extend(["-vsync".into(), "vfr".into()]);
+        }
+    }
+    args
+}
+
+/// Whether `tags` has subtitles that MP4 takes, as timed text.
+fn writes_timed_text(tags: &crate::tags::Tags) -> bool {
+    let bitmap = crate::completeness::BITMAP_SUBTITLES;
+    let text = |t: &crate::tags::Track| !bitmap.contains(&t.codec.as_str());
+    tags.of('s').any(text)
 }
 
 /// Matroska cannot hold MP4 timed text (mov_text): the arguments that convert

@@ -120,6 +120,7 @@ async fn check(source: &Path, output: &Path) -> Result<(), String> {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs: 0.0,
     };

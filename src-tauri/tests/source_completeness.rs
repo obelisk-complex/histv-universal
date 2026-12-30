@@ -695,6 +695,7 @@ fn an_output_with_a_subtitle_line_cut_short_is_refused() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs: 6.0,
     };
@@ -1347,6 +1348,7 @@ fn missing_hdr_brightness_limits_do_not_keep_the_original() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs: 6.0,
     };
@@ -2129,6 +2131,7 @@ fn a_copy_of_aac_that_changes_sample_rate_is_refused() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs: 12.0,
     };
@@ -2385,6 +2388,7 @@ fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
+        encoded_video: false,
         encoded_audio: &[],
         duration_secs: 6.0,
     };
