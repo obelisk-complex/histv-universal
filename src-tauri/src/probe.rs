@@ -218,10 +218,16 @@ async fn picture_json(path: &std::path::Path, how: &[&str]) -> Result<serde_json
 /// The label of `path`, and ffprobe's JSON for the frames it was read from.
 async fn read_label(path: &std::path::Path) -> Result<(Label, serde_json::Value), String> {
     // A cut file's first packets can be hidden, and a recording can start
-    // between keyframes: neither gives a picture at once.
+    // between keyframes: neither gives a picture at once. Decoding keyframes
+    // alone finds a late one in one quick pass; the last read is for a stream
+    // that marks none.
     let mut frames = serde_json::Value::Null;
-    for interval in ["%+#1", "%+#64", "%+#1500"] {
-        let how = ["-read_intervals", interval, "-show_frames", "-show_format"];
+    for how in [
+        &["-read_intervals", "%+#1"][..],
+        &["-read_intervals", "%+#1500", "-skip_frame", "nokey"],
+        &["-read_intervals", "%+#1500"],
+    ] {
+        let how = [how, &["-show_frames", "-show_format"]].concat();
         frames = picture_json(path, &how).await?;
         if frames["frames"].get(0).is_some() {
             break;

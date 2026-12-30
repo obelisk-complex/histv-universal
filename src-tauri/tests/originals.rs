@@ -515,3 +515,41 @@ fn a_header_that_cannot_be_read_keeps_the_original() {
         "the check could not run",
     );
 }
+
+/// Decoding every picture up to a late one took seconds on 4K.
+#[test]
+fn a_recording_that_starts_between_keyframes_is_added_by_its_keyframes_alone() {
+    if !common::require_ffmpeg() || !common::has_encoder("libx264") {
+        return common::skipped("ffmpeg with libx264 not found");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("film.ts");
+    #[rustfmt::skip]
+    run("ffmpeg", &[
+        "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:r=25:d=12",
+        "-c:v", "libx264", "-g", "150", "-keyint_min", "150", "-sc_threshold", "0",
+        text(&src),
+    ]);
+    // Without its first keyframe, so no picture comes for over 64 packets.
+    let whole = std::fs::read(&src).unwrap();
+    std::fs::write(&src, &whole[188 * 100..]).unwrap();
+    // Refuses the read that decodes every picture.
+    let ffprobe = format!(
+        "#!/bin/sh\ncase \"$*\" in *nokey*) ;; *%+#1500*) exit 1 ;; esac\nexec '{}' \"$@\"\n",
+        real("ffprobe").display()
+    );
+    let (_bin, cli) = stubbed_cli(&[("ffprobe", ffprobe)]);
+    let out = Command::new(&cli)
+        .args(["--output-mode", "replace", "--overwrite", "yes"])
+        .arg(&src)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("film.ts"), "{log}");
+    assert!(!log.contains("colour label could not be read"), "{log}");
+}
