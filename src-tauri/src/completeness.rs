@@ -11,6 +11,7 @@
 //!   with no packets aside;
 //! - each forced subtitle track is forced in the output (`subtitles::keep_forced`);
 //! - each video and audio track of the output is as long as the source's;
+//! - each picture runs as long as the source's, with the same longest gap;
 //! - each text subtitle line is shown;
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
@@ -170,6 +171,7 @@ pub async fn verify(
             .next()
             .map_or(0.0, |s| output.length(s));
         reaches("output video", length, webp.duration_secs)?;
+        runs_no_longer(&output, webp.duration_secs)?;
         return output_decodes(check, control, sink).await;
     }
 
@@ -216,6 +218,8 @@ pub async fn verify(
     same_picture_size(check.source, check.output, animation, past_hidden, control).await?;
     same_picture_changes(check, &source, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;
+    // After the checks that name what else is wrong with such a picture.
+    same_timings(&source, &output, check.encoded_video, check.encoded_audio)?;
     output_decodes(check, control, sink).await?;
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
@@ -410,6 +414,19 @@ struct Stream {
     /// sample, at zero if it is timed before that.
     cue: Option<f64>,
     end: f64,
+    /// The timed packets, in the file's order.
+    timed: Vec<Packet>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Packet {
+    /// When it is shown.
+    at: f64,
+    /// When it is decoded, which runs forward until the clock jumps.
+    clock: f64,
+    length: f64,
+    keyframe: bool,
+    hidden: bool,
 }
 
 #[derive(Debug, Default)]
@@ -453,9 +470,19 @@ impl Scan {
                 let Some(i) = index("stream_index") else {
                     return;
                 };
-                let end = at + field("duration_time").and_then(seconds).unwrap_or(0.0);
+                let length = field("duration_time").and_then(seconds).unwrap_or(0.0);
+                let end = at + length;
                 let hidden = field("flags").is_some_and(|f| f.contains('D'));
+                let keyframe = field("flags").is_some_and(|f| f.contains('K'));
+                let clock = field("dts_time").and_then(seconds).unwrap_or(at);
                 let stream = self.stream(i);
+                stream.timed.push(Packet {
+                    at,
+                    clock,
+                    length,
+                    keyframe,
+                    hidden,
+                });
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
                 if !hidden {
                     stream.first_shown = Some(stream.first_shown.map_or(at, |f| f.min(at)));
@@ -490,6 +517,14 @@ impl Scan {
             }
             _ => {}
         }
+    }
+
+    /// MPEG transport and program streams and FLV can restart or skip their
+    /// clock, and ffmpeg closes such a jump up.
+    fn clock_can_jump(&self) -> bool {
+        ["mpegts", "mpeg", "flv"]
+            .iter()
+            .any(|f| self.format.split(',').any(|name| name == *f))
     }
 
     fn stream(&mut self, index: u64) -> &mut Stream {
@@ -1212,6 +1247,139 @@ fn compare(
     Ok(())
 }
 
+/// How far a clock runs on from one packet to the next before it has jumped, as
+/// ffmpeg judges it.
+const JUMP_BACK_SECS: f64 = 0.1;
+const JUMP_AHEAD_SECS: f64 = 10.0;
+
+/// Seconds a picture may run longer or shorter than the source's.
+const SPAN_TOLERANCE_SECS: f64 = 0.5;
+
+/// Seconds its longest gap may differ.
+const GAP_TOLERANCE_SECS: f64 = 0.1;
+
+/// Seconds more either may differ where the source's clock jumps: the span for
+/// each jump.
+const PER_JUMP_SECS: f64 = 1.0;
+
+/// How long the pictures run and the longest wait from one to the next, over
+/// each stretch of one clock.
+#[derive(Debug, Default)]
+struct Timing {
+    /// From the first picture to the last.
+    span: f64,
+    /// From the first to the end of the last. One container states how long the
+    /// last one stays and another a usual frame's length.
+    to_end: f64,
+    gap: f64,
+    jumps: usize,
+}
+
+fn timing(packets: &[Packet], can_jump: bool) -> Timing {
+    let jumped = |a: &Packet, b: &Packet| {
+        can_jump && (b.clock < a.clock - JUMP_BACK_SECS || b.clock > a.clock + JUMP_AHEAD_SECS)
+    };
+    let mut timing = Timing::default();
+    for (n, stretch) in packets.chunk_by(|a, b| !jumped(a, b)).enumerate() {
+        let mut shown: Vec<&Packet> = stretch.iter().collect();
+        shown.sort_by(|a, b| a.at.total_cmp(&b.at));
+        if let (Some(first), Some(last)) = (shown.first(), shown.last()) {
+            timing.span += last.at - first.at;
+            timing.to_end += last.at + last.length - first.at;
+        }
+        let gaps = shown.windows(2).map(|w| w[1].at - w[0].at);
+        timing.gap = gaps.fold(timing.gap, f64::max);
+        timing.jumps = n;
+    }
+    timing
+}
+
+/// `Err` when the output's pictures are spread over more than the `secs` an
+/// animation ffmpeg cannot read plays for.
+fn runs_no_longer(output: &Scan, secs: f64) -> Result<(), String> {
+    for stream in output.kind("video") {
+        let span = timing(&stream.timed, false).span;
+        if span > secs + SPAN_TOLERANCE_SECS {
+            return Err(format!(
+                "the new file's picture runs {span:.1}s and the original's {secs:.1}s"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `Err` when a picture of the output runs longer or shorter than the source's,
+/// or its longest gap differs: the file plays without an error when ffmpeg has
+/// moved its timestamps.
+fn same_timings(
+    source: &Scan,
+    output: &Scan,
+    encoded_video: bool,
+    encoded_audio: &[usize],
+) -> Result<(), String> {
+    // An encode drops the packets an MP4 marks as hidden.
+    let taken = |s: &Stream, encoded| if encoded { s.first_shown } else { s.first };
+    let pictures = source.kind("video").map(|s| taken(s, encoded_video));
+    let sounds = source.kind("audio").enumerate();
+    let sounds = sounds.map(|(n, s)| taken(s, encoded_audio.contains(&n)));
+    let start = source.start_of_film(pictures.chain(sounds));
+    let firsts = output.kind("video").chain(output.kind("audio"));
+    let made_start = output.start_of_film(firsts.map(|s| s.first));
+    for (had, has) in source.kind("video").zip(output.kind("video")) {
+        // A constant frame rate repeats a late first picture back to the start
+        // of the film.
+        let late = |from: Option<f64>, start| from.map_or(0.0, |from| from - start);
+        let filled = late(taken(had, encoded_video), start) - late(has.first, made_start);
+        same_timing(source, had, has, encoded_video, filled.max(0.0))?;
+    }
+    Ok(())
+}
+
+fn same_timing(
+    source: &Scan,
+    had: &Stream,
+    has: &Stream,
+    encoded: bool,
+    filled: f64,
+) -> Result<(), String> {
+    if !had.packets {
+        return Ok(());
+    }
+    let taken: Vec<Packet> = had
+        .timed
+        .iter()
+        .filter(|p| !(encoded && p.hidden))
+        .copied()
+        .collect();
+    if taken.is_empty() || has.timed.is_empty() {
+        return Err("the check could not run: the picture has no timestamps".into());
+    }
+    // A recording that starts mid-picture loses what comes before its first
+    // keyframe.
+    let keyed = taken.iter().position(|p| p.keyframe).unwrap_or(0);
+    let all = timing(&taken, source.clock_can_jump());
+    let least = timing(&taken[keyed..], source.clock_can_jump());
+    let made = timing(&has.timed, false);
+    let span = SPAN_TOLERANCE_SECS + all.jumps as f64 * PER_JUMP_SECS;
+    if made.span > all.to_end + filled + span || made.span + span < least.span {
+        return Err(format!(
+            "the new file's picture runs {:.1}s and the original's {:.1}s",
+            made.span, all.span
+        ));
+    }
+    let gap = GAP_TOLERANCE_SECS + all.jumps.min(1) as f64 * PER_JUMP_SECS;
+    // A constant frame rate fills a hole with repeats of the picture before it,
+    // which adds pictures.
+    let squeezed = has.timed.len() <= taken.len() && made.gap + gap < least.gap;
+    if made.gap > all.gap + gap || squeezed {
+        return Err(format!(
+            "the new file's longest gap between pictures is {:.2}s and the original's {:.2}s",
+            made.gap, all.gap
+        ));
+    }
+    Ok(())
+}
+
 /// Every packet and header of `path`, without decoding.
 async fn scan(
     path: &Path,
@@ -1898,5 +2066,61 @@ mod tests {
             why.as_ref().is_err_and(|why| why.contains("subtitle line")),
             "{why:?}"
         );
+    }
+
+    #[test]
+    fn a_picture_is_timed_over_each_stretch_of_one_clock() {
+        let film = |times: &[f64]| {
+            let lines: Vec<String> = times
+                .iter()
+                .map(|t| format!("packet|stream_index=0|pts_time={t}|dts_time={t}|duration_time=1"))
+                .collect();
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            scan(&lines)
+        };
+        let of = |film: &Scan, can_jump| {
+            let t = timing(&film.streams[0].timed, can_jump);
+            (t.span, t.gap, t.jumps)
+        };
+        // The clock starts again, then skips a minute.
+        let restarted = film(&[0.0, 1.0, 2.0, 0.0, 1.0, 61.0, 62.0]);
+        assert_eq!(of(&restarted, true), (4.0, 1.0, 2));
+        assert_eq!(of(&restarted, false), (62.0, 59.0, 0));
+        // A hole of a few seconds is part of the recording.
+        assert_eq!(of(&film(&[0.0, 1.0, 9.0]), true), (9.0, 8.0, 0));
+    }
+
+    #[test]
+    fn pictures_before_the_first_keyframe_may_be_left_out() {
+        let film = |first: usize, flags: &str| {
+            let mut lines: Vec<String> = (first..100)
+                .map(|n| {
+                    let key = if n % 50 == 30 { flags } else { "__" };
+                    let t = n as f64 / 25.0;
+                    format!("packet|stream_index=0|pts_time={t}|duration_time=0.04|flags={key}")
+                })
+                .collect();
+            lines.push("stream|index=0|codec_type=video".into());
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            scan(&lines)
+        };
+        let timed = |made: Scan| {
+            let source = film(0, "K_");
+            same_timing(&source, &source.streams[0], &made.streams[0], false, 0.0)
+        };
+        assert_eq!(timed(film(0, "K_")), Ok(()));
+        assert_eq!(timed(film(30, "K_")), Ok(()));
+        assert!(timed(film(60, "K_")).is_err());
+    }
+
+    #[test]
+    fn a_picture_stretched_past_an_animations_length_is_refused() {
+        let film = scan(&[
+            "packet|stream_index=0|pts_time=0",
+            "packet|stream_index=0|pts_time=3",
+            "stream|index=0|codec_type=video",
+        ]);
+        assert_eq!(runs_no_longer(&film, 3.0), Ok(()));
+        assert!(runs_no_longer(&film, 2.0).is_err());
     }
 }

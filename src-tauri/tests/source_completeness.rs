@@ -1821,13 +1821,34 @@ fn a_late_mp4_with_a_text_track_is_replaced_and_a_damaged_one_is_not() {
     }
 }
 
+fn seconds(path: &Path) -> f64 {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
 /// An MPEG-TS of `parts` end to end, each the arguments that make it. The
 /// second number is how many video packets are dropped from a part's start.
 fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
     let mut whole = Vec::new();
+    // Each part's clock runs on from the one before, as a recording's does.
+    let mut offset = 0.0;
     for (video, args, drop) in parts {
         let part = path.with_file_name("part.ts");
-        make(&part, video, args);
+        let at = format!("{offset:.6}");
+        let mut timed = args.to_vec();
+        timed.extend(["-shortest", "-output_ts_offset", &at]);
+        make(&part, video, &timed);
         if *drop > 0 {
             let cut = path.with_file_name("cut.ts");
             let status = Command::new("ffmpeg")
@@ -1835,7 +1856,7 @@ fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
                 .arg(&part)
                 // Parts that drop run at 24 pictures a second. The noise filter's
                 // `drop` is newer than ffmpeg 4.4.
-                .args(["-c", "copy", "-copyinkf", "-ss"])
+                .args(["-c", "copy", "-copyinkf", "-output_ts_offset", &at, "-ss"])
                 .arg(format!("{:.6}", f64::from(*drop) / 24.0))
                 .arg(&cut)
                 .status()
@@ -1843,6 +1864,7 @@ fn spliced(path: &Path, parts: &[(&str, &[&str], u32)]) {
             assert!(status.success());
             std::fs::rename(cut, &part).unwrap();
         }
+        offset += seconds(&part);
         whole.extend(std::fs::read(&part).unwrap());
         std::fs::remove_file(part).unwrap();
     }
@@ -2513,4 +2535,148 @@ fn a_cut_file_with_a_long_hidden_lead_in_is_replaced() {
         .unwrap();
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(std::fs::read(&src).unwrap() != before, "{log}");
+}
+
+/// What the check says of `output` as the conversion of `source`, its sound
+/// encoded and its picture copied.
+fn checked(source: &Path, output: &Path) -> Result<(), String> {
+    let sink = Sink::default();
+    let control = Control(&sink);
+    let check = histv_lib::completeness::Check {
+        source,
+        output,
+        threads: 0,
+        low_priority: false,
+        webp: None,
+        tonemapped: false,
+        may_lose_fields: false,
+        encoded_video: false,
+        encoded_audio: &[0],
+        duration_secs: 12.0,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(histv_lib::completeness::verify(&check, &control, &sink))
+}
+
+/// Convert `source` with `args`, without HISTV.
+fn converted(source: &Path, args: &[&str], out: &Path) {
+    let done = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(source)
+        .args(args)
+        .arg(out)
+        .status()
+        .unwrap();
+    assert!(done.success(), "{}", out.display());
+}
+
+const SOUND_ENCODED: [&str; 10] = [
+    "-map", "0:v", "-map", "0:a", "-c:v", "copy", "-c:a", "aac", "-ar", "48000",
+];
+
+/// Four seconds of AAC at each of `rates`, in one transport stream.
+fn rate_change(path: &Path, rates: [&str; 2]) {
+    let mut whole = Vec::new();
+    for (rate, offset) in rates.iter().zip(["0", "4"]) {
+        let part = path.with_file_name("part.ts");
+        let status = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=640x360:r=25:d=4")
+            .args(["-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264"])
+            .args(["-c:a", "aac", "-ac", "2", "-ar", rate])
+            .args(["-output_ts_offset", offset])
+            .arg(&part)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        whole.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(part).unwrap();
+    }
+    std::fs::write(path, whole).unwrap();
+}
+
+/// ffmpeg times AAC by one sample rate, and moves the picture to fit.
+#[test]
+fn a_picture_ffmpeg_moved_to_fit_a_change_of_sample_rate_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    for (rates, ext, why) in [
+        (["24000", "48000"], "mkv", "picture runs"),
+        (["24000", "48000"], "mp4", "picture runs"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (src, out) = (
+            dir.path().join("r.ts"),
+            dir.path().join("o").with_extension(ext),
+        );
+        rate_change(&src, rates);
+        converted(&src, &SOUND_ENCODED, &out);
+        let refused = checked(&src, &out);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains(why)),
+            "{rates:?} {ext}: {refused:?}"
+        );
+    }
+}
+
+/// The same ends and every second of sound, with the picture frozen partway or
+/// starting late.
+#[test]
+fn a_picture_that_freezes_or_starts_late_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("r.mkv");
+    make(&src, VIDEO, &["-c:v", "libx264", "-c:a", "aac"]);
+    for (name, filter, why) in [
+        // Three tenths of a second without a new picture.
+        (
+            "freeze",
+            "select='not(between(t,3,3.3))'",
+            "gap between pictures",
+        ),
+        ("late", "select='gte(t,1)'", "picture runs"),
+    ] {
+        let out = dir.path().join(name).with_extension("mkv");
+        let args = ["-vf", filter, "-c:v", "libx264", "-c:a", "copy"];
+        converted(&src, &args, &out);
+        let refused = checked(&src, &out);
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains(why)),
+            "{name}: {refused:?}"
+        );
+    }
+}
+
+/// A recording whose clock starts again, and pictures held for uneven times.
+#[test]
+fn uneven_and_restarting_picture_times_are_not_refused() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let restart = dir.path().join("restart.ts");
+    let part: [&str; 4] = ["-c:v", "libx264", "-c:a", "aac"];
+    make(&restart, VIDEO, &part);
+    let twice = std::fs::read(&restart).unwrap().repeat(2);
+    std::fs::write(&restart, twice).unwrap();
+    let uneven = dir.path().join("uneven.mkv");
+    let args = [
+        "-vf",
+        "setpts='(N+floor(N/7)*9)/24/TB'",
+        "-c:v",
+        "libx264",
+        "-c:a",
+        "aac",
+    ];
+    make(&uneven, VIDEO, &args);
+    for src in [restart, uneven] {
+        for ext in ["mkv", "mp4"] {
+            let out = src.with_extension(format!("out.{ext}"));
+            converted(&src, &["-c:v", "libx264", "-c:a", "aac"], &out);
+            assert_eq!(checked(&src, &out), Ok(()), "{} {ext}", src.display());
+        }
+    }
 }
