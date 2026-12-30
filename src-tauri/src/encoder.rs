@@ -2029,14 +2029,17 @@ async fn handle_post_encode(
                 sink,
             );
 
-            let mut remux_args: Vec<String> = vec![
-                "-y".into(),
+            let mut remux_args: Vec<String> = vec!["-y".into()];
+            remux_args.extend(crate::late_tracks::input_args(std::path::Path::new(
+                item_full_path,
+            )));
+            remux_args.extend([
                 "-i".into(),
                 item_full_path.into(),
                 "-map".into(),
                 // Not cover images, which are added afterwards.
                 "0:V".into(),
-            ];
+            ]);
             remux_args.extend(audio_map);
 
             if ext == "mp4" {
@@ -2666,6 +2669,20 @@ async fn encode_single_file(
             }
             Err(e) => loss.hdr10plus_unchecked(&e),
         }
+    }
+
+    // Tracks a short look misses are taken into the queue item, so that they
+    // are encoded like the rest.
+    match crate::late_tracks::find(std::path::Path::new(&item_full_path), batch_control).await {
+        Ok(true) => {
+            if let Ok(found) = crate::probe::probe_file(&item_full_path, sink).await {
+                queue[idx].probe.audio_streams = found.audio_streams;
+                queue[idx].probe.subtitle_stream_count = found.subtitle_stream_count;
+            }
+        }
+        Ok(false) => {}
+        // The check lists them again before an original is removed.
+        Err(why) => sink.log(&format!("  WARNING: Late tracks not looked for: {why}")),
     }
 
     // ── DV/HDR10+ tier determination (Phase DV) ──────────────
@@ -5560,6 +5577,11 @@ fn assemble_ffmpeg_args(parts: &FfmpegAssemblyParts<'_>) -> Vec<String> {
 
     // Hardware device init must come before -i
     args.extend(hw_device_init);
+
+    // A later option overrides an earlier one.
+    args.extend(crate::late_tracks::input_args(std::path::Path::new(
+        parts.input_path,
+    )));
 
     args.extend(vec![
         "-i".into(),

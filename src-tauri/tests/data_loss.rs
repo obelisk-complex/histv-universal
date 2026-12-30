@@ -369,3 +369,63 @@ fn dolby_vision_that_cannot_be_packaged_does_not_keep_the_original() {
     assert!(out.contains("Done: 1"), "{out}");
     assert!(!out.contains("Not converted"), "{out}");
 }
+
+/// A film between two adverts: the second sound track is only in the middle.
+fn late_track(dir: &Path, ext: &str, muxer: &str) -> PathBuf {
+    let mut joined = Vec::new();
+    for (start, seconds, tracks) in [("0", "8", 1), ("8", "2", 2), ("10", "8", 1)] {
+        let part = dir.join(format!("part.{ext}"));
+        let video = format!("testsrc=size=320x240:rate=25:duration={seconds}");
+        let sound = format!("sine=duration={seconds}");
+        let mut args = vec!["-f", "lavfi", "-i", &video, "-f", "lavfi", "-i", &sound];
+        args.extend(["-map", "0:v", "-map", "1:a"]);
+        if tracks == 2 {
+            args.extend(["-map", "1:a"]);
+        }
+        args.extend(["-c:v", "mpeg2video", "-b:v", "8M", "-c:a", "mp2"]);
+        args.extend(["-output_ts_offset", start, "-f", muxer]);
+        ffmpeg(&args, &part);
+        joined.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(&part).unwrap();
+    }
+    let film = dir.join(format!("film.{ext}"));
+    std::fs::write(&film, joined).unwrap();
+    film
+}
+
+/// How many sound tracks ffprobe finds when it reads all of `path`.
+fn audio_tracks(path: &Path) -> usize {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-probesize",
+            "200M",
+            "-analyzeduration",
+            "200M",
+        ])
+        .args(["-select_streams", "a", "-show_entries", "stream=index"])
+        .args(["-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    // A transport stream's tracks are listed under its programme too.
+    let listed = String::from_utf8_lossy(&out.stdout).into_owned();
+    let tracks = listed.lines().map(|l| l.trim_end_matches(','));
+    tracks
+        .filter(|l| !l.is_empty())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+}
+
+#[test]
+fn a_track_that_starts_partway_is_carried_over() {
+    for (ext, muxer) in [("ts", "mpegts"), ("vob", "vob")] {
+        let Some((home, dir)) = case() else { return };
+        let src = late_track(dir.path(), ext, muxer);
+        assert_eq!(audio_tracks(&src), 2, "{ext}");
+        let out = replace(home.path(), &src, &["-e", "libx265", "-b", "0.05"]);
+        assert!(!src.exists(), "{ext}: {out}");
+        assert_eq!(audio_tracks(&src.with_extension("mkv")), 2, "{ext}: {out}");
+    }
+}

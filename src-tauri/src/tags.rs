@@ -300,6 +300,7 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
             "format=format_name,start_time:format_tags:stream=codec_type,codec_name:stream_tags\
              :stream_disposition:chapter=start_time,end_time:chapter_tags",
         )
+        .args(crate::late_tracks::input_args(path))
         .arg(path)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

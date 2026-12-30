@@ -182,7 +182,10 @@ pub async fn extract(
     let dir = tempfile::tempdir().map_err(|e| format!("the check could not run: {e}"))?;
     let file = |n: usize| dir.path().join(format!("{n}.srt"));
     let mut cmd = crate::ffmpeg::ffmpeg_command();
-    cmd.args(["-v", "error", "-nostdin", "-y", "-i"]).arg(path);
+    cmd.args(["-v", "error", "-nostdin", "-y"])
+        .args(crate::late_tracks::input_args(path))
+        .arg("-i")
+        .arg(path);
     for &n in tracks {
         cmd.args(["-map", &format!("0:s:{n}"), "-c:s", "srt", "-f", "srt"])
             .arg(file(n));
@@ -210,6 +213,7 @@ async fn subtitle_tracks(path: &Path, control: &dyn BatchControl) -> Result<Vec<
     let mut cmd = crate::ffmpeg::ffprobe_command();
     cmd.args(["-v", "error", "-select_streams", "s", "-of", "compact"])
         .args(["-show_entries", "stream=codec_name:stream_disposition"])
+        .args(crate::late_tracks::input_args(path))
         .arg(path);
     let mut tracks = Vec::new();
     run(cmd, false, control, |line| {

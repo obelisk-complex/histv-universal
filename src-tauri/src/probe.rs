@@ -390,17 +390,18 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
     }
 
     // ── Single-pass probe: all streams + format in one call ──
-    let json_raw = run_ffprobe(&[
+    let window = crate::late_tracks::input_args(std::path::Path::new(file_path));
+    let mut args = vec![
         "-v",
         "error",
         "-show_streams",
         "-show_format",
         "-of",
         "json",
-        file_path,
-    ])
-    .await
-    .unwrap_or_default();
+    ];
+    args.extend(window.iter().map(String::as_str));
+    args.push(file_path);
+    let json_raw = run_ffprobe(&args).await.unwrap_or_default();
 
     let json: serde_json::Value =
         serde_json::from_str(&json_raw).unwrap_or(serde_json::Value::Null);

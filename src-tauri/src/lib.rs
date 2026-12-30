@@ -13,6 +13,7 @@ pub mod fidelity;
 pub mod hdr10plus_pipeline;
 pub mod hdr_static;
 pub mod hevc_utils;
+mod late_tracks;
 pub mod mkv_tags;
 pub mod output_install;
 pub mod probe;

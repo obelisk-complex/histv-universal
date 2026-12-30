@@ -188,6 +188,10 @@ pub async fn verify(
     let output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output)?;
+    let all = crate::late_tracks::all_tracks(check.source, control).await;
+    if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
+        every_track(all, &output)?;
+    }
     hdr_curve_kept(check.tonemapped, &source, &output)?;
     let tags = crate::tags::read(check.source).await?;
     crate::tags::survive(&tags, &crate::tags::read(check.output).await?)?;
@@ -288,7 +292,7 @@ async fn whole_packets(path: &Path) -> std::io::Result<Option<bool>> {
 }
 
 /// Where the first sync byte of a run of packets is, and their size.
-fn first_packet(head: &[u8]) -> Option<(usize, usize)> {
+pub(crate) fn first_packet(head: &[u8]) -> Option<(usize, usize)> {
     const RUN: usize = 8;
     (0..head.len()).find_map(|at| {
         [188, 192, 204]
@@ -769,6 +773,7 @@ async fn sample_rates(
     if check.threads > 0 {
         cmd.args(["-threads", &check.threads.to_string()]);
     }
+    cmd.args(crate::late_tracks::input_args(path));
     cmd.arg("-i")
         .arg(path)
         .args(["-map", &format!("0:a:{n}"), "-af", "ashowinfo"])
@@ -954,6 +959,17 @@ pub(crate) async fn wrong_picture_size(
         .filter(|why| why.starts_with("the output's picture"))
 }
 
+/// `Err` when the output has fewer tracks than the whole of the source.
+fn every_track(all: crate::late_tracks::Counts, output: &Scan) -> Result<(), String> {
+    for (kind, had) in ["video", "audio", "subtitle"].into_iter().zip(all) {
+        let has = output.kind(kind).count();
+        if has < had {
+            return Err(format!("the output has {has} of {had} {kind} tracks"));
+        }
+    }
+    Ok(())
+}
+
 /// `Err` when a track is missing or short.
 fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
     for kind in ["video", "audio", "subtitle"] {
@@ -988,6 +1004,7 @@ async fn scan(
              :stream_tags=DURATION:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size",
         )
+        .args(crate::late_tracks::input_args(path))
         .arg(path);
     let mut scan = Scan::default();
     scan.error = run(cmd, false, control, |line| {
@@ -1043,6 +1060,7 @@ async fn decode(
     if check.threads > 0 {
         cmd.args(["-threads", &check.threads.to_string()]);
     }
+    cmd.args(crate::late_tracks::input_args(check.source));
     cmd.arg("-i").arg(check.source).args([
         "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy",
     ]);
@@ -1190,6 +1208,20 @@ mod tests {
         let mut scan = Scan::default();
         lines.iter().for_each(|l| scan.read(l));
         scan
+    }
+
+    /// A track that starts further in than the encode reads.
+    #[test]
+    fn a_track_left_out_of_the_output_keeps_the_original() {
+        let output = scan(&[
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=audio",
+        ]);
+        assert!(every_track([1, 1, 0], &output).is_ok());
+        assert_eq!(
+            every_track([1, 2, 0], &output),
+            Err("the output has 1 of 2 audio tracks".into())
+        );
     }
 
     #[tokio::test]
