@@ -195,7 +195,7 @@ pub async fn verify(
     // not say which was lost.
     holds(&output, "audio", source.sound().count())?;
     decode(check, &source, &output, control, sink).await?;
-    compare(&source, &output)?;
+    compare(&source, &output, check.encoded_video, check.encoded_audio)?;
     let all = crate::late_tracks::all_tracks(check.source, control).await;
     if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
         every_track(all, &output)?;
@@ -539,12 +539,16 @@ impl Scan {
     /// ffmpeg moves it, and stretches the lines after it.
     fn length(&self, stream: &Stream) -> f64 {
         let firsts = self.kind("video").chain(self.kind("audio"));
+        let start = self.start_of_film(firsts.map(|s| s.first));
+        stream.first.map_or(0.0, |_| stream.end - start)
+    }
+
+    /// The earliest of `firsts`, one for each picture and sound track, and of
+    /// the subtitle lines.
+    fn start_of_film(&self, firsts: impl Iterator<Item = Option<f64>>) -> f64 {
         let cues = self.kind("subtitle").filter_map(|s| s.cue);
-        let start = firsts.filter_map(|s| s.first).chain(cues).reduce(f64::min);
-        match stream.first {
-            Some(_) => stream.end - start.unwrap_or(0.0),
-            None => 0.0,
-        }
+        let start = firsts.flatten().chain(cues).reduce(f64::min);
+        start.unwrap_or(0.0)
     }
 
     /// The longest length the headers give, if they give one.
@@ -1165,20 +1169,29 @@ fn holds(output: &Scan, kind: &str, had: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// `Err` when a track is missing or short.
-fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
+/// `Err` when a track is missing or short. A copy carries the packets an MP4
+/// marks as hidden and an encode drops them, so the source is measured from
+/// the first packet the output takes.
+fn compare(
+    source: &Scan,
+    output: &Scan,
+    encoded_video: bool,
+    encoded_audio: &[usize],
+) -> Result<(), String> {
     holds(output, "video", source.kind("video").count())?;
     holds(output, "audio", source.sound().count())?;
     holds(output, "subtitle", source.kind("subtitle").count())?;
     let video = source.kind("video").zip(output.kind("video"));
     let sound = source.sound().zip(output.sound());
     let sound = sound.map(|((_, a), (_, b))| ("audio", a, b));
+    let taken = |s: &Stream, encoded| if encoded { s.first_shown } else { s.first };
+    let pictures = source.kind("video").map(|s| taken(s, encoded_video));
+    let sounds = source.kind("audio").enumerate();
+    let sounds = sounds.map(|(n, s)| taken(s, encoded_audio.contains(&n)));
+    let start = source.start_of_film(pictures.chain(sounds));
     for (kind, a, b) in video.map(|(a, b)| ("video", a, b)).chain(sound) {
-        reaches(
-            &format!("output {kind}"),
-            output.length(b),
-            source.length(a),
-        )?;
+        let wanted = a.first.map_or(0.0, |_| a.end - start);
+        reaches(&format!("output {kind}"), output.length(b), wanted)?;
     }
     Ok(())
 }
@@ -1449,6 +1462,38 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_lead_in_is_not_wanted_of_an_encode_and_is_of_a_copy() {
+        let film = |video: &str, sound: &str, seconds: f64| {
+            let line = |stream: u8, at: f64, length: f64, flags: &str| {
+                format!("packet|stream_index={stream}|pts_time={at}|duration_time={length}|flags={flags}")
+            };
+            let lines = [
+                "stream|index=0|codec_type=video".to_string(),
+                "stream|index=1|codec_type=audio".to_string(),
+                line(0, -2.0, 1.0, video),
+                line(1, -2.0, 1.0, sound),
+                line(0, 0.0, seconds, "K_"),
+                line(1, 0.0, seconds, "K_"),
+            ];
+            scan(&lines.iter().map(String::as_str).collect::<Vec<_>>())
+        };
+        let source = film("_D", "_D", 10.0);
+        let shown = |seconds: f64| {
+            scan(&[
+                "stream|index=0|codec_type=video",
+                "stream|index=1|codec_type=audio",
+                &format!("packet|stream_index=0|pts_time=0|duration_time={seconds}"),
+                &format!("packet|stream_index=1|pts_time=0|duration_time={seconds}"),
+            ])
+        };
+        assert_eq!(compare(&source, &shown(10.0), true, &[0]), Ok(()));
+        assert!(compare(&source, &shown(8.0), true, &[0]).is_err());
+        assert!(compare(&source, &shown(10.0), false, &[]).is_err());
+        // One copied track brings the lead-in with it.
+        assert!(compare(&source, &shown(10.0), true, &[]).is_err());
+    }
+
+    #[test]
     fn a_text_tracks_filler_does_not_lengthen_the_picture() {
         // Film from 10 to 16 s, subtitles from zero.
         let source = scan(&[
@@ -1465,8 +1510,8 @@ mod tests {
                 "stream|index=1|codec_type=subtitle",
             ])
         };
-        assert!(compare(&source, &output(6.0)).is_ok());
-        assert!(compare(&source, &output(4.0)).is_err());
+        assert!(compare(&source, &output(6.0), false, &[]).is_ok());
+        assert!(compare(&source, &output(4.0), false, &[]).is_err());
     }
 
     #[test]
@@ -1529,9 +1574,9 @@ mod tests {
             "stream|index=0|codec_type=video",
             "stream|index=1|codec_type=video|disposition:attached_pic=1",
         ]);
-        assert!(compare(&source, &kept).is_ok());
+        assert!(compare(&source, &kept, false, &[]).is_ok());
         let bare = scan(&["stream|index=0|codec_type=video"]);
-        assert!(compare(&source, &bare).is_ok());
+        assert!(compare(&source, &bare, false, &[]).is_ok());
     }
 
     #[test]
@@ -1553,7 +1598,7 @@ mod tests {
     fn a_missing_subtitle_track_of_pictures_keeps_the_original() {
         let mut had = PICTURE.to_vec();
         had.push("stream|index=1|codec_name=hdmv_pgs_subtitle|codec_type=subtitle");
-        let why = compare(&scan(&had), &scan(&PICTURE));
+        let why = compare(&scan(&had), &scan(&PICTURE), false, &[]);
         assert_eq!(why, Err("the output has 0 of 1 subtitle tracks".into()));
     }
 
@@ -1572,7 +1617,7 @@ mod tests {
             "stream|index=1|codec_type=audio|channels=2|sample_rate=48000",
             "packet|stream_index=1|pts_time=0|duration_time=1|size=9",
         ]);
-        assert_eq!(compare(&scan(&had), &scan(&has)), Ok(()));
+        assert_eq!(compare(&scan(&had), &scan(&has), false, &[]), Ok(()));
     }
 
     #[test]

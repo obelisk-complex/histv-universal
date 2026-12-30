@@ -2463,3 +2463,54 @@ fn timed_text_keeps_its_time_where_the_first_line_is_before_the_film() {
         }
     }
 }
+
+/// An MP4 cut without re-encoding hides what comes before the cut, which an
+/// encode leaves out.
+#[test]
+fn a_cut_file_with_a_long_hidden_lead_in_is_replaced() {
+    if !common::require_ffmpeg() {
+        return common::skipped("ffmpeg not found");
+    }
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("whole.mp4");
+    let src = dir.path().join("film.mp4");
+    let run = |args: &[&str]| {
+        let done = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(done.success(), "{args:?}");
+    };
+    #[rustfmt::skip]
+    run(&[
+        "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:d=20",
+        "-f", "lavfi", "-i", "sine=d=20", "-c:v", "libx264", "-crf", "4",
+        "-g", "125", "-bf", "0", "-c:a", "aac", whole.to_str().unwrap(),
+    ]);
+    let from = whole.to_str().unwrap();
+    run(&[
+        "-ss",
+        "6.9",
+        "-i",
+        from,
+        "-c",
+        "copy",
+        src.to_str().unwrap(),
+    ]);
+    std::fs::remove_file(&whole).unwrap();
+    let before = std::fs::read(&src).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_histv-cli"))
+        .args(["--overwrite", "yes", "--save-log", "false"])
+        .args(["--output-mode", "replace", "--container", "mp4"])
+        .args(["-e", "libx265", "-b", "0.05", "--audio-cap", "64"])
+        .arg(&src)
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(std::fs::read(&src).unwrap() != before, "{log}");
+}

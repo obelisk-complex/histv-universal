@@ -128,8 +128,10 @@ fn cut_with(dir: &Path, lead: f64, sound: bool, cues: &str) -> PathBuf {
     std::fs::write(&subs, cues).unwrap();
     let whole = dir.join("whole.mp4");
     let subs = subs.to_str().unwrap();
-    let mut args = vec!["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:d=12"];
-    args.extend(["-f", "lavfi", "-i", "sine=d=12", "-i", subs]);
+    // Long enough to outlast the text track's length, which ffmpeg 8.1
+    // overstates in a cut file.
+    let mut args = vec!["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:d=20"];
+    args.extend(["-f", "lavfi", "-i", "sine=d=20", "-i", subs]);
     args.extend(["-map", "0:v", "-map", "2:s", "-c:s", "mov_text"]);
     if sound {
         args.extend(["-map", "1:a", "-c:a", "aac", "-b:a", "128k"]);
@@ -186,7 +188,7 @@ fn a_cut_file_with_sound_is_converted_with_its_lines_in_place() {
 #[test]
 fn a_cut_through_a_line_on_screen_leaves_every_line_at_its_time() {
     let cues = "1\n00:00:05,200 --> 00:00:06,500\nONSCREEN\n\n\
-                2\n00:00:08,000 --> 00:00:09,000\nSECOND\n";
+                2\n00:00:12,000 --> 00:00:12,800\nSECOND\n";
     let encode = [ENCODE, &["--audio-cap", "64"]].concat();
     for (flags, container) in [(&encode[..], "mp4"), (&encode, "mkv"), (COPY, "mp4")] {
         let Some((home, dir)) = case() else { return };
