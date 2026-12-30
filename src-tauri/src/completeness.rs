@@ -17,7 +17,7 @@
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
 //! - copied AAC keeps its sample rates;
-//! - the AAC of a transport stream is coded at one sample rate;
+//! - the AAC of an MPEG transport or program stream is coded at one sample rate;
 //! - AAC that changes sample rate keeps all of its sound when encoded;
 //! - the output decodes.
 //!
@@ -1091,7 +1091,8 @@ async fn same_sample_rates(
         let meter = Meter::new(check, sink, "Checking the original's sample rate");
         let read = sample_rates(check, check.source, n, control, meter);
         let had = once(check.source, format!("rates {n}"), control, read).await?;
-        if source.format.contains("mpegts") && had.coded.len() > 1 {
+        // MPEG transport and program streams.
+        if matches!(source.format.as_str(), "mpegts" | "mpeg") && had.coded.len() > 1 {
             return Err("AAC sound changes sample rate partway".into());
         }
         if had.rates.len() < 2 {

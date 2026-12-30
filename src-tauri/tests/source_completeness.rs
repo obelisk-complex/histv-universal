@@ -2765,6 +2765,89 @@ fn rate_parts_of(path: &Path, parts: &[(&str, &str)], late: &str, secs: u32) {
     std::fs::write(path, whole).unwrap();
 }
 
+/// The transport stream `ts`, H.264 and AAC, as a program stream. ffmpeg's own
+/// program stream muxer takes no AAC.
+fn program_stream(ts: &Path, path: &Path) {
+    let mut pes: Vec<(u8, Vec<u8>)> = Vec::new();
+    for packet in std::fs::read(ts).unwrap().chunks(188) {
+        let id = match u16::from_be_bytes([packet[1] & 31, packet[2]]) {
+            0x100 => 0xe0,
+            0x101 => 0xc0,
+            _ => continue,
+        };
+        let adaptation = packet[3] & 0x20 != 0;
+        let payload = &packet[4 + usize::from(adaptation) * (1 + usize::from(packet[4]))..];
+        if packet[1] & 0x40 != 0 {
+            pes.push((id, payload.to_vec()));
+        } else if let Some(last) = pes.iter_mut().rev().find(|p| p.0 == id) {
+            last.1.extend(payload);
+        }
+    }
+    let mut out = Vec::new();
+    for (n, (id, packet)) in pes.iter().enumerate() {
+        let length = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+        let end = if length > 0 { 6 + length } else { packet.len() };
+        let header = &packet[6..9 + usize::from(packet[8])];
+        let payload = &packet[9 + usize::from(packet[8])..end];
+        // The pack's clock: a tenth of a second before the packet's own time.
+        let stamp = if packet[7] >> 6 == 3 { 14 } else { 9 };
+        let t = packet[stamp..stamp + 5]
+            .iter()
+            .map(|&b| u64::from(b))
+            .collect::<Vec<_>>();
+        let t = (t[0] >> 1 & 7) << 30 | t[1] << 22 | (t[2] >> 1) << 15 | t[3] << 7 | t[4] >> 1;
+        let t = t.saturating_sub(9000);
+        let scr: u64 = 0x44 << 40
+            | (t >> 30 & 7) << 43
+            | (t >> 15 & 0x7fff) << 27
+            | 1 << 26
+            | (t & 0x7fff) << 11
+            | 1 << 10
+            | 1;
+        out.extend([0, 0, 1, 0xba]);
+        out.extend(&scr.to_be_bytes()[2..]);
+        out.extend([0x01, 0x89, 0xc3, 0xf8]);
+        // The stream map, which names H.264 and AAC.
+        if n % 20 == 0 {
+            out.extend([0, 0, 1, 0xbc, 0, 18, 0xe1, 0xff, 0, 0, 0, 8]);
+            out.extend([0x1b, 0xe0, 0, 0, 0x0f, 0xc0, 0, 0, 0, 0, 0, 0]);
+        }
+        for (i, part) in payload.chunks(2000).enumerate() {
+            let header = if i == 0 { header } else { &[0x80, 0, 0] };
+            out.extend([0, 0, 1, *id]);
+            out.extend(u16::try_from(header.len() + part.len()).unwrap().to_be_bytes());
+            out.extend(header);
+            out.extend(part);
+        }
+    }
+    out.extend([0, 0, 1, 0xb9]);
+    std::fs::write(path, out).unwrap();
+}
+
+/// A program stream, as .mpg and .vob are, holds AAC as a transport stream does.
+#[test]
+fn a_program_stream_is_kept_only_where_its_aac_changes_sample_rate() {
+    if !setup() {
+        return;
+    }
+    for ext in ["mpg", "vob"] {
+        for (rates, changes) in [(["48000", "24000"], true), (["48000", "48000"], false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let ts = dir.path().join("r.ts");
+            changing_aac(&ts, &[("2", rates[0]), ("2", rates[1])]);
+            let src = dir.path().join("r").with_extension(ext);
+            program_stream(&ts, &src);
+            std::fs::remove_file(ts).unwrap();
+            let s = settings("replace", dir.path(), ENCODE);
+            if changes {
+                assert_original_kept(&src, &s, RATE_CHANGES);
+            } else {
+                assert_converted(&src, s);
+            }
+        }
+    }
+}
+
 /// Where the clock jumps, pictures are counted.
 #[test]
 fn pictures_lost_where_the_clock_jumps_keep_the_original() {
