@@ -128,9 +128,18 @@ impl Label {
     /// The output options that write the label. A copy takes them into its
     /// header.
     pub fn options(&self) -> Vec<String> {
-        // ffmpeg's options spell the RGB matrix `rgb`.
-        let spelt = |value: &str| if value == "gbr" { "rgb" } else { value }.to_string();
-        let values = self.stated().map(|(o, _, v)| [o.to_string(), spelt(v)]);
+        // ffmpeg's options spell some of ffprobe's names otherwise. ffmpeg 6.1
+        // refuses ffprobe's names for the two gamma curves.
+        let spelt = |option: &str, value: &str| {
+            match (option, value) {
+                ("-colorspace", "gbr") => "rgb",
+                ("-color_trc", "bt470bg") => "gamma28",
+                ("-color_trc", "bt470m") => "gamma22",
+                _ => value,
+            }
+            .to_string()
+        };
+        let values = self.stated().map(|(o, _, v)| [o.to_string(), spelt(o, v)]);
         values.flatten().collect()
     }
 }

@@ -600,6 +600,26 @@ fn a_standard_range_wide_gamut_only_the_container_holds_is_kept() {
     }
 }
 
+/// PAL and NTSC-M curves, which ffmpeg's options name otherwise than ffprobe.
+#[test]
+fn a_gamma_curve_only_the_container_holds_survives_a_copy() {
+    for (curve, option) in [("bt470bg", "gamma28"), ("bt470m", "gamma22")] {
+        let Some((home, dir)) = case() else { return };
+        let labelled = dir.path().join("labelled.mkv");
+        coloured(&labelled, "bt470bg", "bt709", "bt470bg", &[]);
+        let src = dir.path().join("film.mkv");
+        let from = labelled.to_str().unwrap().to_string();
+        let unsaid = "hevc_metadata=colour_primaries=2:transfer_characteristics=2\
+                      :matrix_coefficients=2";
+        let args = ["-i", &from, "-c", "copy", "-bsf:v", unsaid];
+        ffmpeg(&[&args[..], &["-color_trc", option]].concat(), &src);
+        std::fs::remove_file(labelled).unwrap();
+        assert_eq!(header_value(&src, "color_transfer"), curve);
+        let out = replaced(home.path(), &src, COPY);
+        assert_eq!(said(&src, "color_transfer"), curve, "{out}");
+    }
+}
+
 /// HLG as broadcasts carry it: the header says BT.2020 standard range and the
 /// picture says HLG.
 fn broadcast_hlg(path: &Path) {
