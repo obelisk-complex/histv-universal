@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
-use histv_lib::copy_faults::{self, CopyChoice, CopyFault};
+use histv_lib::copy_faults::{self, CopyChoice};
 use histv_lib::encoder::{self, EncodeDecision, EncoderInfo};
 use histv_lib::events::EventSink;
 use histv_lib::queue::{self, QueueItem, QueueItemStatus};
@@ -997,13 +997,6 @@ fn run_batch(
         force_local: false,
     };
 
-    if batch_settings.choice == CopyChoice::Unasked {
-        match rt.block_on(ask_about_unclean_copies(queue_items, &batch_settings)) {
-            Some(choice) => batch_settings.choice = choice,
-            None => return 2,
-        }
-    }
-
     // ── Wave-based remote staging + encoding loop ─────────────
 
     // Build wave plan: groups consecutive remote files into staging waves.
@@ -1074,6 +1067,27 @@ fn run_batch(
         )
     };
 
+    if batch_settings.choice == CopyChoice::Unasked {
+        let in_waves: std::collections::HashSet<&str> = wave_plan
+            .iter()
+            .filter_map(|w| match w {
+                histv_lib::staging::WaveItem::Wave { indices, .. } => Some(indices),
+                _ => None,
+            })
+            .flatten()
+            .map(|&i| queue_items[i].full_path.as_str())
+            .collect();
+        let staged = |item: &QueueItem| in_waves.contains(item.full_path.as_str());
+        match rt.block_on(ask_about_unclean_copies(
+            queue_items,
+            &batch_settings,
+            staged,
+        )) {
+            Some(choice) => batch_settings.choice = choice,
+            None => return 2,
+        }
+    }
+
     eprintln!();
 
     // ── Initialize live display ──────────────────────────────
@@ -1137,20 +1151,12 @@ fn run_batch(
 async fn ask_about_unclean_copies(
     items: &[QueueItem],
     settings: &encoder::BatchSettings,
+    staged: impl FnMut(&QueueItem) -> bool,
 ) -> Option<CopyChoice> {
     if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
         return Some(CopyChoice::Unasked);
     }
-    let mut found = Vec::new();
-    for item in items
-        .iter()
-        .filter(|i| i.status == QueueItemStatus::Pending)
-    {
-        let fault = copy_faults::planned(&item.full_path, &item.probe, settings).await;
-        if let Some(fault) = fault.filter(|f| !matches!(f, CopyFault::Unread(_))) {
-            found.push((&item.file_name, fault));
-        }
-    }
+    let found = copy_faults::to_ask(items, settings, staged).await;
     if found.is_empty() {
         return Some(CopyChoice::Unasked);
     }
@@ -1159,8 +1165,8 @@ async fn ask_about_unclean_copies(
         _ => ("files", "do"),
     };
     eprintln!("\n  {} {noun} {verb} not copy cleanly:", found.len());
-    for (name, fault) in &found {
-        eprintln!("    {name}: {fault}");
+    for (item, fault) in &found {
+        eprintln!("    {}: {fault}", item.file_name);
     }
     batch_control::ask_copy_choice()
 }

@@ -462,14 +462,15 @@ describe('Files that do not copy cleanly', () => {
     assert.deepEqual(sent(app), ['copy', 'copy']);
   });
 
-  it('asks about an added file when the batch had none to ask about', async () => {
+  it('starts added files without asking, as nobody may be there', async () => {
     let calls = 0;
     const later = () => (calls++ ? found() : Promise.resolve([]));
     const app = await atDialog({ replies: { unclean_copies: later } });
     assert.equal(asking(app), false);
     await app.finishBatch();
-    assert.equal(asking(app), true);
-    assert.equal(app.startCalls().length, 1);
+    assert.equal(asking(app), false);
+    // The backend converts the rest and keeps the originals it was not told about.
+    assert.deepEqual(sent(app), ['ask', 'ask']);
   });
 
   it('forgets the answer at the next Start', async () => {
@@ -500,11 +501,13 @@ describe('Files that do not copy cleanly', () => {
     assert.equal(app.startCalls().length, 1);
   });
 
-  // The backend keeps the original of a file nobody was asked about.
-  it('starts with "ask" when the files could not be looked at', async () => {
+  // The backend keeps those originals and logs why.
+  it('says so to the backend when the files could not be looked at', async () => {
     const broken = () => Promise.reject(new Error('no ffprobe'));
     const app = await atDialog({ replies: { unclean_copies: broken } });
-    assert.deepEqual(sent(app), ['ask']);
+    assert.deepEqual(sent(app), ['unchecked']);
+    await app.finishBatch();
+    assert.deepEqual(sent(app), ['unchecked', 'ask']);
   });
 
   it('shows the saved setting and saves a change to it', async () => {

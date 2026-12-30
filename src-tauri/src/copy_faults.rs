@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::encoder::BatchSettings;
 use crate::probe::ProbeResult;
+use crate::queue::{QueueItem, QueueItemStatus};
 
 /// Sound an MP4 may hide before it counts as trimmed. Encoders hide their own
 /// start-up delay: 5 to 23 ms measured for AAC, AC-3, MP3 and Opus. Published
@@ -59,6 +60,10 @@ pub enum CopyChoice {
     Keep,
     Copy,
     Transcode,
+    /// The window could have asked and did not: the original is kept.
+    NoAnswer,
+    /// The window could not look for faults to ask about: likewise.
+    Unchecked,
 }
 
 impl CopyChoice {
@@ -80,6 +85,8 @@ impl std::fmt::Display for CopyChoice {
             Self::Keep => "keep the original",
             Self::Copy => "copy and remove the original",
             Self::Transcode => "fix by transcoding",
+            Self::NoAnswer => "no choice was made, so the original is kept",
+            Self::Unchecked => "none, as the files could not be checked. The original is kept",
         })
     }
 }
@@ -377,4 +384,29 @@ pub async fn planned(
     of(Path::new(path), ext)
         .await
         .unwrap_or_else(|why| Some(CopyFault::Unread(why)))
+}
+
+/// The pending files to ask about: those with a fault whose original the batch
+/// would remove. `staged` says whether an item is copied from a share to be
+/// encoded, which delete source never removes. A file that cannot be read is
+/// kept, so there is nothing to ask about it.
+pub async fn to_ask<'a>(
+    items: &'a [QueueItem],
+    settings: &BatchSettings,
+    mut staged: impl FnMut(&QueueItem) -> bool,
+) -> Vec<(&'a QueueItem, CopyFault)> {
+    let mut found = Vec::new();
+    let pending = items
+        .iter()
+        .filter(|i| i.status == QueueItemStatus::Pending);
+    for item in pending {
+        if settings.output_mode != "replace" && staged(item) {
+            continue;
+        }
+        let fault = planned(&item.full_path, &item.probe, settings).await;
+        if let Some(fault) = fault.filter(|f| !matches!(f, CopyFault::Unread(_))) {
+            found.push((item, fault));
+        }
+    }
+    found
 }

@@ -7,7 +7,28 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use histv_lib::copy_faults::{of, CopyFault};
+use histv_lib::copy_faults::{of, to_ask, CopyFault};
+use histv_lib::encoder::BatchRequest;
+use histv_lib::events::EventSink;
+use histv_lib::queue::{add_paths_to_queue, QueueItem};
+
+struct Quiet;
+
+impl EventSink for Quiet {
+    fn log(&self, _: &str) {}
+    fn file_progress(&self, _: f64, _: f64, _: f64, _: Option<(u8, u8)>) {}
+    fn batch_progress(&self, _: u32, _: usize) {}
+    fn batch_status(&self, _: &str) {}
+    fn queue_item_updated(&self, _: usize, _: &str) {}
+    fn queue_item_probed(&self, _: usize, _: &QueueItem) {}
+    fn batch_started(&self) {}
+    fn batch_finished(&self, _: u32, _: u32, _: u32, _: &str) {}
+    fn ffmpeg_stderr(&self, _: &str) {}
+    fn batch_command(&self, _: &str) {}
+    fn ffmpeg_download_progress(&self, _: &str) {}
+    fn toast(&self, _: &str) {}
+    fn post_batch(&self, _: &str, _: u32) {}
+}
 
 fn ffmpeg(args: &[&str], out: &Path) {
     let done = Command::new("ffmpeg")
@@ -576,6 +597,61 @@ fn a_transcode_larger_than_its_source_is_kept_at_the_users_quality() {
             assert!(log.contains(quality), "{log}");
             assert_shows_the_same(&source, &new, &log);
         }
+    }
+}
+
+/// Delete source never removes a file copied from a share to be encoded.
+#[test]
+fn a_staged_file_that_delete_source_keeps_is_not_asked_about() {
+    let Some((home, dir)) = case() else { return };
+    let src = reordered(dir.path(), "avi");
+    let local = home.path().join("staging");
+    let args = [
+        "--output-mode",
+        "folder",
+        "--delete-source",
+        "--remote",
+        "always",
+        "--local-tmp",
+        local.to_str().unwrap(),
+    ];
+    let log = convert(home.path(), &src, "mp4", &args);
+    assert!(src.exists() && log.contains("Done: 1, Failed: 0"), "{log}");
+    assert!(!log.contains("Does not copy cleanly"), "{log}");
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let mut queue = Vec::new();
+    add_paths_to_queue(&mut queue, &[src.to_string_lossy().into_owned()]);
+    queue[0].probe = rt
+        .block_on(histv_lib::probe::probe_file(&queue[0].full_path, &Quiet))
+        .unwrap();
+    let asked = |mode: &str, staged: bool| {
+        let request = serde_json::json!({
+            "outputFolder": dir.path(), "outputMode": mode, "compatibilityMode": true,
+            "targetBitrate": 100.0, "deleteSource": mode == "folder",
+        });
+        let settings: BatchRequest = serde_json::from_value(request).unwrap();
+        let settings = settings.into_batch_settings();
+        rt.block_on(to_ask(&queue, &settings, |_| staged)).len()
+    };
+    assert_eq!(asked("folder", false), 1);
+    assert_eq!(asked("folder", true), 0);
+    assert_eq!(asked("replace", true), 1);
+}
+
+/// "ask" reaches the encoder from the window for a file nobody was asked about,
+/// and "unchecked" when it could not look. Neither is the user's choice.
+#[test]
+fn a_file_nobody_was_asked_about_is_not_logged_as_the_users_choice() {
+    for (sent, says) in [
+        ("ask", "no choice was made"),
+        ("unchecked", "could not be checked"),
+    ] {
+        let request = serde_json::json!({ "outputMode": "replace", "uncleanCopies": sent });
+        let settings: BatchRequest = serde_json::from_value(request).unwrap();
+        let choice = settings.into_batch_settings().choice.to_string();
+        assert!(choice.contains(says), "{sent}: {choice}");
+        assert!(!choice.contains("chose"), "{choice}");
     }
 }
 

@@ -2478,6 +2478,7 @@
       } catch (e) {
         // The batch then keeps the original of each such file.
         appendLog('WARNING: Could not check for files that do not copy cleanly: ' + e);
+        uncleanAnswer = 'unchecked';
         return true;
       }
       if (!files || files.length === 0) return true;
@@ -2585,7 +2586,13 @@
         }
       }
 
-      if (!await settleUncleanCopies()) return false;
+      // Files added while a batch ran start without a question: the others are
+      // not held up, and the backend keeps the originals nobody was asked about.
+      if (continuing) {
+        if (uncleanAnswer === 'unchecked') uncleanAnswer = null;
+      } else if (!await settleUncleanCopies()) {
+        return false;
+      }
 
       // Check for unknown/empty codecs in pending items
       const knownCodecs = ['h264', 'hevc', 'h265', 'av1', 'mpeg2video', 'mpeg4', 'vc1',

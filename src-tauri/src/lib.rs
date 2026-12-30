@@ -81,7 +81,7 @@ pub struct AppState {
 #[cfg(feature = "custom-protocol")]
 mod gui_commands {
     use super::*;
-    use crate::copy_faults::{self, CopyFault};
+    use crate::copy_faults;
     use crate::events::IndexMappingSink;
     use tauri::Emitter;
 
@@ -540,22 +540,20 @@ mod gui_commands {
         settings: encoder::BatchRequest,
     ) -> Result<Vec<UncleanCopy>, String> {
         let settings = settings.into_batch_settings();
-        let pending: Vec<_> = {
-            let q = state.queue.read().await;
-            let pending = q.iter().filter(|i| i.status == QueueItemStatus::Pending);
-            pending.cloned().collect()
+        let items = state.queue.read().await.clone();
+        // Whether an item is staged, as the batch's wave plan decides it.
+        let mut mounts = remote::MountCache::new();
+        let staged = |item: &queue::QueueItem| {
+            !settings.force_local && mounts.is_remote(std::path::Path::new(&item.full_path))
         };
-        let mut found = Vec::new();
-        for item in pending {
-            let fault = copy_faults::planned(&item.full_path, &item.probe, &settings).await;
-            // One that could not be read is kept, and there is nothing to ask.
-            if let Some(fault) = fault.filter(|f| !matches!(f, CopyFault::Unread(_))) {
-                found.push(UncleanCopy {
-                    file_name: item.file_name,
-                    fault: fault.to_string(),
-                });
-            }
-        }
+        let found = copy_faults::to_ask(&items, &settings, staged)
+            .await
+            .into_iter()
+            .map(|(item, fault)| UncleanCopy {
+                file_name: item.file_name.clone(),
+                fault: fault.to_string(),
+            })
+            .collect();
         Ok(found)
     }
 

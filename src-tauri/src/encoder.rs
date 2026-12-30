@@ -1501,7 +1501,8 @@ pub struct BatchRequest {
     pub full_colour: String,
     #[serde(default = "default_interlaced", deserialize_with = "interlaced_choice")]
     pub interlaced: String,
-    /// "keep", "copy" or "transcode". Anything else is "ask".
+    /// "keep", "copy" or "transcode". Anything else is "ask", and "unchecked"
+    /// says that the window could not look for files to ask about.
     #[serde(default)]
     pub unclean_copies: String,
     // GUI-only post-batch fields (not part of BatchSettings)
@@ -1606,7 +1607,10 @@ impl BatchRequest {
             interlaced: self.interlaced,
             // The window asks before it starts. A file nobody was asked about
             // keeps its original.
-            choice: CopyChoice::parse(&self.unclean_copies).unwrap_or(CopyChoice::Keep),
+            choice: match self.unclean_copies.as_str() {
+                "unchecked" => CopyChoice::Unchecked,
+                other => CopyChoice::parse(other).unwrap_or(CopyChoice::NoAnswer),
+            },
             fault: None,
         }
     }
@@ -1660,7 +1664,10 @@ impl BatchSettings {
     fn keeps_original(&self) -> bool {
         match self.fault {
             Some(CopyFault::Unread(_)) => true,
-            Some(_) => self.choice == CopyChoice::Keep,
+            Some(_) => matches!(
+                self.choice,
+                CopyChoice::Keep | CopyChoice::NoAnswer | CopyChoice::Unchecked
+            ),
             None => false,
         }
     }
@@ -1778,7 +1785,14 @@ fn kept_by_choice_message(
 ) -> String {
     let why = match &settings.fault {
         Some(fault @ CopyFault::Unread(_)) => fault.to_string(),
-        _ => "you chose to keep it, as it does not copy cleanly".to_string(),
+        _ => match settings.choice {
+            CopyChoice::NoAnswer => "it does not copy cleanly and no choice was made",
+            CopyChoice::Unchecked => {
+                "it could not be checked before the batch started, and does not copy cleanly"
+            }
+            _ => "you chose to keep it, as it does not copy cleanly",
+        }
+        .to_string(),
     };
     format!(
         "  {file_name}: Original kept: {why} (output: {})",
@@ -4887,9 +4901,18 @@ async fn run_encode_loop_impl(
                 }
                 _ => None,
             };
-            let fault =
-                crate::copy_faults::planned(&queue[idx].full_path, &queue[idx].probe, settings)
-                    .await;
+            // Delete source keeps a staged file, so it is not looked at unless
+            // the answer for the batch is to transcode such files.
+            let looked = !input_staged
+                || settings.output_mode == "replace"
+                || settings.choice == CopyChoice::Transcode;
+            let fault = match looked {
+                true => {
+                    crate::copy_faults::planned(&queue[idx].full_path, &queue[idx].probe, settings)
+                        .await
+                }
+                false => None,
+            };
             let file_settings = BatchSettings {
                 fault,
                 ..settings.clone()
