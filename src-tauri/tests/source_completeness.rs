@@ -2102,31 +2102,147 @@ fn tone(path: &Path, between: &[(f64, f64)]) -> (f64, Vec<f64>) {
     (samples.len() as f64 / rate, tones)
 }
 
-/// Encoded, the sound keeps its speed through the change of rate. A copy
-/// decodes without an error at the wrong one.
+const RATE_CHANGES: &str = "AAC sound changes sample rate partway";
+
+/// ffmpeg times every AAC frame of a transport stream by one rate and moves the
+/// picture to fit, so no such recording is removed.
 #[test]
-fn aac_that_changes_sample_rate_partway_is_encoded() {
+fn a_transport_stream_whose_aac_changes_sample_rate_keeps_its_original() {
     if !setup() {
         return;
     }
-    for (rates, threshold) in [
-        (["48000", "44100"], ENCODE),
-        (["48000", "44100"], COPY),
-        (["44100", "48000"], COPY),
-        (["48000", "32000"], COPY),
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        changing_aac(&src, &[("2", "48000"), ("2", "44100")]);
+        let s = settings("replace", dir.path(), threshold);
+        assert_original_kept(&src, &s, RATE_CHANGES);
+        // The new file, saved beside it, keeps the speed of its sound.
+        let out = dir.path().join("r.unverified.mkv");
+        let (length, tones) = tone(&out, &[(2.0, 4.0), (8.0, 10.0)]);
+        assert!((length - 12.0).abs() < 0.5, "{length}");
+        assert!(tones.iter().all(|t| (t - 440.0).abs() < 5.0), "{tones:?}");
+    }
+
+    // The clock runs on, steps back, starts again or wraps.
+    let on: &[(&str, &str)] = &[("24000", "10"), ("48000", "14")];
+    let back: &[(&str, &str)] = &[("48000", "0"), ("44100", "3"), ("48000", "6")];
+    let restart: &[(&str, &str)] = &[("48000", "1000"), ("44100", "10")];
+    // The clock wraps after 95443.7 seconds.
+    let wrap: &[(&str, &str)] = &[("48000", "95438"), ("44100", "95442")];
+    // ffprobe reads a clock that starts again as a wrap, and the length check
+    // then speaks first.
+    for (parts, ext, threshold, why) in [
+        (on, "mkv", ENCODE, RATE_CHANGES),
+        (on, "mp4", COPY, RATE_CHANGES),
+        (back, "mkv", ENCODE, RATE_CHANGES),
+        (restart, "mp4", COPY, "the output video ends at"),
+        (wrap, "mkv", ENCODE, RATE_CHANGES),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("r.ts");
-        changing_aac(&src, &[("2", rates[0]), ("2", rates[1])]);
-        let folder = assert_converted(&src, settings("replace", dir.path(), threshold));
-        for out in [folder.path().join("r.mkv"), dir.path().join("r.mkv")] {
-            let (length, tones) = tone(&out, &[(2.0, 4.0), (8.0, 10.0)]);
-            assert!((length - 12.0).abs() < 0.5, "{rates:?}: {length}");
-            assert!(
-                tones.iter().all(|t| (t - 440.0).abs() < 5.0),
-                "{rates:?} {threshold}: {tones:?}"
-            );
+        rate_parts(&src, parts, "0");
+        let mut s = settings("replace", dir.path(), threshold);
+        s.output_container = ext.to_string();
+        assert_original_kept(&src, &s, why);
+    }
+}
+
+/// HE-AAC is coded at half the rate it decodes to. Joined to AAC-LC it decodes
+/// to one rate throughout, and ffmpeg still moves the picture.
+#[test]
+fn he_aac_joined_to_aac_lc_keeps_its_original() {
+    if !setup() {
+        return;
+    }
+    for he_first in [true, false] {
+        for threshold in [ENCODE, COPY] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("r.ts");
+            let mut parts = [he_part(dir.path(), "10"), lc_part(dir.path(), "12")];
+            if !he_first {
+                parts = [lc_part(dir.path(), "10"), he_part(dir.path(), "12")];
+            }
+            std::fs::write(&src, parts.concat()).unwrap();
+            let s = settings("replace", dir.path(), threshold);
+            assert_original_kept(&src, &s, RATE_CHANGES);
         }
+    }
+}
+
+/// HE-AAC throughout decodes to twice its coded rate and changes nothing.
+#[test]
+fn a_transport_stream_of_he_aac_is_still_replaced() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        std::fs::write(&src, he_part(dir.path(), "10")).unwrap();
+        assert_converted(&src, settings("replace", dir.path(), threshold));
+    }
+}
+
+/// Two seconds of picture and of the HE-AAC that fdkaac made from a tone.
+fn he_part(dir: &Path, offset: &str) -> Vec<u8> {
+    let sound = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/he_aac.aac");
+    let part = dir.join("he.ts");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=640x360:r=25:d=2")
+        .arg("-i")
+        .arg(sound)
+        .args(["-c:v", "libx264", "-c:a", "copy"])
+        .args(["-output_ts_offset", offset])
+        .arg(&part)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let bytes = std::fs::read(&part).unwrap();
+    std::fs::remove_file(part).unwrap();
+    bytes
+}
+
+/// Two seconds of picture and AAC-LC at 48 kHz.
+fn lc_part(dir: &Path, offset: &str) -> Vec<u8> {
+    let part = dir.join("lc.ts");
+    converted_from(
+        "testsrc2=s=640x360:r=25:d=2",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=2",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-ac",
+            "2",
+            "-output_ts_offset",
+            offset,
+        ],
+        &part,
+    );
+    let bytes = std::fs::read(&part).unwrap();
+    std::fs::remove_file(part).unwrap();
+    bytes
+}
+
+/// Joined recordings whose parts each begin a little before the last one ended.
+#[test]
+fn small_overlaps_between_joined_parts_do_not_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    let offsets = ["10", "12.88", "15.76", "18.64", "21.52"];
+    let parts: Vec<(&str, &str)> = offsets.iter().map(|o| ("48000", *o)).collect();
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        rate_parts_of(&src, &parts, "0", 3);
+        assert_converted(&src, settings("replace", dir.path(), threshold));
     }
 }
 
@@ -2139,6 +2255,10 @@ fn a_copy_of_aac_that_changes_sample_rate_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (src, out) = (dir.path().join("r.ts"), dir.path().join("o.mkv"));
     changing_aac(&src, &[("2", "48000"), ("2", "44100")]);
+    // NUT keeps each frame's own header, and is no transport stream.
+    let nut = src.with_extension("nut");
+    converted(&src, &["-c", "copy"], &nut);
+    let src = nut;
     let copy = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-i"])
         .arg(&src)
@@ -2164,7 +2284,8 @@ fn a_copy_of_aac_that_changes_sample_rate_is_refused() {
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
     let why = rt.block_on(histv_lib::completeness::verify(&check, &control, &sink));
-    assert!(why.unwrap_err().contains("changes sample rate"));
+    let why = why.unwrap_err();
+    assert!(why.contains("the output does not"), "{why}");
 }
 
 /// The remux that stands in for a larger encode takes the sound from the
@@ -2195,9 +2316,10 @@ fn aac_that_changes_sample_rate_is_encoded_on_the_larger_output_remux() {
         .collect();
     let parts: Vec<(&str, &[&str], u32)> = parts.iter().map(|a| (VIDEO, &a[..], 0)).collect();
     spliced(&made, &parts);
-    // Named .webm so that its stated bitrate is not corrected from the file.
+    // Named .webm so that its stated bitrate is not corrected from the file, and
+    // NUT inside, as a transport stream of this kind is kept.
     let src = dir.path().join("r.webm");
-    std::fs::rename(made, &src).unwrap();
+    converted(&made, &["-c", "copy", "-f", "nut"], &src);
     let mut s = settings("replace", dir.path(), 50.0);
     s.output_container = "mkv".to_string();
     let (item, log) = run_as(&src, &s, false, Some(1000.0));
@@ -2577,30 +2699,26 @@ fn converted(source: &Path, args: &[&str], out: &Path) {
     assert!(done.success(), "{}", out.display());
 }
 
-const SOUND_ENCODED: [&str; 10] = [
-    "-map", "0:v", "-map", "0:a", "-c:v", "copy", "-c:a", "aac", "-ar", "48000",
-];
-
 /// Four seconds of AAC at each of `rates`, in one transport stream.
 fn rate_change(path: &Path, rates: [&str; 2]) {
-    rate_change_late(path, rates, "0");
-}
-
-/// The same, with the sound `late` seconds behind the picture.
-fn rate_change_late(path: &Path, rates: [&str; 2], late: &str) {
     // From ten seconds, so that sound ahead of the picture moves neither part.
-    rate_parts(path, &[(rates[0], "10"), (rates[1], "14")], late);
+    rate_parts(path, &[(rates[0], "10"), (rates[1], "14")], "0");
 }
 
 /// Four seconds for each sample rate and the second its clock starts at.
 fn rate_parts(path: &Path, parts: &[(&str, &str)], late: &str) {
+    rate_parts_of(path, parts, late, 4);
+}
+
+fn rate_parts_of(path: &Path, parts: &[(&str, &str)], late: &str, secs: u32) {
     let mut whole = Vec::new();
     for (rate, offset) in parts {
         let part = path.with_file_name("part.ts");
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg("testsrc2=s=640x360:r=25:d=4")
-            .args(["-itsoffset", late, "-f", "lavfi", "-i", "sine=d=4"])
+            .arg(format!("testsrc2=s=640x360:r=25:d={secs}"))
+            .args(["-itsoffset", late, "-f", "lavfi", "-i"])
+            .arg(format!("sine=d={secs}"))
             .args(["-c:v", "libx264"])
             .args(["-c:a", "aac", "-ac", "2", "-ar", rate])
             .args(["-output_ts_offset", offset])
@@ -2614,43 +2732,7 @@ fn rate_parts(path: &Path, parts: &[(&str, &str)], late: &str) {
     std::fs::write(path, whole).unwrap();
 }
 
-/// A recording whose clock steps back, restarts or wraps cannot have its sound
-/// read apart: ffmpeg then no longer closes the jump, and pictures go missing.
-#[test]
-fn a_change_of_sample_rate_with_a_clock_that_jumps_loses_no_picture() {
-    if !setup() {
-        return;
-    }
-    let back: &[(&str, &str)] = &[("48000", "0"), ("44100", "3"), ("48000", "6")];
-    let restart: &[(&str, &str)] = &[("48000", "1000"), ("44100", "10")];
-    // The clock wraps after 95443.7 seconds.
-    let wrap: &[(&str, &str)] = &[("48000", "95438"), ("44100", "95442")];
-    for (name, parts) in [("back", back), ("restart", restart), ("wrap", wrap)] {
-        for (ext, threshold) in [("mkv", ENCODE), ("mp4", COPY)] {
-            let dir = tempfile::tempdir().unwrap();
-            let src = dir.path().join("r.ts");
-            rate_parts(&src, parts, "0");
-            let before = std::fs::read(&src).unwrap();
-            let mut s = settings("replace", dir.path(), threshold);
-            s.output_container = ext.to_string();
-            let (item, log) = run(&src, &s, false);
-            let case = format!("{name} {ext}\n{log}");
-            assert!(!log.contains("+noparse"), "{case}");
-            let out = src.with_extension(ext);
-            let replaced = !src.exists();
-            // A wrap is a single clock, and converted as it was.
-            assert!(replaced || name != "wrap", "{case}");
-            if replaced {
-                assert_eq!(picture_times(&out).len(), 100 * parts.len(), "{case}");
-            } else {
-                assert!(std::fs::read(&src).unwrap() == before, "{item:?} {case}");
-            }
-        }
-    }
-}
-
-/// Where the clock jumps, the length of the picture is judged loosely, so the
-/// pictures are counted.
+/// Where the clock jumps, pictures are counted.
 #[test]
 fn pictures_lost_where_the_clock_jumps_keep_the_original() {
     if !setup() {
@@ -2690,6 +2772,11 @@ fn pictures_lost_where_the_clock_jumps_keep_the_original() {
 /// Four seconds of MPEG-4 in AVI with three not-coded pictures together, twice,
 /// as Xvid writes a still scene: each says to show the one before again.
 fn not_coded(path: &Path) {
+    not_coded_and_ending_on(path, 0);
+}
+
+/// The same, then `ending` more not-coded pictures at the end.
+fn not_coded_and_ending_on(path: &Path, ending: usize) {
     let raw = path.with_file_name("raw.m4v");
     converted_from(
         VIDEO,
@@ -2717,6 +2804,10 @@ fn not_coded(path: &Path) {
         }
     }
     out.extend(&data[taken..]);
+    for _ in 0..ending {
+        out.extend([0, 0, 1, 0xB6]);
+        out.extend(0b0101_0000_0100_1111u16.to_be_bytes());
+    }
     std::fs::write(&raw, out).unwrap();
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-r", "24", "-i"])
@@ -2773,28 +2864,28 @@ fn not_coded_pictures_do_not_keep_the_original_and_other_gaps_still_do() {
     );
 }
 
-/// ffmpeg times AAC by one sample rate, and moves the picture to fit.
+/// A film that ends on a still picture: the decoder gives its last picture at
+/// the very end.
 #[test]
-fn a_picture_ffmpeg_moved_to_fit_a_change_of_sample_rate_keeps_the_original() {
+fn a_still_ending_of_not_coded_pictures_does_not_keep_the_original() {
     if !setup() {
         return;
     }
-    for (rates, ext, why) in [
-        (["24000", "48000"], "mkv", "video is "),
-        (["24000", "48000"], "mp4", "video is "),
-    ] {
+    let version = Command::new("ffmpeg").arg("-version").output().unwrap();
+    // An encode from ffmpeg 4 ends at its last coded picture, and the length
+    // check keeps the original.
+    let ffmpeg4 = version.stdout.starts_with(b"ffmpeg version 4.");
+    for ext in ["mkv", "mp4"] {
         let dir = tempfile::tempdir().unwrap();
-        let (src, out) = (
-            dir.path().join("r.ts"),
-            dir.path().join("o").with_extension(ext),
-        );
-        rate_change(&src, rates);
-        converted(&src, &SOUND_ENCODED, &out);
-        let refused = checked(&src, &out);
-        assert!(
-            refused.as_ref().is_err_and(|e| e.contains(why)),
-            "{rates:?} {ext}: {refused:?}"
-        );
+        let src = dir.path().join("n.avi");
+        not_coded_and_ending_on(&src, 24);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = ext.to_string();
+        if ffmpeg4 {
+            assert_original_kept(&src, &s, "the output video ends at");
+        } else {
+            assert_converted(&src, s);
+        }
     }
 }
 
@@ -2868,6 +2959,9 @@ fn sound_lost_from_aac_that_changes_sample_rate_keeps_the_original() {
     let dir = tempfile::tempdir().unwrap();
     let (src, out) = (dir.path().join("r.ts"), dir.path().join("o.mkv"));
     rate_change(&src, ["48000", "44100"]);
+    let nut = src.with_extension("nut");
+    converted(&src, &["-c", "copy"], &nut);
+    let src = nut;
     let args = [
         "-map",
         "0:v",
@@ -2888,81 +2982,6 @@ fn sound_lost_from_aac_that_changes_sample_rate_keeps_the_original() {
         refused.as_ref().is_err_and(|e| e.contains("sound is ")),
         "{refused:?}"
     );
-}
-
-/// The picture keeps its times and the sound its speed, copied or encoded, in
-/// both directions of the change.
-#[test]
-fn a_change_of_sample_rate_leaves_the_picture_where_it_was() {
-    if !setup() {
-        return;
-    }
-    for (rates, ext, threshold, late) in [
-        (["24000", "48000"], "mkv", ENCODE, "0"),
-        (["24000", "48000"], "mkv", COPY, "0"),
-        (["24000", "48000"], "mp4", COPY, "0"),
-        (["22050", "44100"], "mp4", ENCODE, "0"),
-        (["48000", "24000"], "mkv", COPY, "0"),
-        (["24000", "48000"], "mkv", ENCODE, "0.4"),
-        (["24000", "48000"], "mp4", COPY, "-0.4"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("r.ts");
-        rate_change_late(&src, rates, late);
-        let had = picture_times(&src);
-        let were = first_time(&src, "a:0") - first_time(&src, "v:0");
-        let mut s = settings("replace", dir.path(), threshold);
-        s.output_container = ext.to_string();
-        let folder = assert_converted(&src, s);
-        for out in [folder.path(), dir.path()] {
-            let out = out.join("r").with_extension(ext);
-            let has = picture_times(&out);
-            let span = |t: &[f64]| t[t.len() - 1] - t[0];
-            let gap = |t: &[f64]| t.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
-            let case = format!("{rates:?} {ext} {threshold} {late}");
-            assert!(
-                (span(&has) - span(&had)).abs() < 0.1,
-                "{case}: {}",
-                span(&has)
-            );
-            assert!(gap(&has) < 0.07, "{case}: {}", gap(&has));
-            let (length, tones) = tone(&out, &[(1.0, 3.0), (5.0, 7.0)]);
-            assert!((length - 8.0).abs() < 0.3, "{case}: {length}");
-            assert!(
-                tones.iter().all(|t| (t - 440.0).abs() < 5.0),
-                "{case}: {tones:?}"
-            );
-            // Sound and picture begin together, as in the original.
-            let apart = first_time(&out, "a:0") - first_time(&out, "v:0");
-            assert!((apart - were).abs() < 0.05, "{case}: {apart} {were}");
-        }
-    }
-}
-
-/// When each picture of `path` is shown, in order.
-fn picture_times(path: &Path) -> Vec<f64> {
-    let mut times = packet_times(path, "v:0");
-    times.sort_by(f64::total_cmp);
-    times
-}
-
-fn first_time(path: &Path, stream: &str) -> f64 {
-    packet_times(path, stream)
-        .into_iter()
-        .fold(f64::MAX, f64::min)
-}
-
-fn packet_times(path: &Path, stream: &str) -> Vec<f64> {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", stream])
-        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
-        .arg(path)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.split(',').next()?.parse().ok())
-        .collect()
 }
 
 /// An MP4 header names one HDR curve, whatever each picture says after it.

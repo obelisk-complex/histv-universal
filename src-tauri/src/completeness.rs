@@ -17,6 +17,7 @@
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
 //! - copied AAC keeps its sample rates;
+//! - the AAC of a transport stream is coded at one sample rate;
 //! - AAC that changes sample rate keeps all of its sound when encoded;
 //! - the output decodes.
 //!
@@ -982,6 +983,9 @@ async fn same_picture_changes(
 #[derive(Debug, Default, Clone)]
 struct Sound {
     rates: Vec<u32>,
+    /// Each rate the AAC is coded at: half the decoded rate for HE-AAC, whose
+    /// frames hold twice the samples.
+    coded: Vec<u32>,
     secs: f64,
 }
 
@@ -1019,7 +1023,12 @@ async fn sample_rates(
         if !found.rates.contains(&rate) {
             found.rates.push(rate);
         }
-        found.secs += f64::from(value("nb_samples:").unwrap_or(0)) / f64::from(rate);
+        let samples = value("nb_samples:").unwrap_or(0);
+        let coded = if samples >= 1920 { rate / 2 } else { rate };
+        if !found.coded.contains(&coded) {
+            found.coded.push(coded);
+        }
+        found.secs += f64::from(samples) / f64::from(rate);
     };
     let each = |line: &str| meter.progress(line);
     let (status, found) =
@@ -1082,6 +1091,9 @@ async fn same_sample_rates(
         let meter = Meter::new(check, sink, "Checking the original's sample rate");
         let read = sample_rates(check, check.source, n, control, meter);
         let had = once(check.source, format!("rates {n}"), control, read).await?;
+        if source.format.contains("mpegts") && had.coded.len() > 1 {
+            return Err("AAC sound changes sample rate partway".into());
+        }
         if had.rates.len() < 2 {
             continue;
         }
@@ -1298,10 +1310,9 @@ fn compare(
     Ok(())
 }
 
-/// How far a clock runs on from one packet to the next before it has jumped, as
-/// ffmpeg judges it.
-const JUMP_BACK_SECS: f64 = 0.1;
-const JUMP_AHEAD_SECS: f64 = 10.0;
+/// How far a clock may run on between two pictures. A longer wait may be a hole
+/// in the recording or a clock that skipped: ffmpeg closes it up.
+const LONGEST_WAIT_SECS: f64 = 10.0;
 
 /// Pictures each jump of the clock may cost: a constant frame rate drops one
 /// that lands on another's time.
@@ -1332,38 +1343,46 @@ const SPAN_TOLERANCE_SECS: f64 = 0.5;
 /// Seconds its longest gap may differ.
 const GAP_TOLERANCE_SECS: f64 = 0.1;
 
-/// Seconds more either may differ where the source's clock jumps: the span for
-/// each jump.
-const PER_JUMP_SECS: f64 = 1.0;
+/// Seconds more where parts of a recording are joined: sound that runs on past
+/// the picture of its part.
+const JOIN_SECS: f64 = 0.2;
 
-/// How long the pictures run and the longest wait from one to the next, over
-/// each stretch of one clock.
+/// How long the pictures play and the longest wait from one to the next.
 #[derive(Debug, Default)]
 struct Timing {
-    /// From the first picture to the last.
-    span: f64,
-    /// From the first to the end of the last. One container states how long the
-    /// last one stays and another a usual frame's length.
-    to_end: f64,
-    gap: f64,
+    /// From the first picture to the last. Where the clock jumps, the next
+    /// picture may follow at once or as far off as the clock says.
+    least: f64,
+    most: f64,
+    /// How long the last picture stays.
+    last: f64,
+    wait: f64,
     jumps: usize,
 }
 
 fn timing(packets: &[Packet], can_jump: bool) -> Timing {
     let jumped = |a: &Packet, b: &Packet| {
-        can_jump && (b.clock < a.clock - JUMP_BACK_SECS || b.clock > a.clock + JUMP_AHEAD_SECS)
+        can_jump && (b.clock < a.clock || b.clock > a.clock + LONGEST_WAIT_SECS)
     };
     let mut timing = Timing::default();
-    for (n, stretch) in packets.chunk_by(|a, b| !jumped(a, b)).enumerate() {
+    let mut before: Option<Packet> = None;
+    for stretch in packets.chunk_by(|a, b| !jumped(a, b)) {
+        if let Some(a) = before {
+            let step = (stretch[0].clock - a.clock).max(-1.0);
+            timing.least += step.min(a.length);
+            timing.most += step.max(a.length);
+            timing.jumps += 1;
+        }
+        before = stretch.last().copied();
         let mut shown: Vec<&Packet> = stretch.iter().collect();
         shown.sort_by(|a, b| a.at.total_cmp(&b.at));
         if let (Some(first), Some(last)) = (shown.first(), shown.last()) {
-            timing.span += last.at - first.at;
-            timing.to_end += last.at + last.length - first.at;
+            timing.least += last.at - first.at;
+            timing.most += last.at - first.at;
+            timing.last = last.length;
         }
-        let gaps = shown.windows(2).map(|w| w[1].at - w[0].at);
-        timing.gap = gaps.fold(timing.gap, f64::max);
-        timing.jumps = n;
+        let waits = shown.windows(2).map(|w| w[1].at - w[0].at);
+        timing.wait = waits.fold(timing.wait, f64::max);
     }
     timing
 }
@@ -1372,7 +1391,7 @@ fn timing(packets: &[Packet], can_jump: bool) -> Timing {
 /// animation ffmpeg cannot read plays for.
 fn runs_no_longer(output: &Scan, secs: f64) -> Result<(), String> {
     for stream in output.kind("video") {
-        let span = timing(&stream.timed, false).span;
+        let span = timing(&stream.timed, false).most;
         if span > secs + SPAN_TOLERANCE_SECS {
             return Err(format!("video is {span:.1} s long (original {secs:.1} s)"));
         }
@@ -1431,34 +1450,36 @@ fn same_timing(
     let keyed = taken.iter().position(|p| p.keyframe).unwrap_or(0);
     let all = timing(&taken, source.clock_can_jump());
     let mut least = timing(&taken[keyed..], source.clock_can_jump());
-    // An encode of a not-coded picture has a gap where it was.
-    let mut longest = all.gap;
+    // An encode of a not-coded picture has a gap where it was, and shows the
+    // last picture at the very end.
+    let mut longest = all.wait;
     if encoded && had.codec == "mpeg4" {
-        let coded: Vec<Packet> = taken[keyed..]
-            .iter()
-            .filter(|p| p.size > NOT_CODED_BYTES)
-            .copied()
-            .collect();
+        let is_coded = |p: &&Packet| p.size > NOT_CODED_BYTES;
+        let coded: Vec<Packet> = taken[keyed..].iter().filter(is_coded).copied().collect();
+        let end = |packets: &[Packet]| packets.iter().map(|p| p.at).fold(f64::MIN, f64::max);
+        let still = end(&taken) - end(&coded);
         let coded = timing(&coded, source.clock_can_jump());
-        longest = longest.max(coded.gap);
-        least.span = least.span.min(coded.span);
+        longest = longest.max(coded.wait).max(still);
+        least.least = least.least.min(coded.least);
     }
     let made = timing(&has.timed, false);
-    let span = SPAN_TOLERANCE_SECS + all.jumps as f64 * PER_JUMP_SECS;
-    if made.span > all.to_end + filled + span || made.span + span < least.span {
+    if made.most > all.most + all.last + filled + SPAN_TOLERANCE_SECS
+        || made.most + SPAN_TOLERANCE_SECS < least.least
+    {
         return Err(format!(
             "video is {:.1} s long (original {:.1} s)",
-            made.span, all.span
+            made.most, all.most
         ));
     }
-    let gap = GAP_TOLERANCE_SECS + all.jumps.min(1) as f64 * PER_JUMP_SECS;
+    let joined = if all.jumps > 0 { JOIN_SECS } else { 0.0 };
+    let gap = GAP_TOLERANCE_SECS + joined;
     // A constant frame rate fills a hole with repeats of the picture before it,
     // which adds pictures.
-    let squeezed = has.timed.len() <= taken.len() && made.gap + gap < least.gap;
-    if made.gap > longest + gap || squeezed {
+    let squeezed = has.timed.len() <= taken.len() && made.wait + gap < least.wait;
+    if made.wait > longest + gap || squeezed {
         return Err(format!(
             "longest gap between pictures is {:.2} s (original {:.2} s)",
-            made.gap, all.gap
+            made.wait, all.wait
         ));
     }
     Ok(())
@@ -2167,14 +2188,43 @@ mod tests {
         };
         let of = |film: &Scan, can_jump| {
             let t = timing(&film.streams[0].timed, can_jump);
-            (t.span, t.gap, t.jumps)
+            (t.least, t.most, t.wait, t.jumps)
         };
         // The clock starts again, then skips a minute.
         let restarted = film(&[0.0, 1.0, 2.0, 0.0, 1.0, 61.0, 62.0]);
-        assert_eq!(of(&restarted, true), (4.0, 1.0, 2));
-        assert_eq!(of(&restarted, false), (62.0, 59.0, 0));
+        assert_eq!(of(&restarted, true), (4.0, 65.0, 1.0, 2));
+        assert_eq!(of(&restarted, false), (62.0, 62.0, 59.0, 0));
         // A hole of a few seconds is part of the recording.
-        assert_eq!(of(&film(&[0.0, 1.0, 9.0]), true), (9.0, 8.0, 0));
+        assert_eq!(of(&film(&[0.0, 1.0, 9.0]), true), (9.0, 9.0, 8.0, 0));
+    }
+
+    /// A recording joined from two parts, the second clock a second behind.
+    #[test]
+    fn a_freeze_where_parts_are_joined_is_refused() {
+        let film = |lines: &[(f64, f64)]| {
+            let mut lines: Vec<String> = lines
+                .iter()
+                .map(|(at, clock)| {
+                    format!("packet|stream_index=0|pts_time={at}|dts_time={clock}|duration_time=0.04|flags=K_")
+                })
+                .collect();
+            lines.push("format|format_name=mpegts".into());
+            lines.push("stream|index=0|codec_type=video".into());
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            scan(&lines)
+        };
+        let part = |from: f64| (0..75).map(move |n| from + f64::from(n) / 25.0);
+        let source: Vec<(f64, f64)> = part(0.0).chain(part(2.0)).map(|t| (t, t)).collect();
+        let timed = |second: f64| {
+            let made: Vec<(f64, f64)> = part(0.0).chain(part(second)).map(|t| (t, t)).collect();
+            let (source, made) = (film(&source), film(&made));
+            same_timing(&source, &source.streams[0], &made.streams[0], false, 0.0)
+        };
+        // The second part follows at once, or with a fifth of a second between.
+        assert_eq!(timed(3.0), Ok(()));
+        assert_eq!(timed(3.2), Ok(()));
+        // A second of one picture.
+        assert!(timed(4.0).is_err());
     }
 
     #[test]
