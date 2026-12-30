@@ -202,15 +202,6 @@ describe('Delete source after encode', () => {
     assert.equal(app.startCalls()[0].args.settings.deleteSource, false);
   });
 
-  it('asks before the next batch if ticked while one is running', async () => {
-    const app = loadApp();
-    await app.click('#btn-start');
-    app.$('#chk-delete-source').checked = true;
-    await app.finishBatch();
-    assert.equal(app.dialogOpen(), true);
-    assert.equal(app.startCalls().length, 1);
-  });
-
   it('deletes nothing if ticked while the pre-flight check is running', async () => {
     const app = loadApp();
     app.$('#btn-start').click();
@@ -603,6 +594,87 @@ describe('Files that do not copy cleanly', () => {
   });
 });
 
+describe('Added files that need an answer', () => {
+  const file = (fileName, videoCodec = 'h264') =>
+    ({ fileName, fullPath: '/v/' + fileName, status: 'Pending', videoCodec });
+  const odd = file('odd.mkv', 'odd');
+  const clean = file('new.mkv');
+  const cut = file('cut.mp4');
+  const fault = { fileName: 'cut.mp4', fullPath: '/v/cut.mp4', fault: 'Frames play out of order in a copy' };
+  // Start, then `added` join the queue and the batch ends.
+  const addedDuring = async (added, { during = () => {}, faults = [] } = {}) => {
+    let queue = added;
+    let looks = 0;
+    const app = loadApp({ replies: {
+      get_queue: () => Promise.resolve(queue.map(item => ({ ...item }))),
+      // Nothing to ask about when Start was pressed.
+      unclean_copies: () => Promise.resolve(looks++ ? faults : []),
+    } });
+    app.run('setTimeout = fn => { fn(); return 0; }; var logged = []; appendLog = m => logged.push(m);');
+    app.$('#sel-unclean').value = 'ask';
+    // Only a batch that removes originals looks for copy faults.
+    app.$('#chk-delete-source').checked = faults.length > 0;
+    await app.click('#btn-start');
+    if (faults.length) await app.click('#dc-yes');
+    app.leaveQueued = files => { queue = files; };
+    during(app);
+    await app.finishBatch();
+    return app;
+  };
+  const logged = app => app.run('logged.join("\\n")');
+  const open = (app, id) => app.$(id).classList.contains('visible');
+  const postBatch = async app => {
+    await app.emit('post-batch', { action: 'Sleep', countdown: 0 });
+    return app.commands().filter(c => c === 'execute_post_batch_action').length;
+  };
+  const NOT_DELETING = /Not started: Delete source needs confirming \(press Start\)/;
+  const UNKNOWN = /odd\.mkv: Not converted, video codec unknown \(press Start to confirm\)/;
+  const tick = app => { app.$('#chk-delete-source').checked = true; };
+
+  it('does not ask to delete sources ticked during the batch', async () => {
+    const app = await addedDuring([clean], { during: tick });
+    assert.equal(app.dialogOpen(), false);
+    assert.equal(app.startCalls().length, 1);
+    assert.match(logged(app), NOT_DELETING);
+    assert.equal(app.$('#btn-start').disabled, false);
+    assert.equal(await postBatch(app), 1);
+    await app.click('#btn-start');
+    assert.equal(app.dialogOpen(), true);
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  it('does not ask about an added file\'s unknown codec', async () => {
+    const app = await addedDuring([odd]);
+    assert.equal(open(app, '#modal-unknown-codec'), false);
+    assert.equal(app.startCalls().length, 1);
+    assert.match(logged(app), UNKNOWN);
+    assert.equal(await postBatch(app), 1);
+    await app.click('#btn-start');
+    assert.equal(open(app, '#modal-unknown-codec'), true);
+    assert.equal(app.startCalls().length, 1);
+  });
+
+  it('starts only the added files that need no answer', async () => {
+    const app = await addedDuring([odd, clean]);
+    assert.equal(open(app, '#modal-unknown-codec'), false);
+    assert.equal(app.startCalls().length, 2);
+    const { settings } = app.startCalls()[1].args;
+    assert.deepEqual([settings.holdUnanswered, settings.only], [true, ['/v/new.mkv']]);
+    app.leaveQueued([odd]);
+    await app.finishBatch();
+    assert.equal(app.startCalls().length, 2);
+    assert.match(logged(app), UNKNOWN);
+  });
+
+  it('starts nothing when each added file has one question or the other', async () => {
+    const app = await addedDuring([odd, cut], { faults: [fault] });
+    assert.equal(app.startCalls().length, 1);
+    assert.match(logged(app), UNKNOWN);
+    assert.match(logged(app), /cut\.mp4: Not converted, frames play out of order in a copy/);
+    assert.doesNotMatch(logged(app), /ERROR/);
+  });
+});
+
 describe('One start at a time', () => {
   const warnings = () => [{ fileName: 'holiday.mkv', missingTool: 'MP4Box' }];
   const fail = () => Promise.reject(new Error('refused'));
@@ -645,6 +717,8 @@ describe('One start at a time', () => {
     release([]);
     await app.settle();
     await app.finishBatch();
+    assert.equal(app.dialogOpen(), false);
+    await app.click('#btn-start');
     assert.equal(app.dialogOpen(), true);
     assert.deepEqual(app.startCalls().map(c => c.args.settings.deleteSource), [false]);
   });

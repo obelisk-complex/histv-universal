@@ -552,6 +552,7 @@ mod gui_commands {
             .into_iter()
             .map(|(item, fault)| UncleanCopy {
                 file_name: item.file_name.clone(),
+                full_path: item.full_path.clone(),
                 fault: fault.to_string(),
             })
             .collect();
@@ -562,6 +563,7 @@ mod gui_commands {
     #[serde(rename_all = "camelCase")]
     pub struct UncleanCopy {
         file_name: String,
+        full_path: String,
         fault: String,
     }
 
@@ -580,6 +582,7 @@ mod gui_commands {
         let post_countdown = settings.post_countdown;
         let overwrite = settings.overwrite;
         let hold_unanswered = settings.hold_unanswered;
+        let only = settings.only.clone();
 
         // Convert the validated request into BatchSettings (applies clamping)
         let mut batch_settings = settings.into_batch_settings();
@@ -617,7 +620,7 @@ mod gui_commands {
             .collect();
         if hold_unanswered {
             let starting = copy_faults::to_start(&queued, &batch_settings, staged(&batch_settings));
-            index_map = starting.await;
+            index_map = copy_faults::among(starting.await, &queued, &only);
         }
         let mut pending_items: Vec<queue::QueueItem> =
             index_map.iter().map(|&i| queued[i].clone()).collect();

@@ -1508,6 +1508,9 @@ pub struct BatchRequest {
     /// Some files may not have been asked about: those with a fault stay queued.
     #[serde(default)]
     pub hold_unanswered: bool,
+    /// With `hold_unanswered`, the files the window looked at. Empty for all.
+    #[serde(default)]
+    pub only: Vec<String>,
     // GUI-only post-batch fields (not part of BatchSettings)
     #[serde(default)]
     pub show_toast: bool,

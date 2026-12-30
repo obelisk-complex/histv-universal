@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use histv_lib::copy_faults::{of, to_ask, to_start, CopyFault};
+use histv_lib::copy_faults::{among, of, to_ask, to_start, CopyFault};
 use histv_lib::encoder::BatchRequest;
 use histv_lib::events::EventSink;
 use histv_lib::queue::{add_paths_to_queue, QueueItem};
@@ -679,6 +679,11 @@ fn a_file_nobody_was_asked_about_waits_and_the_others_start() {
     }
     // Nothing is removed, so there is nothing to ask.
     assert_eq!(starts("folder", "ask"), [0, 1]);
+
+    // Nor does a file the window did not look at start.
+    let looked = [queue[1].full_path.clone()];
+    assert_eq!(among(vec![0, 1], &queue, &looked), [1]);
+    assert_eq!(among(vec![0, 1], &queue, &[]), [0, 1]);
 }
 
 /// "ask" reaches the encoder from the window for a file nobody was asked about,

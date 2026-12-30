@@ -448,6 +448,12 @@ pub async fn to_start(
         .collect()
 }
 
+/// The places of `start` whose file is named by `only`, or all when it is empty.
+pub fn among(mut start: Vec<usize>, items: &[QueueItem], only: &[String]) -> Vec<usize> {
+    start.retain(|&at| only.is_empty() || only.contains(&items[at].full_path));
+    start
+}
+
 #[cfg(test)]
 mod tests {
     use super::may_hide;

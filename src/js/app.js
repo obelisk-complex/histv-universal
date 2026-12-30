@@ -2471,8 +2471,8 @@
 
     // False when the dialog was closed without a choice. Only Start asks: when
     // `continuing`, the backend leaves those files queued, and false means
-    // nothing else is waiting.
-    async function settleUncleanCopies(continuing) {
+    // none of `ready` can start.
+    async function settleUncleanCopies(continuing, ready) {
       const removes = getOutputMode() === 'replace' || chkDeleteSource.checked;
       if (!removes || uncleanChoice() !== 'ask') return true;
       let files;
@@ -2486,8 +2486,8 @@
       }
       if (!files || files.length === 0) return true;
       if (continuing) {
-        const pending = queueData.filter(i => (i.status || '').toLowerCase() === 'pending');
-        if (files.length < pending.length) return true;
+        const waiting = files.filter(f => ready.some(i => i.fullPath === f.fullPath));
+        if (waiting.length < ready.length) return true;
         for (const f of files) {
           const fault = f.fault.charAt(0).toLowerCase() + f.fault.slice(1);
           appendLog(`${f.fileName}: Not converted, ${fault} (press Start to choose)`);
@@ -2504,14 +2504,30 @@
       return true;
     }
 
+    function notStarted(what) {
+      const message = `Not started: ${what} needs confirming (press Start)`;
+      appendLog(message);
+      setStatus(message);
+    }
+
     // Replace mode never starts without one of the two.
     function replaceRefused() {
       if (getOutputMode() !== 'replace' || replaceConfirmed || skipReplaceConfirm) return false;
-      const message = 'Not started: Replace source needs confirming (press Start)';
-      appendLog(message);
-      setStatus(message);
+      notStarted('Replace source');
       return true;
     }
+
+    const KNOWN_CODECS = ['h264', 'hevc', 'h265', 'av1', 'mpeg2video', 'mpeg4', 'vc1',
+      'vp8', 'vp9', 'prores', 'theora', 'gif', 'apng', 'mjpeg', 'webp',
+      'msmpeg4v3', 'msmpeg4v2', 'wmv3', 'wmv2', 'wmv1', 'flv1', 'rv40', 'rv30'];
+
+    function unknownCodec(item) {
+      const codec = (item.videoCodec || '').toLowerCase();
+      return !codec || !KNOWN_CODECS.includes(codec);
+    }
+
+    // The paths of the pending files the last start attempt looked at.
+    let checkedPaths = [];
 
     // Whether Start had focus when the attempt began, so it can be given back.
     let startHadFocus = false;
@@ -2584,6 +2600,11 @@
         return false;
       }
       if (chkDeleteSource.checked && !skipDeleteConfirm) {
+        // Ticked during the batch: the next Start asks.
+        if (continuing) {
+          notStarted('Delete source');
+          return false;
+        }
         const confirmed = await showDeleteConfirm();
         if (!confirmed) return false;
       }
@@ -2623,17 +2644,22 @@
       if (!continuing) {
         notAskedAbout = queueData.some(i => (i.status || '').toLowerCase() === 'probing');
       }
-      if (!await settleUncleanCopies(continuing)) return false;
-
-      // Check for unknown/empty codecs in pending items
-      const knownCodecs = ['h264', 'hevc', 'h265', 'av1', 'mpeg2video', 'mpeg4', 'vc1',
-        'vp8', 'vp9', 'prores', 'theora', 'gif', 'apng', 'mjpeg', 'webp',
-        'msmpeg4v3', 'msmpeg4v2', 'wmv3', 'wmv2', 'wmv1', 'flv1', 'rv40', 'rv30'];
-      const unknownFiles = queueData.filter(item => {
-        if ((item.status || '').toLowerCase() !== 'pending') return false;
-        const codec = (item.videoCodec || '').toLowerCase();
-        return !codec || !knownCodecs.includes(codec);
-      });
+      const pending = queueData.filter(i => (i.status || '').toLowerCase() === 'pending');
+      let unknownFiles = pending.filter(unknownCodec);
+      // Only Start asks about a codec: when `continuing`, such a file waits.
+      const ready = continuing ? pending.filter(i => !unknownCodec(i)) : pending;
+      checkedPaths = ready.map(i => i.fullPath);
+      const settled = await settleUncleanCopies(continuing, ready);
+      if (continuing) {
+        if (!settled || !ready.length) {
+          for (const f of unknownFiles) {
+            appendLog(`${f.fileName}: Not converted, video codec unknown (press Start to confirm)`);
+          }
+          return false;
+        }
+        unknownFiles = [];
+      }
+      if (!settled) return false;
 
       if (unknownFiles.length > 0) {
         const names = unknownFiles.slice(0, 10).map(f => f.fileName);
@@ -2657,6 +2683,7 @@
       try {
         const settings = batchSettings();
         settings.holdUnanswered = continuingBatch || notAskedAbout;
+        settings.only = settings.holdUnanswered ? checkedPaths : [];
         // The box can be ticked while the pre-flight check is still running.
         settings.deleteSource = settings.deleteSource && deleteSourceConfirmed;
         // Replace source can be picked while the pre-flight check is running.
