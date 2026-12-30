@@ -109,6 +109,131 @@ fn sound_trimmed(dir: &Path, secs: f64) -> PathBuf {
     out
 }
 
+/// `whole` with the video's and the sound's edit lists replaced by `edits`,
+/// each the second of the track it starts at and how long it plays.
+fn with_edits(whole: &Path, edits: &[(f64, f64)], out: &Path) {
+    fn find(data: &[u8], from: usize, to: usize, kind: &[u8]) -> Vec<(usize, usize)> {
+        let mut found = Vec::new();
+        let mut at = from;
+        while at + 8 <= to {
+            let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            if &data[at + 4..at + 8] == kind {
+                found.push((at, size));
+            }
+            at += size;
+        }
+        found
+    }
+    let number = |data: &[u8], at: usize| u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
+    let grow = |data: &mut Vec<u8>, at: usize, by: i64| {
+        let size = i64::from(number(data, at)) + by;
+        data[at..at + 4].copy_from_slice(&(size as u32).to_be_bytes());
+    };
+    let mut data = std::fs::read(whole).unwrap();
+    let (moov, size) = find(&data, 0, data.len(), b"moov")[0];
+    // The sample tables must not move.
+    assert_eq!(moov + size, data.len(), "moov is not last");
+    let mvhd = find(&data, moov + 8, moov + size, b"mvhd")[0].0;
+    let movie = f64::from(number(&data, mvhd + 20));
+    // Back to front, so that earlier offsets stay good.
+    for (trak, size) in find(&data, moov + 8, moov + size, b"trak")
+        .into_iter()
+        .rev()
+    {
+        let tkhd = find(&data, trak + 8, trak + size, b"tkhd")[0];
+        let mdia = find(&data, trak + 8, trak + size, b"mdia")[0];
+        let mdhd = find(&data, mdia.0 + 8, mdia.0 + mdia.1, b"mdhd")[0].0;
+        let media = f64::from(number(&data, mdhd + 20));
+        let old = find(&data, trak + 8, trak + size, b"edts");
+        // Where the track's own first edit starts: the encoder's delay.
+        let delay = old
+            .first()
+            .map_or(0.0, |e| f64::from(number(&data, e.0 + 8 + 16 + 4)));
+        let entries: Vec<u8> = edits
+            .iter()
+            .flat_map(|&(from, secs)| {
+                [
+                    (secs * movie) as u32,
+                    (from * media + delay) as u32,
+                    0x0001_0000,
+                ]
+            })
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        let mut edts = (entries.len() as u32 + 24).to_be_bytes().to_vec();
+        edts.extend(b"edts");
+        edts.extend((entries.len() as u32 + 16).to_be_bytes());
+        edts.extend(b"elst");
+        edts.extend([0u32, edits.len() as u32].map(u32::to_be_bytes).concat());
+        edts.extend(entries);
+        let (at, length) = old.first().copied().unwrap_or((tkhd.0 + tkhd.1, 0));
+        let by = edts.len() as i64 - length as i64;
+        data.splice(at..at + length, edts);
+        grow(&mut data, trak, by);
+        grow(&mut data, moov, by);
+    }
+    std::fs::write(out, data).unwrap();
+}
+
+/// Twelve seconds, a keyframe every five, edited as `edits` says.
+fn edited(dir: &Path, name: &str, edits: &[(f64, f64)]) -> PathBuf {
+    let whole = dir.join("uncut.mp4");
+    let pictures = numbered(12);
+    #[rustfmt::skip]
+    ffmpeg(&["-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i", "sine=d=12",
+        "-c:v", "libx264", "-g", "125", "-sc_threshold", "0", "-bf", "2",
+        "-c:a", "aac", "-b:a", "128k"], &whole);
+    let out = dir.join(name);
+    with_edits(&whole, edits, &out);
+    std::fs::remove_file(whole).unwrap();
+    out
+}
+
+/// The seconds that return and the pictures that play over others.
+fn returns(path: &Path, ext: &str) -> Option<(f64, u32)> {
+    match fault_of(path, ext)? {
+        CopyFault::HiddenFootage {
+            secs, overlapping, ..
+        } => Some((secs, overlapping)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn footage_hidden_anywhere_is_found_with_what_plays_over_it() {
+    let Some((_home, dir)) = case() else { return };
+    let dir = dir.path();
+    // 3 s cut from the middle, two seconds after a keyframe.
+    let middle = edited(dir, "middle.mp4", &[(0.0, 4.0), (7.0, 5.0)]);
+    // The last 4 s cut.
+    let end = edited(dir, "end.mp4", &[(0.0, 8.0)]);
+    // Two seconds cut from each end.
+    let ends = edited(dir, "ends.mp4", &[(2.0, 8.0)]);
+    // A part shown twice.
+    let twice = edited(dir, "twice.mp4", &[(0.0, 8.0), (6.0, 6.0)]);
+    for ext in ["mkv", "mp4"] {
+        let (secs, over) = returns(&middle, ext).expect("the middle cut");
+        assert!(
+            (7.9..8.2).contains(&secs) && over >= 45,
+            "{ext} {secs} {over}"
+        );
+        let (secs, over) = returns(&end, ext).expect("the hidden end");
+        assert!(
+            (3.8..4.1).contains(&secs) && over == 0,
+            "{ext} {secs} {over}"
+        );
+        let (_, over) = returns(&twice, ext).expect("the part shown twice");
+        assert!(over >= 20, "{ext} {over}");
+    }
+    // Into MP4 the start stays hidden.
+    let (all, _) = returns(&ends, "mkv").expect("both ends");
+    let (end, _) = returns(&ends, "mp4").expect("the end");
+    assert!(
+        (3.8..4.1).contains(&all) && (1.8..2.1).contains(&end),
+        "{all} {end}"
+    );
+}
+
 fn fault_of(path: &Path, ext: &str) -> Option<CopyFault> {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(of(path, ext)).unwrap()
@@ -139,7 +264,7 @@ fn a_trimmed_mp4_or_mov_shows_its_hidden_start_in_matroska() {
         let mov = cut.with_extension("mov");
         ffmpeg(&["-i", cut.to_str().unwrap(), "-c", "copy"], &mov);
         for file in [cut, mov] {
-            let Some(CopyFault::HiddenFootage { secs, sound }) = fault_of(&file, "mkv") else {
+            let Some(CopyFault::HiddenFootage { secs, sound, .. }) = fault_of(&file, "mkv") else {
                 panic!("{hidden} frames of {file:?} not found");
             };
             // ffmpeg keeps about a second of sound ahead of a cut.
@@ -189,6 +314,27 @@ fn ordinary_files_are_not_faults() {
         &["-c:v", "mpeg2video", "-bf", "2", "-f", "vob"],
     );
     assert_eq!(fault_of(&file, "mp4"), None);
+    // Cameras, phones and editors write these: a delayed start, fragments,
+    // and offsets in place of the edit list.
+    for (name, args) in [
+        ("l.mp4", &["-itsoffset", "1"][..]),
+        ("m.mp4", &["-movflags", "frag_keyframe+empty_moov"][..]),
+        ("n.mp4", &["-movflags", "negative_cts_offsets"][..]),
+        ("o.mp4", &["-video_track_timescale", "90000"][..]),
+    ] {
+        let out = dir.join(name);
+        let pictures = numbered(4);
+        let (before, after) = args.split_at(if args[0] == "-itsoffset" { 2 } else { 0 });
+        let mut all = before.to_vec();
+        all.extend([
+            "-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i", "sine=d=4",
+        ]);
+        all.extend(["-c:v", "libx264", "-c:a", "aac"]);
+        all.extend(after);
+        ffmpeg(&all, &out);
+        assert_eq!(fault_of(&out, "mkv"), None, "{name}");
+        assert_eq!(fault_of(&out, "mp4"), None, "{name}");
+    }
     // 0.1 s of sound is within what an encoder may hide of its own.
     assert_eq!(fault_of(&sound_trimmed(dir, 0.1), "mkv"), None);
 }
@@ -498,7 +644,7 @@ fn a_file_that_cannot_be_looked_at_keeps_its_original() {
     std::os::unix::fs::symlink(real("ffmpeg"), bin.path().join("ffmpeg")).unwrap();
     let stub = bin.path().join("ffprobe");
     let body = format!(
-        "#!/bin/sh\ncase \"$*\" in *packet=stream_index,pts_time,flags*) exit 1 ;; esac\n\
+        "#!/bin/sh\ncase \"$*\" in *packet=stream_index,pts_time,duration_time,flags*) exit 1 ;; esac\n\
          exec \"{}\" \"$@\"\n",
         real("ffprobe").display()
     );
@@ -523,6 +669,48 @@ fn a_file_that_cannot_be_looked_at_keeps_its_original() {
     assert!(std::fs::read(&src).unwrap() == before, "{log}");
     assert!(log.contains("Could not be checked"), "{log}");
     assert!(log.contains("Done: 0, Failed: 1"), "{log}");
+}
+
+fn old_ffmpeg() -> bool {
+    let out = Command::new("ffmpeg").arg("-version").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).starts_with("ffmpeg version 4.")
+}
+
+/// Accepting the fault, or asking for a transcode, has to work as well where
+/// the hidden footage is not at the start.
+#[test]
+fn a_cut_from_the_middle_or_end_can_be_copied_or_transcoded() {
+    for (name, edits) in [
+        ("middle", &[(0.0, 4.0), (7.0, 5.0)][..]),
+        ("end", &[(0.0, 8.0)][..]),
+    ] {
+        for container in ["mkv", "mp4"] {
+            for choice in ["copy", "transcode", "keep"] {
+                let Some((home, dir)) = case() else { return };
+                let src = edited(dir.path(), "cut.mp4", edits);
+                let before = std::fs::read(&src).unwrap();
+                let source = shown(&src);
+                let log = convert(home.path(), &src, container, &["--unclean-copies", choice]);
+                let case = format!("{name} {container} {choice}\n{log}");
+                assert!(log.contains("trimmed footage returns"), "{case}");
+                if choice == "keep" {
+                    assert!(std::fs::read(&src).unwrap() == before, "{case}");
+                    continue;
+                }
+                // ffmpeg 4.4 states the uncut length for such a file, and it
+                // is kept as cut short, as before.
+                if old_ffmpeg() && log.contains("Original kept: the original ends at") {
+                    assert!(std::fs::read(&src).unwrap() == before, "{case}");
+                    continue;
+                }
+                assert!(log.contains("Done: 1, Failed: 0"), "{case}");
+                let new = src.with_extension(container);
+                if choice == "transcode" {
+                    assert_shows_the_same(&source, &new, &case);
+                }
+            }
+        }
+    }
 }
 
 /// With nothing to remove there is no choice to make.

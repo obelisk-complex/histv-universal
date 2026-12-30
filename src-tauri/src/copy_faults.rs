@@ -18,9 +18,11 @@ const SOUND_REENCODE_SECS: f64 = 0.03;
 pub enum CopyFault {
     /// H.264 or packed B-frames, from AVI or a program stream into MP4.
     OutOfOrder,
-    /// An edit list hides the start, and a copy into Matroska shows it.
+    /// An edit list hides footage, and the copy shows it.
     HiddenFootage {
         secs: f64,
+        /// Hidden pictures that would play at the time of others.
+        overlapping: u32,
         /// The sound tracks that hide some, by their number among them.
         sound: Vec<u32>,
     },
@@ -32,9 +34,16 @@ impl std::fmt::Display for CopyFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::OutOfOrder => write!(f, "Frames play out of order"),
-            Self::HiddenFootage { secs, .. } => {
+            Self::HiddenFootage {
+                secs, overlapping, ..
+            } => {
                 let places = if *secs < 0.995 { 2 } else { 1 };
-                write!(f, "{secs:.places$} s of trimmed footage returns")
+                write!(f, "{secs:.places$} s of trimmed footage returns")?;
+                match overlapping {
+                    0 => Ok(()),
+                    1 => write!(f, ", with 1 picture playing over another"),
+                    n => write!(f, ", with {n} pictures playing over others"),
+                }
             }
             Self::Unread(why) => write!(f, "Could not be checked: {why}"),
         }
@@ -101,63 +110,224 @@ pub async fn of(path: &Path, ext: &str) -> Result<Option<CopyFault>, String> {
         };
         return Ok(disordered.then_some(CopyFault::OutOfOrder));
     }
-    if ext != "mkv" || !format.contains("mov") {
+    if !matches!(ext, "mkv" | "mp4") || !format.contains("mov") {
         return Ok(None);
     }
+    // An MP4 copy hides a trimmed start again, and nothing else.
+    let start_returns = ext == "mkv";
     // Read only now: most files cannot have either fault.
+    let past_start = edits_may_hide(path);
     let how = [
         "-show_entries",
-        "packet=stream_index,pts_time,flags",
+        "packet=stream_index,pts_time,duration_time,flags",
         // As far as the first shown picture of a long hidden start.
         "-read_intervals",
         "%+#4000",
     ];
-    let packets = probe(path, &how).await?;
-    let packets = packets["packets"].as_array().cloned().unwrap_or_default();
-    let mut longest: f64 = 0.0;
+    if !past_start {
+        if !start_returns {
+            return Ok(None);
+        }
+        let opening = probe(path, &how).await?;
+        if returning(&streams, &opening, start_returns).is_none() {
+            return Ok(None);
+        }
+    }
+    let all = probe(path, &how[..2]).await?;
+    Ok(returning(&streams, &all, start_returns))
+}
+
+/// What a copy of the packets `found` lists would show of the hidden ones.
+fn returning(
+    streams: &[serde_json::Value],
+    found: &serde_json::Value,
+    start_returns: bool,
+) -> Option<CopyFault> {
+    let packets = found["packets"].as_array()?;
+    let (mut longest, mut overlapping): (f64, u32) = (0.0, 0);
     let mut sound = Vec::new();
     let mut sounds = 0;
-    for stream in &streams {
-        let audio = is(stream, "audio");
+    for stream in streams {
+        let audio = stream["codec_type"] == "audio";
+        let picture = stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] != 1;
         let number = sounds;
         sounds += u32::from(audio);
-        if !(audio || is(stream, "video")) {
+        if !(audio || picture) {
             continue;
         }
-        let secs = hidden_at_start(
-            packets
-                .iter()
-                .filter(|p| p["stream_index"] == stream["index"]),
-        );
-        let Some(secs) = secs else { continue };
-        if audio && secs > SOUND_REENCODE_SECS {
+        let own = packets
+            .iter()
+            .filter(|p| p["stream_index"] == stream["index"]);
+        let hidden = hidden(own, start_returns);
+        if audio && hidden.secs > SOUND_REENCODE_SECS {
             sound.push(number);
         }
         // Any hidden picture counts: no encoder hides one of its own.
-        if !audio || secs > SOUND_DELAY_SECS {
-            longest = longest.max(secs);
+        if picture && hidden.packets > 0 || hidden.run > SOUND_DELAY_SECS {
+            longest = longest.max(hidden.secs);
+        }
+        if picture {
+            overlapping += hidden.overlapping;
         }
     }
-    Ok((longest > 0.0).then_some(CopyFault::HiddenFootage {
+    (longest > 0.0).then_some(CopyFault::HiddenFootage {
         secs: longest,
+        overlapping,
         sound,
-    }))
+    })
 }
 
-/// How long the packets of one stream marked not to be shown run before its
-/// first shown one.
-fn hidden_at_start<'a>(packets: impl Iterator<Item = &'a serde_json::Value>) -> Option<f64> {
-    let (hidden, shown): (Vec<_>, Vec<_>) = packets
+/// The hidden packets of one stream that a copy shows.
+#[derive(Default)]
+struct Hidden {
+    packets: u32,
+    /// How long they play, together and in the longest unbroken run.
+    secs: f64,
+    run: f64,
+    /// Those timed within what is shown anyway.
+    overlapping: u32,
+}
+
+fn hidden<'a>(packets: impl Iterator<Item = &'a serde_json::Value>, start_returns: bool) -> Hidden {
+    let number = |v: &serde_json::Value| v.as_str().and_then(|v| v.parse::<f64>().ok());
+    let packets: Vec<(f64, f64, bool)> = packets
         .filter_map(|p| {
-            let at: f64 = p["pts_time"].as_str()?.parse().ok()?;
-            Some((at, p["flags"].as_str()?.contains('D')))
+            let hidden = p["flags"].as_str()?.contains('D');
+            let length = number(&p["duration_time"]).unwrap_or(0.0);
+            Some((number(&p["pts_time"])?, length, hidden))
         })
-        .partition(|p| p.1);
-    let first = hidden.iter().map(|p| p.0).reduce(f64::min)?;
-    // With none shown among those read, at least as far as they reach.
-    let until = shown.iter().map(|p| p.0).reduce(f64::min);
-    let until = until.or_else(|| hidden.iter().map(|p| p.0).reduce(f64::max))?;
-    (until > first).then_some(until - first)
+        .collect();
+    let shown = || packets.iter().filter(|p| !p.2).map(|p| p.0);
+    let first = shown().fold(f64::INFINITY, f64::min);
+    let last = shown().fold(f64::NEG_INFINITY, f64::max);
+    let mut found = Hidden::default();
+    let mut run = 0.0;
+    for &(at, length, hidden) in &packets {
+        if !hidden || !start_returns && at < first {
+            run = 0.0;
+            continue;
+        }
+        found.packets += 1;
+        found.secs += length;
+        run += length;
+        found.run = found.run.max(run);
+        if at > first - length / 2.0 && at < last + length / 2.0 {
+            found.overlapping += 1;
+        }
+    }
+    found
+}
+
+/// Whether an edit list of `path` could hide anything other than the start of
+/// a track. A file that cannot be followed counts as one that could.
+fn edits_may_hide(path: &Path) -> bool {
+    movie_header(path)
+        .ok()
+        .and_then(|moov| may_hide(&moov))
+        .unwrap_or(true)
+}
+
+/// The contents of the `moov` box of `path`.
+fn movie_header(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    loop {
+        let mut head = [0u8; 8];
+        file.read_exact(&mut head)?;
+        let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let mut taken = 8;
+        if size == 1 {
+            let mut long = [0u8; 8];
+            file.read_exact(&mut long)?;
+            size = u64::from_be_bytes(long);
+            taken = 16;
+        }
+        let body = size
+            .checked_sub(taken)
+            .ok_or_else(|| Error::other("a box without a size"))?;
+        if &head[4..] == b"moov" {
+            // Hours of sample tables fit well within this.
+            let mut moov = Vec::new();
+            file.take(body.min(1 << 28)).read_to_end(&mut moov)?;
+            return Ok(moov);
+        }
+        file.seek(SeekFrom::Current(body as i64))?;
+    }
+}
+
+/// The boxes of kind `kind` in `data`.
+fn boxes<'a>(data: &'a [u8], kind: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        let size = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?) as usize;
+        let one = rest.get(..size).filter(|_| size >= 8)?;
+        rest = &rest[size..];
+        Some(one)
+    })
+    .filter(move |b| &b[4..8] == kind)
+    .map(|b| &b[8..])
+}
+
+/// The number of `width` bytes at `at`.
+fn read(data: &[u8], at: usize, width: usize) -> Option<i64> {
+    let bytes = data.get(at..at + width)?;
+    let value = bytes.iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
+    // Sign extended: an empty edit starts at -1.
+    let spare = 64 - 8 * width as u32;
+    Some((value << spare) as i64 >> spare)
+}
+
+fn may_hide(moov: &[u8]) -> Option<bool> {
+    // In fragments, the header does not say how long the tracks are.
+    if boxes(moov, b"mvex").next().is_some() {
+        return Some(true);
+    }
+    let mvhd = boxes(moov, b"mvhd").next()?;
+    let movie = read(mvhd, if mvhd.first()? == &1 { 20 } else { 12 }, 4)? as f64;
+    let mut tracks = 0;
+    for trak in boxes(moov, b"trak") {
+        tracks += 1;
+        let mdia = boxes(trak, b"mdia").next()?;
+        let slack = match boxes(mdia, b"hdlr").next()?.get(8..12)? {
+            // Rounding to a millisecond.
+            b"vide" => 0.002,
+            b"soun" => SOUND_DELAY_SECS,
+            _ => continue,
+        };
+        let Some(elst) = boxes(trak, b"edts")
+            .next()
+            .and_then(|edts| boxes(edts, b"elst").next())
+        else {
+            continue;
+        };
+        let mdhd = boxes(mdia, b"mdhd").next()?;
+        let (scale, length, width) = match mdhd.first()? {
+            1 => (20, 24, 8),
+            _ => (12, 16, 4),
+        };
+        let scale = read(mdhd, scale, 4)? as f64;
+        let length = read(mdhd, length, width)? as f64 / scale;
+        let width = if elst.first()? == &1 { 8 } else { 4 };
+        let mut edits = Vec::new();
+        for n in 0..read(elst, 4, 4)? as usize {
+            let at = 8 + n * (2 * width + 4);
+            let edit = (read(elst, at, width)?, read(elst, at + width, width)?);
+            if edit.1 >= 0 {
+                edits.push(edit);
+            }
+        }
+        match edits[..] {
+            [] => {}
+            [(plays, from)] => {
+                let end = from as f64 / scale + plays as f64 / movie;
+                if plays > 0 && end + slack < length {
+                    return Some(true);
+                }
+            }
+            _ => return Some(true),
+        }
+    }
+    Some(tracks == 0)
 }
 
 /// For H.264 whose header does not say that pictures are reordered.

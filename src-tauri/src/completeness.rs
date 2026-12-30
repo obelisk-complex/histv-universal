@@ -429,6 +429,8 @@ struct Stream {
     /// sample, at zero if it is timed before that.
     cue: Option<f64>,
     end: f64,
+    /// The end of the last packet a player shows.
+    end_shown: f64,
     /// The timed packets, in the file's order.
     timed: Vec<Packet>,
 }
@@ -501,6 +503,7 @@ impl Scan {
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
                 if !hidden {
                     stream.first_shown = Some(stream.first_shown.map_or(at, |f| f.min(at)));
+                    stream.end_shown = stream.end_shown.max(end);
                 }
                 stream.end = stream.end.max(end);
                 if index("size").is_some_and(|size| size > 2) {
@@ -1277,15 +1280,17 @@ fn compare(
     holds(output, "audio", source.sound().count())?;
     holds(output, "subtitle", source.kind("subtitle").count())?;
     let video = source.kind("video").zip(output.kind("video"));
+    let video = video.map(|(a, b)| ("video", a, b, encoded_video));
     let sound = source.sound().zip(output.sound());
-    let sound = sound.map(|((_, a), (_, b))| ("audio", a, b));
+    let sound = sound.map(|((n, a), (_, b))| ("audio", a, b, encoded_audio.contains(&n)));
     let taken = |s: &Stream, encoded| if encoded { s.first_shown } else { s.first };
     let pictures = source.kind("video").map(|s| taken(s, encoded_video));
     let sounds = source.kind("audio").enumerate();
     let sounds = sounds.map(|(n, s)| taken(s, encoded_audio.contains(&n)));
     let start = source.start_of_film(pictures.chain(sounds));
-    for (kind, a, b) in video.map(|(a, b)| ("video", a, b)).chain(sound) {
-        let wanted = a.first.map_or(0.0, |_| a.end - start);
+    for (kind, a, b, encoded) in video.chain(sound) {
+        let end = if encoded { a.end_shown } else { a.end };
+        let wanted = a.first.map_or(0.0, |_| end - start);
         reaches(&format!("output {kind}"), output.length(b), wanted)?;
     }
     Ok(())

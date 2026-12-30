@@ -111,7 +111,7 @@ Two kinds of stream copy come out wrong in a way the CLI can tell before it star
 | Fault | Files |
 |---|---|
 | Frames play out of order | MP4 output from H.264 with B-frames in AVI, VOB or MPG, or from an AVI with packed B-frames |
-| Trimmed footage returns | MKV output from an MP4 or MOV cut by a trimming tool: what was cut from the start shows again. Any hidden picture counts; sound alone counts above 0.15 s |
+| Trimmed footage returns | MKV output from a trimmed or edited MP4 or MOV: what was cut shows again. MP4 output where the cut is in the middle or at the end. The report states how much returns, and how many pictures play over others. Any hidden picture counts; sound alone counts above 0.15 s |
 
 `--unclean-copies`, or `uncleanCopies` in a job file, chooses what happens to them:
 
