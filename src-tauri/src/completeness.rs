@@ -20,7 +20,7 @@
 //! ordinarily drops, such as tags or colour detail, is not looked for.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -573,9 +573,9 @@ pub(crate) async fn decoded_size(path: &Path) -> Option<(u32, u32)> {
     String::from_utf8_lossy(&out.stdout).lines().find_map(size)
 }
 
-/// A decoded picture: width, height, pixel aspect and, for an interlaced one,
-/// its field order.
-type Picture = (u32, u32, (u32, u32), crate::fidelity::Fields);
+/// A decoded picture: width, height, pixel aspect, for an interlaced one its
+/// field order, and the transfer it states, empty for none.
+type Picture = (u32, u32, (u32, u32), crate::fidelity::Fields, String);
 
 /// A frame on a line of ffprobe's `-of compact` output. An aspect that is not
 /// given is square.
@@ -593,7 +593,9 @@ fn picture(line: &str) -> Option<Picture> {
             "bff"
         }
     });
-    Some((width, height, aspect.unwrap_or((1, 1)), order))
+    let transfer = field(line, "color_transfer").filter(|t| *t != "unknown");
+    let transfer = transfer.unwrap_or_default().to_string();
+    Some((width, height, aspect.unwrap_or((1, 1)), order, transfer))
 }
 
 /// Each field order among the interlaced pictures of `pictures`.
@@ -645,7 +647,7 @@ async fn pictures(
         .args([
             "-show_entries",
             "frame=width,height,sample_aspect_ratio,best_effort_timestamp_time,\
-             interlaced_frame,top_field_first",
+             interlaced_frame,top_field_first,color_transfer",
         ])
         .args(["-of", "compact"])
         // ffprobe 4.4 crashes reading the frames of a track that starts after
@@ -693,6 +695,11 @@ fn covers(of: &[f64], in_: &[f64]) -> bool {
     of.iter().all(|&a| in_.iter().any(|&b| same_shape(a, b)))
 }
 
+/// Each transfer among `pictures`.
+fn transfers(pictures: &[Picture]) -> BTreeSet<&str> {
+    pictures.iter().map(|p| p.4.as_str()).collect()
+}
+
 /// Each shape the bitstream of the picture states at a keyframe. ffprobe gives
 /// an MP4's or MKV's own pixel aspect for every frame, so the track is read as
 /// a transport stream, which has none. HEVC does not show a change this way:
@@ -731,7 +738,7 @@ async fn coded_shapes(
     let mut found = Vec::new();
     run_fed(cmd, stream, check.low_priority, control, |line| {
         meter.frame(line);
-        if let Some((w, h, aspect, _)) = picture(line) {
+        if let Some((w, h, aspect, ..)) = picture(line) {
             let one = shape(w, h, aspect);
             if !found.iter().any(|&s| same_shape(s, one)) {
                 found.push(one);
@@ -745,9 +752,9 @@ async fn coded_shapes(
     Ok(found)
 }
 
-/// `Err` when the source's picture changes shape partway and the output's does
-/// not: ffmpeg fits the later pictures to the first and exits 0. A new size in
-/// the same shape on screen is only resized.
+/// `Err` when the source's picture changes shape or colour transfer partway and
+/// the output's does not: ffmpeg fits the later pictures to the first and exits
+/// 0. A new size in the same shape on screen is only resized.
 async fn same_picture_changes(
     check: &Check<'_>,
     source: &Scan,
@@ -759,7 +766,8 @@ async fn same_picture_changes(
     let meter = Meter::new(check, sink, "Checking the original's picture");
     let had = pictures(check, check.source, control, meter).await?;
     let (had_shapes, had_orders) = (shapes(&had), orders(&had));
-    if had_shapes.len() > 1 || !had_orders.is_empty() {
+    let had_transfers = transfers(&had);
+    if had_shapes.len() > 1 || !had_orders.is_empty() || had_transfers.len() > 1 {
         let meter = Meter::new(check, sink, "Checking the new file's picture");
         let has = pictures(check, check.output, control, meter).await?;
         let has_orders = orders(&has);
@@ -771,6 +779,11 @@ async fn same_picture_changes(
         };
         if !check.may_lose_fields && lacks {
             return Err("the output loses the interlacing or its field order".into());
+        }
+        if had_transfers.len() > 1 && transfers(&has) != had_transfers {
+            return Err(
+                "the original changes colour transfer partway and the output does not".into(),
+            );
         }
         let has_shapes = shapes(&has);
         let alike = |has: &[f64]| covers(&had_shapes, has) && covers(has, &had_shapes);

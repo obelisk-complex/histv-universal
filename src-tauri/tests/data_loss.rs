@@ -654,3 +654,57 @@ fn a_header_that_disagrees_with_the_picture_does_not_keep_a_good_conversion() {
         }
     }
 }
+
+/// A recording that goes from one colour label to another partway.
+fn label_change(dir: &Path, first: [&str; 3], second: [&str; 3]) -> PathBuf {
+    let mut joined = Vec::new();
+    for (start, label) in [("0", first), ("2", second)] {
+        let part = dir.join("part.ts");
+        let more = ["-output_ts_offset", start];
+        coloured(&part, label[0], label[1], label[2], &more);
+        joined.extend(std::fs::read(&part).unwrap());
+        std::fs::remove_file(&part).unwrap();
+    }
+    let film = dir.join("film.ts");
+    std::fs::write(&film, joined).unwrap();
+    film
+}
+
+/// Each transfer the frames of `path` state.
+fn frame_transfers(path: &Path) -> std::collections::BTreeSet<String> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            "frame=color_transfer",
+            "-of",
+            "default=nk=1:nw=1",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    let found = String::from_utf8_lossy(&out.stdout).into_owned();
+    let known = |l: &&str| l.starts_with("smpte") || l.starts_with("bt");
+    found.lines().filter(known).map(String::from).collect()
+}
+
+#[test]
+fn a_picture_that_changes_label_partway_is_not_converted_under_one() {
+    let pq = ["bt2020", "smpte2084", "bt2020nc"];
+    let bt709 = ["bt709", "bt709", "bt709"];
+    for (first, second) in [(pq, bt709), (bt709, pq)] {
+        let Some((home, dir)) = case() else { return };
+        let src = label_change(dir.path(), first, second);
+        assert_eq!(frame_transfers(&src).len(), 2);
+        let before = std::fs::read(&src).unwrap();
+        let out = replace(home.path(), &src, ENCODE);
+        assert_eq!(std::fs::read(&src).unwrap(), before, "{out}");
+
+        // A copy keeps both labels.
+        std::fs::remove_file(dir.path().join("film.unverified.mkv")).unwrap();
+        let out = replace(home.path(), &src, COPY);
+        let new = dir.path().join("film.mkv");
+        assert!(!src.exists(), "{out}");
+        assert_eq!(frame_transfers(&new).len(), 2, "{out}");
+    }
+}
