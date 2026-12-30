@@ -617,7 +617,7 @@ fn healthy_text_subtitles_still_replace_the_original_with_mp4() {
 }
 
 #[test]
-fn a_subtitle_line_cut_short_by_the_next_keeps_the_original() {
+fn an_output_with_a_subtitle_line_cut_short_is_refused() {
     if !setup() {
         return;
     }
@@ -626,7 +626,33 @@ fn a_subtitle_line_cut_short_by_the_next_keeps_the_original() {
     let subs = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
                 2\n00:00:02,000 --> 00:00:03,000\nmeanwhile\n";
     make_subbed(&src, "o.srt", subs.as_bytes());
-    assert_survives_mp4(&src);
+    // As ffmpeg writes it, without the merge.
+    let out = dir.path().join("o.mp4");
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&src)
+        .args(["-map", "0", "-c", "copy", "-c:s", "mov_text"])
+        .arg(&out)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let sink = Sink::default();
+    let control = Control(&sink);
+    let check = histv_lib::completeness::Check {
+        source: &src,
+        output: &out,
+        threads: 0,
+        low_priority: false,
+        webp: None,
+        tonemapped: false,
+        may_lose_fields: false,
+        encoded_audio: &[],
+        duration_secs: 6.0,
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let why = rt.block_on(histv_lib::completeness::verify(&check, &control, &sink));
+    let why = why.unwrap_err();
+    assert!(why.contains("cuts short the subtitle line"), "{why}");
 }
 
 fn tracks(path: &Path) -> String {
@@ -1063,22 +1089,25 @@ fn styled_subtitles_do_not_keep_the_original() {
 }
 
 #[test]
-fn compatibility_mode_merges_overlapping_lines_and_replaces_the_original() {
+fn overlapping_lines_are_merged_in_mp4_and_the_original_is_replaced() {
     if !setup() {
         return;
     }
     let srt = "1\n00:00:01,000 --> 00:00:05,000\nstays up\n\n\
                2\n00:00:02,000 --> 00:00:03,000\n<i>meanwhile</i>\n";
-    for (name, subs, threshold) in [
-        ("o.srt", srt, ENCODE),
-        ("o.ass", ASS, ENCODE),
-        ("o.srt", srt, COPY),
+    for (name, subs, threshold, compat) in [
+        ("o.srt", srt, ENCODE, true),
+        ("o.ass", ASS, ENCODE, true),
+        ("o.srt", srt, COPY, true),
+        ("o.srt", srt, ENCODE, false),
+        ("o.ass", ASS, ENCODE, false),
+        ("o.srt", srt, COPY, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("o.mkv");
         make_subbed(&src, name, subs.as_bytes());
-        let mut s = settings("replace", dir.path(), threshold);
-        s.compatibility_mode = true;
+        let mut s = mp4_settings("replace", dir.path(), threshold);
+        s.compatibility_mode = compat;
         let (item, log) = run(&src, &s, false);
         assert_eq!(item.status, QueueItemStatus::Done, "{name}\n{log}");
         // The MP4 starts at its audio's priming samples, 23ms before the picture.

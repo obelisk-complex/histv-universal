@@ -2121,8 +2121,8 @@ async fn handle_post_encode(
         }
 
         // MP4 cuts a subtitle line short when the next starts over it.
-        // Compatibility mode rewrites such lines; the check below confirms it.
-        if settings.compatibility_mode && !is_image_source {
+        // Such lines are rewritten as one; the check below confirms it.
+        if ext == "mp4" && !is_image_source {
             if let Err(e) = crate::subtitles::merge_overlaps(
                 std::path::Path::new(item_full_path),
                 temp_output_file,

@@ -1,5 +1,5 @@
 //! Text subtitles as lines on screen: whether an output shows all of them, and
-//! for Compatibility mode, rewriting lines that overlap, which MP4 cannot hold.
+//! for MP4 output, rewriting lines that overlap, which it cannot hold.
 
 use std::ffi::OsString;
 use std::path::Path;

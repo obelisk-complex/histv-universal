@@ -71,7 +71,7 @@ The target codec is resolved per-file from the source:
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
 | With `--compat` | H.264 (all sources) |
 
-`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video, and standard range from HDR. None of this keeps the original. With `--container mp4` alone, lines that overlap are not merged, so a file whose lines would be cut short keeps its original.
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video, and standard range from HDR. None of this keeps the original. Lines that overlap are merged in every MP4 output, with or without `--compat`.
 
 Then the encoding decision:
 
