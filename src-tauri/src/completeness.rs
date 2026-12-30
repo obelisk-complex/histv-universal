@@ -7,12 +7,13 @@
 //!
 //! - the whole source decodes without an error, copied streams included;
 //! - its packets reach the length its container declares;
-//! - the output has as many video, audio and subtitle tracks;
+//! - the output has as many video, audio and subtitle tracks, sound tracks
+//!   with no packets aside;
 //! - each forced subtitle track is forced in the output (`subtitles::keep_forced`);
 //! - each video and audio track of the output is as long as the source's;
 //! - each text subtitle line is shown;
-//! - the output is labelled with the right HDR curve;
-//! - the picture keeps its size, shape and field order;
+//! - the output states the source's HDR curve, gamut and matrix;
+//! - the picture keeps its size, shape, field order and changes of transfer;
 //! - copied AAC keeps its sample rates;
 //! - the output decodes.
 //!
@@ -189,11 +190,14 @@ pub async fn verify(
     source.reaches_declared_length()?;
     let meter = Meter::new(check, sink, "Reading the new file");
     let output = scan(check.output, control, meter).await?;
+    // Ahead of the decode, which fails on a track ffmpeg cannot read and would
+    // not say which was lost.
+    holds(&output, "audio", source.sound().count())?;
     decode(check, &source, &output, control, sink).await?;
     compare(&source, &output)?;
     let all = crate::late_tracks::all_tracks(check.source, control).await;
     if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
-        every_track(all, &output)?;
+        every_track(all, &source, &output)?;
     }
     let unread = |e: String| format!("the check could not run: {e}");
     let had = crate::probe::label(check.source).await.map_err(unread)?;
@@ -228,21 +232,15 @@ pub async fn verify(
 /// sound did, or the picture of a silent film. A copy shows the packets an MP4
 /// marks as hidden, and an encode drops them.
 fn film_shift(source: &Scan, output: &Scan, encoded_video: bool, encoded_audio: &[usize]) -> f64 {
-    let moved = |kind, encoded: &dyn Fn(usize) -> bool| {
-        let pairs = source.kind(kind).zip(output.kind(kind)).enumerate();
-        pairs
-            .filter_map(|(n, (had, has))| {
-                let from = if encoded(n) {
-                    had.first_shown
-                } else {
-                    had.first
-                };
-                Some((has.first? - output.start_time) - (from? - source.start_time))
-            })
-            .next()
+    let moved = |had: &Stream, has: &Stream, encoded: bool| {
+        let from = if encoded { had.first_shown } else { had.first };
+        Some((has.first? - output.start_time) - (from? - source.start_time))
     };
-    moved("audio", &|n| encoded_audio.contains(&n))
-        .or_else(|| moved("video", &|_| encoded_video))
+    let mut sound = source.sound().zip(output.sound());
+    let mut picture = source.kind("video").zip(output.kind("video"));
+    sound
+        .find_map(|((n, had), (_, has))| moved(had, has, encoded_audio.contains(&n)))
+        .or_else(|| picture.find_map(|(had, has)| moved(had, has, encoded_video)))
         .unwrap_or(0.0)
 }
 
@@ -387,6 +385,8 @@ struct Stream {
     /// Where the header says the track starts.
     start_time: Option<f64>,
     first: Option<f64>,
+    /// Whether any packet was read, timed or not.
+    packets: bool,
     /// The first packet a player shows: MP4 marks those it does not with `D`.
     first_shown: Option<f64>,
     /// The first packet that holds more than MP4's two-byte empty subtitle
@@ -424,6 +424,9 @@ impl Scan {
         let index = |key: &str| field(key).and_then(|v| v.parse::<u64>().ok());
         match section {
             "packet" => {
+                if let Some(i) = index("stream_index") {
+                    self.stream(i).packets = true;
+                }
                 let Some(at) = field("pts_time")
                     .and_then(seconds)
                     .or_else(|| field("dts_time").and_then(seconds))
@@ -497,6 +500,18 @@ impl Scan {
         ["video", "audio", "subtitle"]
             .into_iter()
             .flat_map(|k| self.kind(k))
+    }
+
+    /// The sound tracks that hold anything, each with its number among all of
+    /// them. A transport stream can announce one and never fill it.
+    fn sound(&self) -> impl Iterator<Item = (usize, &Stream)> {
+        self.kind("audio").enumerate().filter(|(_, s)| s.packets)
+    }
+
+    /// Each sound track with no packets, by its number among them.
+    fn empty_sound(&self) -> impl Iterator<Item = usize> + '_ {
+        let tracks = self.kind("audio").enumerate();
+        tracks.filter(|(_, s)| !s.packets).map(|(n, _)| n)
     }
 
     /// The subtitle tracks in the order ffmpeg numbers them.
@@ -917,8 +932,9 @@ async fn same_sample_rates(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
-    let tracks = source.kind("audio").zip(output.kind("audio"));
-    for (n, (a, b)) in tracks.enumerate() {
+    // A track left out shifts the numbers of those after it in the output.
+    let tracks = source.sound().zip(output.sound());
+    for ((n, a), (m, b)) in tracks {
         let copied = !check.encoded_audio.contains(&n);
         if !(copied && a.codec.starts_with("aac") && a.codec == b.codec) {
             continue;
@@ -930,7 +946,7 @@ async fn same_sample_rates(
             continue;
         }
         let meter = Meter::new(check, sink, "Checking the new file's sample rate");
-        let has = sample_rates(check, check.output, n, control, meter).await?;
+        let has = sample_rates(check, check.output, m, control, meter).await?;
         if had.iter().any(|r| !has.contains(r)) {
             return Err("the original changes sample rate partway and the output does not".into());
         }
@@ -1059,34 +1075,48 @@ pub(crate) async fn wrong_picture_size(
         .filter(|why| why.starts_with("the output's picture"))
 }
 
-/// `Err` when the output has fewer tracks than the whole of the source.
-fn every_track(all: crate::late_tracks::Counts, output: &Scan) -> Result<(), String> {
-    for (kind, had) in ["video", "audio", "subtitle"].into_iter().zip(all) {
-        let has = output.kind(kind).count();
-        if has < had {
-            return Err(format!("the output has {has} of {had} {kind} tracks"));
-        }
+/// `Err` when the output has fewer tracks than the whole of the source, sound
+/// tracks with no packets aside.
+fn every_track(
+    all: crate::late_tracks::Counts,
+    source: &Scan,
+    output: &Scan,
+) -> Result<(), String> {
+    let [video, audio, subtitle] = all;
+    let audio = audio.saturating_sub(source.empty_sound().count());
+    for (kind, had) in [("video", video), ("audio", audio), ("subtitle", subtitle)] {
+        holds(output, kind, had)?;
+    }
+    Ok(())
+}
+
+/// `Err` when the output has fewer than `had` tracks of `kind`. A sound track
+/// has to hold something to count.
+fn holds(output: &Scan, kind: &str, had: usize) -> Result<(), String> {
+    let has = match kind {
+        "audio" => output.sound().count(),
+        _ => output.kind(kind).count(),
+    };
+    if has < had {
+        return Err(format!("the output has {has} of {had} {kind} tracks"));
     }
     Ok(())
 }
 
 /// `Err` when a track is missing or short.
 fn compare(source: &Scan, output: &Scan) -> Result<(), String> {
-    for kind in ["video", "audio", "subtitle"] {
-        let had = source.kind(kind).count();
-        let has = output.kind(kind).count();
-        if has < had {
-            return Err(format!("the output has {has} of {had} {kind} tracks"));
-        }
-    }
-    for kind in ["video", "audio"] {
-        for (a, b) in source.kind(kind).zip(output.kind(kind)) {
-            reaches(
-                &format!("output {kind}"),
-                output.length(b),
-                source.length(a),
-            )?;
-        }
+    holds(output, "video", source.kind("video").count())?;
+    holds(output, "audio", source.sound().count())?;
+    holds(output, "subtitle", source.kind("subtitle").count())?;
+    let video = source.kind("video").zip(output.kind("video"));
+    let sound = source.sound().zip(output.sound());
+    let sound = sound.map(|((_, a), (_, b))| ("audio", a, b));
+    for (kind, a, b) in video.map(|(a, b)| ("video", a, b)).chain(sound) {
+        reaches(
+            &format!("output {kind}"),
+            output.length(b),
+            source.length(a),
+        )?;
     }
     Ok(())
 }
@@ -1164,6 +1194,10 @@ async fn decode(
     cmd.arg("-i").arg(check.source).args([
         "-map", "0:V?", "-map", "0:a?", "-map", "0:s?", "-c:s", "copy",
     ]);
+    // ffmpeg fails on a sound track with no packets.
+    for n in source.empty_sound() {
+        cmd.args(["-map".to_string(), format!("-0:a:{n}")]);
+    }
     // Text that was converted for the output is decoded here too: a line
     // ffmpeg cannot read is left out of the output without failing it.
     for (n, _) in converted_text_subtitles(source, output) {
@@ -1315,11 +1349,12 @@ mod tests {
     fn a_track_left_out_of_the_output_keeps_the_original() {
         let output = scan(&[
             "stream|index=0|codec_type=video",
+            "packet|stream_index=1|pts_time=0",
             "stream|index=1|codec_type=audio",
         ]);
-        assert!(every_track([1, 1, 0], &output).is_ok());
+        assert!(every_track([1, 1, 0], &output, &output).is_ok());
         assert_eq!(
-            every_track([1, 2, 0], &output),
+            every_track([1, 2, 0], &output, &output),
             Err("the output has 1 of 2 audio tracks".into())
         );
     }
@@ -1333,6 +1368,34 @@ mod tests {
         assert!(within_unpaused(limit, &control, work()).await.is_none());
         control.paused.store(true, SeqCst);
         assert!(within_unpaused(limit, &control, work()).await.is_some());
+    }
+
+    #[test]
+    fn a_sound_track_with_no_packets_is_not_missed_and_one_with_any_is() {
+        let film = |second: &[&str]| {
+            let mut lines = vec![
+                "packet|stream_index=0|pts_time=0|duration_time=1",
+                "packet|stream_index=1|pts_time=0|duration_time=1",
+                "stream|index=0|codec_type=video",
+                "stream|index=1|codec_type=audio",
+                "stream|index=2|codec_type=audio",
+            ];
+            lines.extend(second);
+            scan(&lines)
+        };
+        let output = scan(&[
+            "packet|stream_index=0|pts_time=0|duration_time=1",
+            "packet|stream_index=1|pts_time=0|duration_time=1",
+            "stream|index=0|codec_type=video",
+            "stream|index=1|codec_type=audio",
+        ]);
+        let empty = film(&[]);
+        assert_eq!(compare(&empty, &output), Ok(()));
+        assert!(every_track([1, 2, 0], &empty, &output).is_ok());
+        // A packet without a time is still data.
+        let untimed = film(&["packet|stream_index=2|pts_time=N/A|size=9"]);
+        assert!(compare(&untimed, &output).is_err());
+        assert!(every_track([1, 2, 0], &untimed, &output).is_err());
     }
 
     #[test]

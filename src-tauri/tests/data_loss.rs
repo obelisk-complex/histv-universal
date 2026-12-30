@@ -708,3 +708,119 @@ fn a_picture_that_changes_label_partway_is_not_converted_under_one() {
         assert_eq!(frame_transfers(&new).len(), 2, "{out}");
     }
 }
+
+/// Seconds of a film with `tracks` sound tracks, starting at `start`.
+fn part(dir: &Path, start: &str, seconds: &str, tracks: usize) -> Vec<u8> {
+    let video = format!("testsrc=size=320x240:rate=25:duration={seconds}");
+    let picture = ["-c:v", "mpeg2video", "-b:v", "6M"];
+    part_of(dir, &video, &picture, start, seconds, tracks)
+}
+
+fn part_of(
+    dir: &Path,
+    video: &str,
+    picture: &[&str],
+    start: &str,
+    seconds: &str,
+    tracks: usize,
+) -> Vec<u8> {
+    let part = dir.join("part.ts");
+    let sound = format!("sine=duration={seconds}");
+    let mut args = vec!["-f", "lavfi", "-i", video, "-f", "lavfi", "-i", &sound];
+    args.extend(["-map", "0:v", "-map", "1:a"]);
+    if tracks == 2 {
+        args.extend(["-map", "1:a"]);
+    }
+    args.extend(picture);
+    args.extend(["-c:a", "mp2", "-output_ts_offset", start, "-f", "mpegts"]);
+    ffmpeg(&args, &part);
+    let bytes = std::fs::read(&part).unwrap();
+    std::fs::remove_file(&part).unwrap();
+    bytes
+}
+
+/// The second sound track of an FFmpeg transport stream.
+const SECOND_SOUND: u16 = 0x102;
+
+fn pid(packet: &[u8]) -> u16 {
+    u16::from(packet[1] & 0x1f) << 8 | u16::from(packet[2])
+}
+
+/// The programme table still announces the second sound track, with no data.
+fn announced_only(stream: Vec<u8>) -> Vec<u8> {
+    let packets = stream.chunks(188).filter(|p| pid(p) != SECOND_SOUND);
+    packets.flatten().copied().collect()
+}
+
+/// The second sound track's data cannot be read.
+fn unreadable(mut stream: Vec<u8>) -> Vec<u8> {
+    for packet in stream.chunks_mut(188) {
+        if pid(packet) != SECOND_SOUND {
+            continue;
+        }
+        let mut at = 4;
+        if packet[3] & 0x20 != 0 {
+            at += 1 + usize::from(packet[4]);
+        }
+        // Past the header of the elementary packet, where one starts.
+        if packet[1] & 0x40 != 0 {
+            at += 9 + usize::from(packet[at + 8]);
+        }
+        packet[at..].fill(0);
+    }
+    stream
+}
+
+#[test]
+fn a_late_track_that_runs_to_the_end_is_carried_over() {
+    let Some((home, dir)) = case() else { return };
+    // 150 MB of noise before the second track starts, more than an encode
+    // reads to find tracks.
+    let noise = "color=gray:size=1280x720:rate=25:duration=3,noise=alls=100:allf=t";
+    let fine = ["-c:v", "mpeg2video", "-q:v", "1", "-qmin", "1"];
+    let mut film = part_of(dir.path(), noise, &fine, "0", "3", 1);
+    assert!(film.len() > 110_000_000, "{}", film.len());
+    let plain = "testsrc=size=1280x720:rate=25:duration=3";
+    let rate = ["-c:v", "mpeg2video", "-b:v", "6M"];
+    film.extend(part_of(dir.path(), plain, &rate, "3", "3", 2));
+    let src = dir.path().join("film.ts");
+    std::fs::write(&src, film).unwrap();
+    assert_eq!(audio_tracks(&src), 2);
+    let out = replace(home.path(), &src, COPY);
+    assert!(!src.exists(), "{out}");
+    assert_eq!(audio_tracks(&src.with_extension("mkv")), 2, "{out}");
+}
+
+#[test]
+fn a_track_announced_with_no_data_does_not_stop_a_conversion() {
+    for empty in 0..3 {
+        for flags in [ENCODE, COPY] {
+            let Some((home, dir)) = case() else { return };
+            let mut film = Vec::new();
+            for (n, start) in ["0", "8", "16"].into_iter().enumerate() {
+                let tracks = if n == empty { 2 } else { 1 };
+                let bytes = part(dir.path(), start, "8", tracks);
+                film.extend(announced_only(bytes));
+            }
+            let src = dir.path().join("film.ts");
+            std::fs::write(&src, film).unwrap();
+            let out = replace(home.path(), &src, flags);
+            let what = format!("part {empty} {flags:?}: {out}");
+            assert!(!src.exists(), "{what}");
+            assert_eq!(audio_tracks(&src.with_extension("mkv")), 1, "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_track_whose_data_cannot_be_read_keeps_the_original() {
+    for flags in [ENCODE, COPY] {
+        let Some((home, dir)) = case() else { return };
+        let film = unreadable(part(dir.path(), "0", "8", 2));
+        let src = dir.path().join("film.ts");
+        std::fs::write(&src, &film).unwrap();
+        let out = replace(home.path(), &src, flags);
+        assert_eq!(std::fs::read(&src).unwrap(), film, "{out}");
+        assert!(out.contains("1 of 2 audio tracks"), "{flags:?}: {out}");
+    }
+}

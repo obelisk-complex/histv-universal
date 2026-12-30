@@ -618,7 +618,16 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                     .unwrap_or(30.0);
             } else if codec_type == "audio" {
                 // Audio stream - extract in the same pass (#9)
-                let codec = s["codec_name"].as_str().unwrap_or("unknown").to_string();
+                let mut codec = s["codec_name"].as_str().unwrap_or("unknown").to_string();
+                // A track these announce and never fill: nothing to convert,
+                // and ffmpeg fails on it.
+                let announced = matches!(
+                    format["format_name"].as_str(),
+                    Some("mpegts" | "mpeg" | "flv")
+                );
+                if announced && is_silent_announcement(s) {
+                    codec = "unknown".into();
+                }
                 let br_kbps: u32 = s["bit_rate"]
                     .as_str()
                     .and_then(|v| v.parse::<u64>().ok())
@@ -801,6 +810,13 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         subtitle_stream_count,
         orientation,
     })
+}
+
+/// Whether ffprobe's JSON for a sound track gives neither channels nor a
+/// sample rate.
+fn is_silent_announcement(stream: &serde_json::Value) -> bool {
+    let rate = stream["sample_rate"].as_str().unwrap_or("0");
+    stream["channels"].as_u64().unwrap_or(0) == 0 && rate == "0"
 }
 
 /// Whether any frame in ffprobe `-show_frames -of json`
