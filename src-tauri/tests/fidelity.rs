@@ -842,56 +842,20 @@ fn interlacing_that_begins_late_is_kept() {
     }
 }
 
-/// FFV1 parts of 40 frames each, interlaced "tff" or "bff" or progressive
-/// ("prog"). Every field is one flat shade, rising with time, and its colour
-/// alternates with it. `hdr` labels the picture HLG.
-fn timed_fields(c: &Case, pix_fmt: &str, parts: &[&str], hdr: bool) -> PathBuf {
+/// Lossless FFV1 pictures, 40 frames to a part, each part interlaced "tff" or
+/// "bff" or progressive ("prog"). Every field is one flat shade, rising with
+/// time, and its colour alternates with it. The HLG one is labelled HDR. They
+/// are stored because ffmpeg 4.4's FFV1 records no field order.
+fn timed_fields(c: &Case, fixture: &[u8]) -> PathBuf {
     let src = c.path("film.mkv");
-    let list = c.path("parts.txt");
-    let scale = if pix_fmt.ends_with("10le") { 4 } else { 1 };
-    // Strong colour clips when tonemapped, which would hide small differences.
-    let (odd, even) = if hdr { (140, 116) } else { (240, 90) };
-    let mut listed = String::new();
-    for (n, order) in parts.iter().enumerate() {
-        let part = c.path(&format!("part{n}.mkv"));
-        listed.push_str(&format!("file 'part{n}.mkv'\n"));
-        let start = n * 80;
-        let shades = |luma: &str, t: &str| {
-            format!(
-                "format={pix_fmt},geq=lum='(16+{start}+{luma})*{scale}'\
-                 :cb='if(mod({t},2),{odd},{even})*{scale}':cr='if(mod({t},2),{even},{odd})*{scale}'"
-            )
-        };
-        let filter = match *order {
-            "prog" => format!(
-                "nullsrc=s=320x240:r=25:d=1.6,{},setfield=prog",
-                shades("2*N", "0")
-            ),
-            order => {
-                let first = if order == "tff" { "top" } else { "bottom" };
-                format!(
-                    "nullsrc=s=320x240:r=50:d=1.6,{},tinterlace=mode=interleave_{first}:flags=0,\
-                     setfield={order}",
-                    shades("N", "N")
-                )
-            }
-        };
-        let filter = if hdr {
-            format!(
-                "{filter},setparams=color_primaries=bt2020:color_trc=arib-std-b67\
-                 :colorspace=bt2020nc"
-            )
-        } else {
-            filter
-        };
-        ffmpeg(
-            &["-f", "lavfi", "-i", &filter, "-c:v", "ffv1", "-level", "3"],
-            &part,
-        );
-    }
-    std::fs::write(&list, listed).unwrap();
-    ffmpeg(&["-f", "concat", "-i", text(&list), "-c", "copy"], &src);
+    std::fs::write(&src, fixture).unwrap();
     src
+}
+
+macro_rules! fields {
+    ($name:literal) => {
+        &include_bytes!(concat!("fixtures/fields_", $name, ".mkv"))[..]
+    };
 }
 
 /// The brightness and the two colour means of each field, in the order the
@@ -930,32 +894,33 @@ fn a_field_order_that_changes_is_written_as_one_order() {
         "hevc",
         "--container",
         "mkv",
+        // Under every fixture's bitrate, so that none is copied.
         "-b",
-        "0.15",
+        "0.03",
     ];
-    for (pix_fmt, parts) in [
-        ("yuv420p", &["tff", "bff"][..]),
-        ("yuv420p", &["bff", "prog", "tff"]),
-        ("yuv422p", &["tff", "prog", "bff"]),
-        ("yuv420p10le", &["tff", "prog", "bff"]),
-        ("yuv444p", &["bff", "tff"]),
+    for (pix_fmt, parts, fixture) in [
+        ("yuv420p", 2, fields!("420_tff_bff")),
+        ("yuv420p", 3, fields!("420_bff_prog_tff")),
+        ("yuv422p", 3, fields!("422_tff_prog_bff")),
+        ("yuv420p10le", 3, fields!("420p10_tff_prog_bff")),
+        ("yuv444p", 2, fields!("444_bff_tff")),
     ] {
         let Some(c) = case() else { return };
-        let src = timed_fields(&c, pix_fmt, parts, false);
+        let src = timed_fields(&c, fixture);
         let had = field_means(&src);
-        assert_eq!(had.len(), 80 * parts.len(), "{pix_fmt} {parts:?}");
-        assert_eq!(field_counts(&src).1, 40, "{pix_fmt} {parts:?}");
+        assert_eq!(had.len(), 80 * parts, "{pix_fmt}");
+        assert_eq!(field_counts(&src).1, 40, "{pix_fmt}");
         let (out, log) = c.converts(&src, &flags, "mkv");
         assert!(log.contains("-c:v libx264"), "{log}");
         assert_eq!(probed(&out, "pix_fmt"), pix_fmt, "{log}");
-        assert_eq!(field_counts(&out), (40 * parts.len(), 0), "{log}");
+        assert_eq!(field_counts(&out), (40 * parts, 0), "{log}");
         let has = field_means(&out);
         assert_eq!(has.len(), had.len(), "{log}");
         for (n, (had, has)) in had.iter().zip(&has).enumerate() {
             // The same field at the same moment, colour and all.
             assert!(
                 had.iter().zip(has).all(|(a, b)| (a - b).abs() < 8.0),
-                "{pix_fmt} {parts:?} field {n}: {had:?} became {has:?}: {log}"
+                "{pix_fmt} {parts} parts, field {n}: {had:?} became {has:?}: {log}"
             );
         }
     }
@@ -964,20 +929,23 @@ fn a_field_order_that_changes_is_written_as_one_order() {
 #[test]
 fn a_field_order_that_changes_is_tonemapped_in_time_order() {
     let Some(c) = case() else { return };
-    let src = timed_fields(&c, "yuv420p10le", &["tff", "prog", "bff"], true);
+    let src = timed_fields(&c, fields!("hlg_tff_prog_bff"));
     let flags = [
         "-e",
         "libx264",
         "--no-hdr",
         "--container",
         "mkv",
+        // Under every fixture's bitrate, so that none is copied.
         "-b",
-        "0.15",
+        "0.03",
     ];
     // What each source field tonemaps to on its own, in time order.
     let wanted = field_means_after(
         &src,
-        "separatefields,zscale=t=linear,tonemap=hable:desat=0,\
+        // ffmpeg 4.4 gives these frames no colour of their own.
+        "setparams=color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc,\
+         separatefields,zscale=t=linear,tonemap=hable:desat=0,\
          zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le",
     );
     let (out, log) = c.converts(&src, &flags, "mkv");
@@ -1126,11 +1094,27 @@ fn positioned_or_coloured_subtitles_do_not_keep_the_original() {
         "{\\move(1,2,3,4)}Moving",
         "{\\a6}Top",
         "<font color=\"#ff0000\">Red</font>",
-        "<font face=\"Courier\">Typed</font>",
     ] {
         let Some(c) = case() else { return };
         let src = subtitled(&c, lines);
         c.drops(&src, &["-e", "libx265", "--container", "mp4"], "mp4");
+    }
+}
+
+/// ffmpeg 4 crashes writing a named font into MP4: the original stays then,
+/// and the log says why.
+#[test]
+fn a_named_font_is_converted_or_the_failure_is_explained() {
+    let Some(c) = case() else { return };
+    let src = subtitled(&c, "<font face=\"Courier\">Typed</font>");
+    let original = std::fs::read(&src).unwrap();
+    let log = c.replace(&src, &["-e", "libx265", "--container", "mp4"]);
+    if src.exists() {
+        assert!(std::fs::read(&src).unwrap() == original, "{log}");
+        assert!(!src.with_extension("mp4").exists(), "{log}");
+        assert!(log.contains("The subtitles name a font"), "{log}");
+    } else {
+        assert!(src.with_extension("mp4").is_file(), "{log}");
     }
 }
 

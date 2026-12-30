@@ -245,6 +245,20 @@ async fn extract_with(
         .collect()
 }
 
+/// Whether a text subtitle track of `path` names a font. ffmpeg 4 crashes
+/// writing that into MP4.
+pub(crate) async fn names_a_font(path: &Path, control: &dyn BatchControl) -> bool {
+    let Ok(tracks) = subtitle_tracks(path, control).await else {
+        return false;
+    };
+    let text: Vec<usize> = (0..tracks.len())
+        .filter(|&n| !BITMAP_SUBTITLES.contains(&tracks[n].codec.as_str()))
+        .collect();
+    let found = extract(path, &text, control).await.unwrap_or_default();
+    let named = |cue: &Cue| cue.text.contains("<font face=");
+    found.iter().flatten().any(named)
+}
+
 struct Track {
     codec: String,
     /// What ffmpeg's `-disposition` takes.

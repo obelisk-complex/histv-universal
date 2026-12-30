@@ -534,6 +534,7 @@ fn size_probe(path: &Path, how: [&str; 2]) -> tokio::process::Command {
         .args(how)
         .args(["-show_entries", "frame=width,height,sample_aspect_ratio"])
         .args(["-of", "csv=p=0"])
+        .args(crate::late_tracks::input_args(path))
         .arg(path);
     cmd
 }
@@ -646,6 +647,9 @@ async fn pictures(
              interlaced_frame,top_field_first",
         ])
         .args(["-of", "compact"])
+        // ffprobe 4.4 crashes reading the frames of a track that starts after
+        // the tracks were listed.
+        .args(crate::late_tracks::input_args(path))
         .arg(path);
     below_normal(&mut cmd, check.low_priority);
     let mut found = Vec::new();

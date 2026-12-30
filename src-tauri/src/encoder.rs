@@ -375,6 +375,21 @@ pub fn display_codec_family(family: &str) -> &'static str {
     }
 }
 
+/// What to say where ffmpeg was killed writing a source's subtitles.
+async fn font_crash(
+    source: &std::path::Path,
+    ext: &str,
+    exit_code: i32,
+    control: &dyn BatchControl,
+) -> Option<&'static str> {
+    // A process a signal ends has no exit code, which is read as -1.
+    let crashed = exit_code == -1 && ext == "mp4";
+    (crashed && crate::subtitles::names_a_font(source, control).await).then_some(
+        "  ERROR: The subtitles name a font, and this ffmpeg crashes writing that into MP4. \
+         Use MKV output.",
+    )
+}
+
 /// Whether the encoder name refers to a VAAPI hardware encoder.
 pub fn is_vaapi_encoder(name: &str) -> bool {
     name.ends_with("_vaapi")
@@ -4106,6 +4121,12 @@ async fn encode_single_file(
                     Ok(r) if r.exit_code != 0 => {
                         sink.log("  ERROR: Software encoder also failed for this file");
                         write_log(log_writer, "  ERROR: Software encoder also failed");
+                        let source = std::path::Path::new(&item_full_path);
+                        let crash = font_crash(source, ext, r.exit_code, batch_control);
+                        if let Some(why) = crash.await {
+                            sink.log(why);
+                            write_log(log_writer, why);
+                        }
                         if temp_output_file.exists() {
                             let _ = std::fs::remove_file(&temp_output_file);
                         }
@@ -4142,6 +4163,11 @@ async fn encode_single_file(
             let err_msg = format!("  ERROR: ffmpeg exited with code {}", exit_code);
             sink.log(&err_msg);
             write_log(log_writer, &err_msg);
+            let source = std::path::Path::new(&item_full_path);
+            if let Some(why) = font_crash(source, ext, exit_code, batch_control).await {
+                sink.log(why);
+                write_log(log_writer, why);
+            }
             if temp_output_file.exists() {
                 let _ = std::fs::remove_file(&temp_output_file);
                 sink.log("  Failed output removed");

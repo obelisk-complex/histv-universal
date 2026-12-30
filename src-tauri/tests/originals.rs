@@ -178,7 +178,8 @@ fn remuxed(src: &Path, dir: &Path) -> PathBuf {
 }
 
 /// Replace a file with these subtitle tracks by MP4. It is replaced where the
-/// new file holds every mark, and otherwise left alone with the loss said.
+/// new file holds every forced mark, and otherwise left alone with the loss
+/// said.
 fn replace_with_mp4(dispositions: &[&str]) {
     if !common::require_ffmpeg() {
         common::skipped("ffmpeg not found");
@@ -191,20 +192,20 @@ fn replace_with_mp4(dispositions: &[&str]) {
     let forced: Vec<bool> = dispositions.iter().map(|d| d.contains("forced")).collect();
     let trial = remuxed(&src, home.path());
     let keeps_forced = forced_marks(&trial) == forced || packages_dolby_vision();
-    let keeps_others = other_flags(&trial) == other_flags(&src);
 
     let log = replace(home.path(), &["-b", "50", "--container", "mp4"], &src);
 
-    let said_forced = log.contains("Subtitles for foreign speech no longer show on their own");
+    let said_forced = log.contains("cannot keep the forced subtitle flag");
     assert_eq!(said_forced, !keeps_forced, "{dispositions:?}: {log}");
     let mp4 = dir.path().join("film.mp4");
-    if keeps_forced && keeps_others {
+    if keeps_forced {
         assert_eq!(forced_marks(&mp4), forced, "{dispositions:?}: {log}");
+        assert_eq!(other_flags(&mp4), other_flags(&trial), "{log}");
         assert!(!src.exists(), "{dispositions:?}: {log}");
     } else {
         assert!(std::fs::read(&src).unwrap() == original, "{log}");
         assert!(!mp4.exists(), "{dispositions:?}: {log}");
-        assert!(dir.path().join("output/film.mp4").is_file(), "{log}");
+        assert!(dir.path().join("film.unverified.mp4").is_file(), "{log}");
     }
 }
 
