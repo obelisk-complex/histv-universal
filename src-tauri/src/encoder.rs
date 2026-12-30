@@ -670,8 +670,15 @@ async fn pads_sizes(encoder_name: &str) -> bool {
 /// (HEVC on an RX 9070 XT needs a width of 384), and 720p is inside them all.
 const DETECT_SIZE: &str = "1280x720";
 
-/// Longest one test encode may take.
-const DETECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest one test encode may take. `HISTV_DETECT_SECS` shortens it for
+/// tests.
+fn detect_timeout() -> std::time::Duration {
+    let secs = std::env::var("HISTV_DETECT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    std::time::Duration::from_secs(secs)
+}
 
 /// Whether `encoder_name` passes its detection encode.
 async fn test_detect(encoder_name: &str) -> bool {
@@ -922,7 +929,7 @@ async fn test_encode_on(
     cmd.args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    output_with_timeout(cmd, DETECT_TIMEOUT)
+    output_with_timeout(cmd, detect_timeout())
         .await
         .is_some_and(|o| o.status.success())
         .then_some(tmp_file)
