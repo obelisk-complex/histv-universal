@@ -464,67 +464,88 @@ describe('Files that do not copy cleanly', () => {
 
   const film = { fileName: 'film.avi', status: 'Pending', videoCodec: 'h264' };
   const clean = { fileName: 'new.mkv', status: 'Pending', videoCodec: 'h264' };
+  const fault = { fileName: 'film.avi', fault: 'Frames play out of order' };
   // A batch with nothing to ask about, during which `added` join the queue.
   const addedDuring = async (added, options = {}) => {
     let queue = added;
     let looks = 0;
     const app = await atDialog({ replies: {
       get_queue: () => Promise.resolve(queue.map(item => ({ ...item }))),
-      unclean_copies: () => Promise.resolve(looks++ && queue.includes(film)
-        ? [{ fileName: film.fileName, fault: 'Frames play out of order' }] : []),
+      unclean_copies: () => Promise.resolve(looks++ && queue.includes(film) ? [fault] : []),
       ...options.replies,
     } });
     app.leaveQueued = files => { queue = files; };
+    app.run('var logged = []; appendLog = m => logged.push(m);');
     await app.finishBatch();
     return app;
   };
   const held = app => app.startCalls().map(c => !!c.args.settings.holdUnanswered);
   const did = (app, command) => app.commands().filter(c => c === command).length;
-  const afterwards = async app => {
-    await app.emit('toast', 'Done: 1  Failed: 0  Skipped: 0');
-    await app.emit('post-batch', { action: 'Sleep', countdown: 0 });
-  };
+  const logged = app => app.run('logged.join("\\n")');
 
-  it('starts added files without a fault, and asks about the rest once they are done', async () => {
+  it('starts nothing before Start has its answer', async () => {
+    const app = await atDialog();
+    await app.emit('toast', 'x');
+    assert.equal(did(app, 'start_batch'), 0);
+  });
+
+  it('starts added files without a fault and leaves the rest queued, saying why', async () => {
     const app = await addedDuring([film, clean]);
     assert.equal(asking(app), false);
     assert.deepEqual(held(app), [false, true]);
     app.leaveQueued([film]);
     await app.finishBatch();
-    assert.equal(asking(app), true);
+    assert.equal(asking(app), false);
     assert.equal(app.startCalls().length, 2);
-    await app.click('#uq-copy');
-    assert.deepEqual(sent(app), ['ask', 'ask', 'copy']);
+    assert.match(logged(app),
+      /film\.avi: left in the queue\. No choice was made, and it does not copy cleanly: Frames play out of order/);
   });
 
-  for (const [how, leave] of [['Cancel', app => app.click('#uq-cancel')], ['Escape', app => app.escape()]]) {
-    it(`leaves the waiting files queued after ${how}, and then does what follows a batch`, async () => {
-      const app = await addedDuring([film]);
-      assert.equal(asking(app), true);
-      await afterwards(app);
-      assert.equal(did(app, 'plugin:notification|notify'), 0);
-      assert.equal(did(app, 'execute_post_batch_action'), 0);
-      await leave(app);
-      assert.equal(app.startCalls().length, 1);
-      assert.equal(did(app, 'plugin:notification|notify'), 1);
-      assert.equal(did(app, 'execute_post_batch_action'), 1);
-    });
-  }
-
-  it('leaves what follows a batch to the batch that the answer starts', async () => {
+  it('asks about a file left queued at the next Start, before anything runs', async () => {
     const app = await addedDuring([film]);
-    await afterwards(app);
-    await app.click('#uq-keep');
-    await app.emit('batch-started');
-    assert.equal(did(app, 'plugin:notification|notify'), 1);
-    assert.equal(did(app, 'execute_post_batch_action'), 0);
+    await app.click('#btn-start');
+    await app.click('#dc-yes');
+    assert.equal(asking(app), true);
+    assert.equal(app.startCalls().length, 1);
   });
 
-  it('does what follows a batch at once when nothing is left', async () => {
-    const app = await addedDuring([]);
+  it('holds back a file added while Start was asking nothing', async () => {
+    let answer;
+    const app = await atDialog({ replies: {
+      unclean_copies: () => new Promise(resolve => { answer = resolve; }),
+      add_files_to_queue: () => Promise.resolve({ startIndex: 1, count: 0 }),
+    } });
+    await app.run("addFilesToQueue(['/late.avi'])");
+    answer([]);
+    await app.settle();
+    assert.deepEqual(held(app), [true]);
+  });
+
+  const afterwards = async app => {
+    await app.emit('toast', 'Done: 1  Failed: 0  Skipped: 0');
+    await app.emit('post-batch', { action: 'Sleep', countdown: 0 });
+  };
+
+  it('notifies and runs the post-batch action when only files with a fault are left', async () => {
+    const app = await addedDuring([film]);
     await afterwards(app);
     assert.equal(did(app, 'plugin:notification|notify'), 1);
     assert.equal(did(app, 'execute_post_batch_action'), 1);
+  });
+
+  it('leaves the post-batch action to the batch that added files start', async () => {
+    let answer;
+    let looks = 0;
+    const app = await addedDuring([clean], { replies: {
+      unclean_copies: () => looks++ ? new Promise(resolve => { answer = resolve; }) : Promise.resolve([]),
+    } });
+    await afterwards(app);
+    assert.equal(did(app, 'execute_post_batch_action'), 0);
+    answer([]);
+    await app.settle();
+    await app.emit('batch-started');
+    assert.equal(app.startCalls().length, 2);
+    assert.equal(did(app, 'execute_post_batch_action'), 0);
   });
 
   it('forgets the answer at the next Start', async () => {
@@ -561,7 +582,7 @@ describe('Files that do not copy cleanly', () => {
     const app = await atDialog({ replies: { unclean_copies: broken } });
     assert.deepEqual(sent(app), ['unchecked']);
     await app.finishBatch();
-    assert.deepEqual(sent(app), ['unchecked', 'unchecked']);
+    assert.deepEqual(sent(app), ['unchecked', 'ask']);
   });
 
   it('shows the saved setting and saves a change to it', async () => {

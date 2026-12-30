@@ -618,14 +618,7 @@ mod gui_commands {
             .collect();
         if hold_unanswered {
             let starting = copy_faults::to_start(&queued, &batch_settings, staged(&batch_settings));
-            let starting = starting.await;
-            for &i in index_map.iter().filter(|i| !starting.contains(i)) {
-                sink.log(&format!(
-                    "[batch] {}: waits for a choice, as it does not copy cleanly",
-                    queued[i].file_name
-                ));
-            }
-            index_map = starting;
+            index_map = starting.await;
         }
         let mut pending_items: Vec<queue::QueueItem> =
             index_map.iter().map(|&i| queued[i].clone()).collect();

@@ -1505,7 +1505,7 @@ pub struct BatchRequest {
     /// says that the window could not look for files to ask about.
     #[serde(default)]
     pub unclean_copies: String,
-    /// Files added during a batch: those still to be asked about wait.
+    /// Some files may not have been asked about: those with a fault stay queued.
     #[serde(default)]
     pub hold_unanswered: bool,
     // GUI-only post-batch fields (not part of BatchSettings)
