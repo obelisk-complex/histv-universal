@@ -539,6 +539,13 @@ describe('Files that do not copy cleanly', () => {
     assert.equal(did(app, 'execute_post_batch_action'), 0);
   });
 
+  it('holds back a folder still being read when Start is pressed', async () => {
+    const app = loadApp({ replies: { add_files_to_queue: () => new Promise(() => {}) } });
+    app.run("addFilesToQueue(['/folder'])");
+    await app.click('#btn-start');
+    assert.deepEqual(held(app), [true]);
+  });
+
   it('forgets the answer at the next Start', async () => {
     const app = await atDialog();
     await app.click('#uq-copy');

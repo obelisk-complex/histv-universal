@@ -1155,6 +1155,7 @@
       if (!paths || paths.length === 0) return;
       try {
         notAskedAbout = true;
+        adding++;
         const { startIndex, count } = await invoke('add_files_to_queue', { paths });
         // Re-fetch full queue to stay in sync
         await fetchQueue();
@@ -1167,6 +1168,8 @@
         }
       } catch (e) {
         console.error('addFilesToQueue error:', e);
+      } finally {
+        adding--;
       }
     }
 
@@ -2560,6 +2563,8 @@
     let continuingBatch = false;
     // Whether files may have joined the queue that Start did not ask about.
     let notAskedAbout = false;
+    // Requests to add files that the backend has not answered.
+    let adding = 0;
 
     function afterBatch(run) {
       if (held) held.push(run);
@@ -2580,6 +2585,8 @@
     async function startBatch(skipDeleteConfirm = false, continuing = false) {
       if (startPending || batchRunning) return;
       continuingBatch = continuing;
+      // Only ever set from here on: files can join while Start is at work.
+      if (!continuing) notAskedAbout = adding > 0;
       setStartPending(true);
       let handedOn = false;
       try {
@@ -2644,8 +2651,8 @@
 
       // A look-up that failed for an earlier batch says nothing about this one.
       if (uncleanAnswer === 'unchecked') uncleanAnswer = null;
-      if (!continuing) {
-        notAskedAbout = queueData.some(i => (i.status || '').toLowerCase() === 'probing');
+      if (!continuing && queueData.some(i => (i.status || '').toLowerCase() === 'probing')) {
+        notAskedAbout = true;
       }
       const pending = queueData.filter(i => (i.status || '').toLowerCase() === 'pending');
       let unknownFiles = pending.filter(unknownCodec);
