@@ -210,7 +210,10 @@ pub async fn verify(
         .kind("video")
         .next()
         .is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "mjpeg" | "webp"));
-    same_picture_size(check.source, check.output, animation, control).await?;
+    // A copy into Matroska shows what a cut file hides, so one that hides
+    // more than `FIRST` covers keeps its original.
+    let past_hidden = check.encoded_video || check.output.extension().is_some_and(|e| e == "mp4");
+    same_picture_size(check.source, check.output, animation, past_hidden, control).await?;
     same_picture_changes(check, &source, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;
     output_decodes(check, control, sink).await?;
@@ -610,6 +613,10 @@ fn size(line: &str) -> Option<(u32, u32)> {
 
 /// The first two seconds' pictures.
 const FIRST: [&str; 2] = ["-read_intervals", "%+2"];
+
+/// For a cut file that hides more than that: as many packets as the colour
+/// label is read from.
+const PAST_HIDDEN: [&str; 2] = ["-read_intervals", "%+#1500"];
 
 /// The size of the first picture `path` decodes to. A container can report
 /// another: a padded encode keeps the source's size there.
@@ -1087,16 +1094,25 @@ async fn same_picture_size(
     source: &Path,
     output: &Path,
     animation: bool,
+    past_hidden: bool,
     control: &dyn BatchControl,
 ) -> Result<(), String> {
     let unreadable = || "the check could not run: no picture could be decoded".to_string();
     let first = |path| async move {
         let mut found = None;
-        let read = run(size_probe(path, FIRST), false, control, |line| {
-            found = found.or_else(|| size(line).map(|(w, h)| (w, h, aspect(line))));
-        });
-        let read = within_unpaused(FIRST_PICTURE_LIMIT, control, read);
-        read.await.ok_or_else(unreadable)??;
+        for how in [FIRST, PAST_HIDDEN]
+            .iter()
+            .take(1 + usize::from(past_hidden))
+        {
+            let read = run(size_probe(path, *how), false, control, |line| {
+                found = found.or_else(|| size(line).map(|(w, h)| (w, h, aspect(line))));
+            });
+            let read = within_unpaused(FIRST_PICTURE_LIMIT, control, read);
+            read.await.ok_or_else(unreadable)??;
+            if found.is_some() {
+                break;
+            }
+        }
         found.ok_or_else(unreadable)
     };
     let (w, h, had_aspect) = first(source).await?;
@@ -1129,7 +1145,7 @@ pub(crate) async fn wrong_picture_size(
     animation: bool,
     control: &dyn BatchControl,
 ) -> Option<String> {
-    let why = same_picture_size(source, output, animation, control).await;
+    let why = same_picture_size(source, output, animation, true, control).await;
     why.err()
         .filter(|why| why.starts_with("the output's picture"))
 }
@@ -1743,10 +1759,10 @@ mod tests {
         let same = make("same.mp4", "setsar=64/45");
         let square = make("square.mp4", "setsar=1");
         let control = crate::test_helpers::NoopBatchControl;
-        assert!(same_picture_size(&wide, &same, false, &control)
+        assert!(same_picture_size(&wide, &same, false, true, &control)
             .await
             .is_ok());
-        let lost = same_picture_size(&wide, &square, false, &control).await;
+        let lost = same_picture_size(&wide, &square, false, true, &control).await;
         assert!(lost.is_err_and(|why| why.contains("pixel shape")));
     }
 

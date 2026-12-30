@@ -128,6 +128,12 @@ fn cut(dir: &Path, lead: f64, sound: bool) -> PathBuf {
 }
 
 fn cut_with(dir: &Path, lead: f64, sound: bool, cues: &str) -> PathBuf {
+    cut_at(dir, 5.0 + lead, 125, sound, cues)
+}
+
+/// The same, cut at `from` seconds of a film with a keyframe every `gop`
+/// frames. Empty `cues` leave out the text track.
+fn cut_at(dir: &Path, from: f64, gop: u32, sound: bool, cues: &str) -> PathBuf {
     let subs = dir.join("s.srt");
     std::fs::write(&subs, cues).unwrap();
     let whole = dir.join("whole.mp4");
@@ -138,16 +144,20 @@ fn cut_with(dir: &Path, lead: f64, sound: bool, cues: &str) -> PathBuf {
     let numbered = "testsrc=size=320x240:rate=25:d=20,format=yuv420p,geq=cb='cb(X,Y)':cr='cr(X,Y)'\
         :lum='if(gt(Y,H/2),lum(X,Y),if(lt(X,W/2),16+mod(N,25)*8,16+floor(N/25)*8))'";
     let mut args = vec!["-f", "lavfi", "-i", numbered];
-    args.extend(["-f", "lavfi", "-i", "sine=d=20", "-i", subs]);
-    args.extend(["-map", "0:v", "-map", "2:s", "-c:s", "mov_text"]);
+    args.extend(["-f", "lavfi", "-i", "sine=d=20"]);
+    if !cues.is_empty() {
+        args.extend(["-i", subs, "-map", "2:s", "-c:s", "mov_text"]);
+    }
+    args.extend(["-map", "0:v"]);
     if sound {
         args.extend(["-map", "1:a", "-c:a", "aac", "-b:a", "128k"]);
     }
     // Large enough that the target is below it, so it is encoded.
-    args.extend(["-c:v", "libx264", "-crf", "4", "-g", "125", "-bf", "0"]);
+    let gop = gop.to_string();
+    args.extend(["-c:v", "libx264", "-crf", "4", "-g", &gop, "-bf", "0"]);
     ffmpeg(&args, &whole);
     let src = dir.join("film.mp4");
-    let from = format!("{}", 5.0 + lead);
+    let from = from.to_string();
     let whole = whole.to_str().unwrap().to_string();
     ffmpeg(
         &["-ss", &from, "-i", &whole, "-map", "0", "-c", "copy"],
@@ -275,6 +285,44 @@ fn a_cut_through_a_line_on_screen_keeps_the_original_or_every_line_in_place() {
         let why =
             "Original kept: the output shows the subtitle line \"ONSCREEN\" at the wrong time";
         assert!(log.contains(why), "{log}");
+    }
+}
+
+/// However long the hidden part is, the picture it opens with is found.
+#[test]
+fn a_long_hidden_lead_in_is_converted_and_stays_cut() {
+    let cues = "1\n00:00:13,000 --> 00:00:14,000\nFIRST\n\n\
+                2\n00:00:16,000 --> 00:00:17,000\nSECOND\n";
+    let encode = [ENCODE, &["--audio-cap", "640"]].concat();
+    // 1.9, 2.1 and 6 seconds hidden.
+    for (from, gop) in [(6.92, 125), (7.12, 125), (6.0, 200)] {
+        for (flags, container) in [(&encode[..], "mp4"), (COPY, "mp4"), (&encode, "mkv")] {
+            for cues in [cues, ""] {
+                let Some((home, dir)) = case() else { return };
+                let src = cut_at(dir.path(), from, gop, true, cues);
+                let had = shown_pictures(&src);
+                let (new, log) = convert(home.path(), &src, flags, container);
+                let has = shown_pictures(&new);
+                assert_eq!((had.0, had.1), (has.0, has.1), "{from} {cues}: {log}");
+                // Matroska has no way to hide the start of the sound.
+                if container == "mp4" {
+                    assert!((had.2 - has.2).abs() < 0.05, "{had:?} {has:?}: {log}");
+                }
+            }
+        }
+    }
+}
+
+/// A copy into Matroska shows the hidden part, so a long one is not let through.
+#[test]
+fn a_copy_that_would_bring_back_a_long_hidden_part_keeps_the_original() {
+    for from in [7.12, 9.0] {
+        let Some((home, dir)) = case() else { return };
+        let src = cut_at(dir.path(), from, 125, true, "");
+        let before = std::fs::read(&src).unwrap();
+        let log = run(home.path(), &src, COPY, "mkv");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        assert!(log.contains("Original kept:"), "{log}");
     }
 }
 
