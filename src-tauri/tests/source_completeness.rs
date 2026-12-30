@@ -2792,3 +2792,41 @@ fn packet_times(path: &Path, stream: &str) -> Vec<f64> {
         .filter_map(|l| l.split(',').next()?.parse().ok())
         .collect()
 }
+
+/// An MP4 header names one HDR curve, whatever each picture says after it.
+#[test]
+fn an_mp4_copy_of_a_recording_that_changes_hdr_curve_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let part = |transfer: &str, primaries: &str, matrix: &str| {
+        let label = format!("setparams=color_primaries={primaries}:color_trc={transfer}:colorspace={matrix},format=yuv420p10le");
+        let x265 = format!("log-level=error:repeat-headers=1:colorprim={primaries}:transfer={transfer}:colormatrix={matrix}");
+        [
+            "-vf".to_string(),
+            label,
+            "-c:v".into(),
+            "libx265".into(),
+            "-x265-params".into(),
+            x265,
+            "-c:a".into(),
+            "aac".into(),
+        ]
+    };
+    let sdr = part("bt709", "bt709", "bt709");
+    let pq = part("smpte2084", "bt2020", "bt2020nc");
+    let hlg = part("arib-std-b67", "bt2020", "bt2020nc");
+    for parts in [[&pq, &sdr], [&sdr, &pq], [&sdr, &hlg]] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        let args: Vec<Vec<&str>> = parts
+            .iter()
+            .map(|p| p.iter().map(String::as_str).collect())
+            .collect();
+        let parts: Vec<(&str, &[&str], u32)> = args.iter().map(|a| (VIDEO, &a[..], 0)).collect();
+        spliced(&src, &parts);
+        let mut s = settings("replace", dir.path(), COPY);
+        s.output_container = "mp4".to_string();
+        assert_original_kept(&src, &s, "changes HDR curve partway");
+    }
+}

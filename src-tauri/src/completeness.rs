@@ -217,7 +217,10 @@ pub async fn verify(
     // more than `FIRST` covers keeps its original.
     let past_hidden = check.encoded_video || check.output.extension().is_some_and(|e| e == "mp4");
     same_picture_size(check.source, check.output, animation, past_hidden, control).await?;
-    same_picture_changes(check, &source, control, sink).await?;
+    // An MP4 header states one curve for the whole file.
+    let one_curve =
+        check.output.extension().is_some_and(|e| e == "mp4") && has.header_transfer.is_some();
+    same_picture_changes(check, &source, one_curve, control, sink).await?;
     same_sample_rates(check, &source, &output, control, sink).await?;
     // After the checks that name what else is wrong with such a picture.
     same_timings(&source, &output, check.encoded_video, check.encoded_audio)?;
@@ -887,6 +890,7 @@ async fn coded_shapes(
 async fn same_picture_changes(
     check: &Check<'_>,
     source: &Scan,
+    one_curve: bool,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<(), String> {
@@ -911,7 +915,7 @@ async fn same_picture_changes(
         if !check.may_lose_fields && lacks {
             return Err("the output loses the interlacing or its field order".into());
         }
-        if had_curves.len() > 1 && curves(&has) != had_curves {
+        if had_curves.len() > 1 && (one_curve || curves(&has) != had_curves) {
             return Err("the original changes HDR curve partway and the output does not".into());
         }
         // After a tonemap the output states BT.709 throughout, which says
