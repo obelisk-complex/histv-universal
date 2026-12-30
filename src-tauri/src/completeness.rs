@@ -444,6 +444,7 @@ struct Packet {
     length: f64,
     keyframe: bool,
     hidden: bool,
+    size: u64,
 }
 
 #[derive(Debug, Default)]
@@ -499,6 +500,7 @@ impl Scan {
                     length,
                     keyframe,
                     hidden,
+                    size: index("size").unwrap_or(0),
                 });
                 stream.first = Some(stream.first.map_or(at, |f| f.min(at)));
                 if !hidden {
@@ -1321,6 +1323,11 @@ fn same_picture_count(jumps: usize, had: u64, has: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// An MPEG-4 packet this small is a picture marked not coded, as AVI from Xvid
+/// holds for a still scene: it says to show the one before, and a decoder gives
+/// none for it.
+const NOT_CODED_BYTES: u64 = 8;
+
 /// Seconds a picture may run longer or shorter than the source's.
 const SPAN_TOLERANCE_SECS: f64 = 0.5;
 
@@ -1427,7 +1434,19 @@ fn same_timing(
     // keyframe.
     let keyed = taken.iter().position(|p| p.keyframe).unwrap_or(0);
     let all = timing(&taken, source.clock_can_jump());
-    let least = timing(&taken[keyed..], source.clock_can_jump());
+    let mut least = timing(&taken[keyed..], source.clock_can_jump());
+    // An encode of a not-coded picture has a gap where it was.
+    let mut longest = all.gap;
+    if encoded && had.codec == "mpeg4" {
+        let coded: Vec<Packet> = taken[keyed..]
+            .iter()
+            .filter(|p| p.size > NOT_CODED_BYTES)
+            .copied()
+            .collect();
+        let coded = timing(&coded, source.clock_can_jump());
+        longest = longest.max(coded.gap);
+        least.span = least.span.min(coded.span);
+    }
     let made = timing(&has.timed, false);
     let span = SPAN_TOLERANCE_SECS + all.jumps as f64 * PER_JUMP_SECS;
     if made.span > all.to_end + filled + span || made.span + span < least.span {
@@ -1440,7 +1459,7 @@ fn same_timing(
     // A constant frame rate fills a hole with repeats of the picture before it,
     // which adds pictures.
     let squeezed = has.timed.len() <= taken.len() && made.gap + gap < least.gap;
-    if made.gap > all.gap + gap || squeezed {
+    if made.gap > longest + gap || squeezed {
         return Err(format!(
             "the new file's longest gap between pictures is {:.2}s and the original's {:.2}s",
             made.gap, all.gap

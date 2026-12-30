@@ -2687,6 +2687,92 @@ fn pictures_lost_where_the_clock_jumps_keep_the_original() {
     }
 }
 
+/// Four seconds of MPEG-4 in AVI with three not-coded pictures together, twice,
+/// as Xvid writes a still scene: each says to show the one before again.
+fn not_coded(path: &Path) {
+    let raw = path.with_file_name("raw.m4v");
+    converted_from(
+        VIDEO,
+        &["-c:v", "mpeg4", "-bf", "0", "-g", "12", "-f", "m4v"],
+        &raw,
+    );
+    let data = std::fs::read(&raw).unwrap();
+    let pictures = data
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == [0, 0, 1, 0xB6]);
+    let mut out = Vec::new();
+    let mut taken = 0;
+    for (n, (at, _)) in pictures.enumerate() {
+        if n != 30 && n != 60 {
+            continue;
+        }
+        out.extend(&data[taken..at]);
+        taken = at;
+        // A P-picture at the next tick of 24, marked not coded.
+        let header: u16 = 0b0101_0000_0100_1111 | ((n % 24) as u16) << 7;
+        for _ in 0..3 {
+            out.extend([0, 0, 1, 0xB6]);
+            out.extend(header.to_be_bytes());
+        }
+    }
+    out.extend(&data[taken..]);
+    std::fs::write(&raw, out).unwrap();
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-r", "24", "-i"])
+        .arg(&raw)
+        .args(["-c", "copy"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(raw).unwrap();
+}
+
+fn converted_from(video: &str, args: &[&str], out: &Path) {
+    let done = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", video])
+        .args(args)
+        .arg(out)
+        .status()
+        .unwrap();
+    assert!(done.success(), "{}", out.display());
+}
+
+/// A not-coded picture gives the decoder nothing to pass on, so an encode has a
+/// gap where it was. That is the source's own picture, held.
+#[test]
+fn not_coded_pictures_do_not_keep_the_original_and_other_gaps_still_do() {
+    if !setup() {
+        return;
+    }
+    for ext in ["mkv", "mp4"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("n.avi");
+        not_coded(&src);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = ext.to_string();
+        assert_converted(&src, s);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("n.avi"), dir.path().join("o.mkv"));
+    not_coded(&src);
+    let args = [
+        "-vf",
+        "select='not(between(n,70,77))'",
+        "-c:v",
+        "libx264",
+        "-vsync",
+        "vfr",
+    ];
+    converted(&src, &args, &out);
+    let refused = checked(&src, &out);
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("gap between")),
+        "{refused:?}"
+    );
+}
+
 /// ffmpeg times AAC by one sample rate, and moves the picture to fit.
 #[test]
 fn a_picture_ffmpeg_moved_to_fit_a_change_of_sample_rate_keeps_the_original() {
