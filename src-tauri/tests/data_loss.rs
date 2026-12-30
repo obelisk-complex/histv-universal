@@ -406,7 +406,7 @@ fn a_standard_range_dolby_vision_base_is_not_labelled_pq() {
         .find(|p| p.file_stem().unwrap() == "film")
         .unwrap();
     // The picture's own label, then the container's.
-    assert_eq!(transfer(&new), "bt709", "{out}");
+    assert_eq!(frame_transfer(&new), "bt709", "{out}");
     let header = Command::new("ffprobe")
         .args([
             "-v",
@@ -511,6 +511,23 @@ fn container_only_pq(dir: &Path, ext: &str) -> PathBuf {
     src
 }
 
+/// The transfer the first frame of `path` states. The stream entry is the
+/// frame's on ffmpeg 6.1 and the header's on 8.1.
+fn frame_transfer(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-read_intervals", "%+#1", "-show_frames", "-of", "compact"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let found = String::from_utf8_lossy(&out.stdout);
+    let value = |field: &str| {
+        let value = field.strip_prefix("color_transfer=")?;
+        Some(value.trim_end_matches("side_data").to_string())
+    };
+    found.split('|').find_map(value).unwrap_or_default()
+}
+
 /// The transfer a player reads `path` by.
 fn transfer(path: &Path) -> String {
     let out = Command::new("ffprobe")
@@ -535,7 +552,7 @@ fn a_label_only_the_container_holds_is_honoured() {
         for (flags, wanted) in cases {
             let Some((home, dir)) = case() else { return };
             let src = container_only_pq(dir.path(), ext);
-            assert_eq!(transfer(&src), "unknown", "{ext}");
+            assert_eq!(frame_transfer(&src), "unknown", "{ext}");
             let before = std::fs::read(&src).unwrap();
             let out = replace(home.path(), &src, flags);
             let new = std::fs::read(&src).unwrap();
