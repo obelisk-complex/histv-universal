@@ -337,10 +337,12 @@ fn cover_and_late_chapter(flags: &[&str], container: &str, packaged: bool) {
     }
     let before = std::fs::read(&src).unwrap();
     let out = replace(home.path(), &src, flags);
+    let tools = Command::new("MP4Box").arg("-version").output().is_ok();
+    // Dolby Vision needs MP4 only where MP4Box can package it.
+    let container = if packaged && !tools { "mkv" } else { container };
     let new = src.with_extension(container);
     assert!(std::fs::read(&new).unwrap() != before, "{out}");
     assert!(out.contains("Done: 1"), "{out}");
-    let tools = Command::new("MP4Box").arg("-version").output().is_ok();
     if packaged && tools {
         assert!(out.contains("Dolby Vision preserved"), "{out}");
         assert_eq!(dovi_profile(&new), "8", "{out}");
