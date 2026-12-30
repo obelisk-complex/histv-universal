@@ -2330,6 +2330,39 @@ fn aac_that_changes_sample_rate_is_encoded_on_the_larger_output_remux() {
     assert!(tones.iter().all(|t| (t - 440.0).abs() < 5.0), "{tones:?}");
 }
 
+/// The line says the new file is saved, so it waits for the checks. H.264 with
+/// B-frames in AVI would play out of order if copied into MP4.
+#[test]
+fn a_larger_encode_is_said_to_be_saved_only_once_it_has_passed_the_checks() {
+    if !setup() {
+        return;
+    }
+    for spoiled in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.avi");
+        make(
+            &src,
+            VIDEO,
+            &["-c:v", "libx264", "-bf", "2", "-crf", "40", "-c:a", "ac3"],
+        );
+        if spoiled {
+            hole(&src);
+        }
+        let mut s = settings("replace", dir.path(), 50.0);
+        s.output_container = "mp4".to_string();
+        let (item, log) = run_as(&src, &s, false, Some(1000.0));
+        let said = log.find("r.avi: Larger encode saved, frames play out of order");
+        if spoiled {
+            assert_eq!(item.status, QueueItemStatus::OriginalKept, "{log}");
+            assert_eq!(said, None, "{log}");
+        } else {
+            assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+            let checked = log.find("Checking the output against");
+            assert!(checked.is_some() && said > checked, "{log}");
+        }
+    }
+}
+
 /// Every common audio codec, copied or converted as the defaults have it.
 #[test]
 fn healthy_audio_codecs_are_still_replaced() {

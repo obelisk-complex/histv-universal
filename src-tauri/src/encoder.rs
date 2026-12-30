@@ -2182,6 +2182,8 @@ async fn handle_post_encode(
     let is_copy = matches!(decision, EncodeDecision::Copy);
     // Whether the output's video is the source's own stream.
     let mut copied = is_copy;
+    // Why a larger encode is the file saved, said once it has passed the checks.
+    let mut saved_larger = None;
     if temp_output_file.exists() {
         let src_size = std::fs::metadata(item_full_path)
             .map(|m| m.len())
@@ -2218,9 +2220,7 @@ async fn handle_post_encode(
             if let Some(fault) = fault {
                 let name = &queue[idx].file_name;
                 let why = fault.phrase("a copy");
-                let msg = format!("  {name}: Larger encode saved, {why}");
-                sink.log(&msg);
-                write_log(log_writer, &msg);
+                saved_larger = Some(format!("  {name}: Larger encode saved, {why}"));
                 remux = false;
             }
         }
@@ -2699,6 +2699,12 @@ async fn handle_post_encode(
                     "  ERROR: Could not move the encoded file to {final_output_str}: {e}. {kept}"
                 ),
             );
+        }
+
+        // A staged output that failed them is delivered and reported later.
+        if let Some(msg) = saved_larger.filter(|_| loss.incomplete.is_none()) {
+            sink.log(&msg);
+            write_log(log_writer, &msg);
         }
 
         if input_staged && settings.deletes() && !is_replace_mode {
