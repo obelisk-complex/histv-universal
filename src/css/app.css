@@ -228,6 +228,7 @@ input[type="radio"]:checked::after { content: ""; position: absolute; inset: 4px
 .checkbox-row { display: flex; align-items: flex-start; gap: var(--s2); margin-bottom: var(--s2); min-height: 22px; font-size: 12px; }
 .checkbox-row label { line-height: 1.35; padding-top: 1px; cursor: pointer; flex: 1 1 auto; }
 .checkbox-row input[type="checkbox"] { margin-top: 1px; }
+#modal-start-notice .checkbox-row { margin-top: var(--s3); }
 .radio-group { display: flex; flex-direction: column; gap: 5px; }
 .radio-label { display: flex; align-items: center; gap: var(--s2); font-size: 12px; cursor: pointer; }
 .inline-check { display: inline-flex; align-items: center; gap: var(--s2); font-size: 12px; white-space: nowrap; cursor: pointer; margin-left: var(--s1); }
@@ -409,6 +410,8 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 }
 .btn-primary:hover:not(:disabled) { background: var(--primary); border-color: transparent; filter: brightness(1.12); box-shadow: 0 0 0 1px var(--primary), var(--shadow-2); }
 .btn-primary:disabled { box-shadow: none; }
+.btn-primary:focus-visible,
+.btn-primary:focus-visible:hover:not(:disabled) { box-shadow: var(--focus-ring); }
 
 #btn-start-wrapper { position: relative; display: inline-flex; }
 .start-tooltip {

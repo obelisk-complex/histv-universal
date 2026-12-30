@@ -272,7 +272,7 @@ mod tests {
         assert!(!json.contains("output_folder")); // Should NOT have snake_case
     }
 
-    /// An older config, or one without the key, asks before replacing.
+    /// An older config, or one without the key, shows the notice.
     #[test]
     fn the_start_notice_shows_until_dismissed() {
         let old: AppConfig = serde_json::from_str(r#"{"outputMode":"replace"}"#).unwrap();

@@ -555,23 +555,6 @@ pub(crate) async fn decoded_size(path: &Path) -> Option<(u32, u32)> {
     String::from_utf8_lossy(&out.stdout).lines().find_map(size)
 }
 
-/// Each size `path`'s pictures take, in the order they first appear. Stops
-/// when the batch is cancelled.
-async fn sizes(
-    path: &Path,
-    only: [&str; 2],
-    control: &dyn BatchControl,
-) -> Result<Vec<(u32, u32)>, String> {
-    let mut found = Vec::new();
-    run(size_probe(path, only), false, control, |line| {
-        if let Some(size) = size(line).filter(|s| !found.contains(s)) {
-            found.push(size);
-        }
-    })
-    .await?;
-    Ok(found)
-}
-
 /// A decoded picture: width, height, pixel aspect and, for an interlaced one,
 /// its field order.
 type Picture = (u32, u32, (u32, u32), crate::fidelity::Fields);
@@ -961,8 +944,18 @@ pub(crate) async fn within_unpaused<T>(
     None
 }
 
-/// `Err` unless the output's picture is the size of the source's. A quarter
-/// turn may have been made into pixels, and animations are padded to even.
+/// A pixel aspect on a line of `size_probe`'s output; one not given is square.
+fn aspect(line: &str) -> (u32, u32) {
+    let given = line.split(',').nth(2).and_then(|a| a.split_once(':'));
+    given
+        .and_then(|(x, y)| Some((x.parse().ok()?, y.trim().parse().ok()?)))
+        .filter(|&(x, y)| x > 0 && y > 0)
+        .unwrap_or((1, 1))
+}
+
+/// `Err` unless the output's picture is the size and shape of the source's. A
+/// quarter turn may have been made into pixels, and animations are padded to
+/// even.
 async fn same_picture_size(
     source: &Path,
     output: &Path,
@@ -971,24 +964,33 @@ async fn same_picture_size(
 ) -> Result<(), String> {
     let unreadable = || "the check could not run: no picture could be decoded".to_string();
     let first = |path| async move {
-        let read = within_unpaused(FIRST_PICTURE_LIMIT, control, sizes(path, FIRST, control));
-        let found = read.await.ok_or_else(unreadable)??;
-        found.first().copied().ok_or_else(unreadable)
+        let mut found = None;
+        let read = run(size_probe(path, FIRST), false, control, |line| {
+            found = found.or_else(|| size(line).map(|(w, h)| (w, h, aspect(line))));
+        });
+        let read = within_unpaused(FIRST_PICTURE_LIMIT, control, read);
+        read.await.ok_or_else(unreadable)??;
+        found.ok_or_else(unreadable)
     };
-    let (w, h) = first(source).await?;
-    let (ow, oh) = first(output).await?;
+    let (w, h, had_aspect) = first(source).await?;
+    let (ow, oh, has_aspect) = first(output).await?;
     let turned = crate::probe::read_layout(source)
         .await
         .is_some_and(|layout| layout.orientation.swaps_axes());
     // 4:2:2 pads an odd width and not an odd height.
     let side = |out: u32, had: u32| out == had || animation && out == had.next_multiple_of(2);
     let fits = |w: u32, h: u32| side(ow, w) && side(oh, h);
-    if fits(w, h) || turned && fits(h, w) {
+    if !(fits(w, h) || turned && fits(h, w)) {
+        return Err(format!(
+            "the output's picture is {ow}x{oh} and the original's is {w}x{h}"
+        ));
+    }
+    // An animation's padding moves its shape.
+    let (had, has) = (shape(w, h, had_aspect), shape(ow, oh, has_aspect));
+    if animation || same_shape(had, has) || turned && same_shape(had, has.recip()) {
         Ok(())
     } else {
-        Err(format!(
-            "the output's picture is {ow}x{oh} and the original's is {w}x{h}"
-        ))
+        Err("the new file's pixel shape differs from the original's".into())
     }
 }
 
@@ -1448,5 +1450,37 @@ mod tests {
             shape(720, 576, (16, 15)),
             shape(720, 576, (64, 45))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_lost_pixel_aspect_keeps_the_original() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, filter: &str| {
+            let path = dir.path().join(name);
+            let out = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+                .args(["testsrc2=s=720x576:d=1", "-vf", filter, "-c:v", "libx264"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            path
+        };
+        let wide = make("wide.mkv", "setsar=64/45");
+        let same = make("same.mp4", "setsar=64/45");
+        let square = make("square.mp4", "setsar=1");
+        let control = crate::test_helpers::NoopBatchControl;
+        assert!(same_picture_size(&wide, &same, false, &control)
+            .await
+            .is_ok());
+        let lost = same_picture_size(&wide, &square, false, &control).await;
+        assert!(lost.is_err_and(|why| why.contains("pixel shape")));
     }
 }

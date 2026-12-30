@@ -42,12 +42,6 @@ pub fn more_colour_than_420(pix_fmt: &str) -> bool {
     across < 2 || down < 2
 }
 
-/// Whether writing `has` for a source of `had` drops colour, across or down.
-pub fn colour_reduced(had: &str, has: &str) -> bool {
-    let ((across, down), (has_across, has_down)) = (chroma(had), chroma(has));
-    has_across > across || has_down > down
-}
-
 /// The share of the colour data that writing 4:2:0 drops.
 pub fn colour_share_lost(pix_fmt: &str) -> &'static str {
     if full_colour(pix_fmt) {

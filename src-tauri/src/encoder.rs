@@ -390,6 +390,14 @@ async fn font_crash(
     )
 }
 
+/// A source's codec as a log names it.
+fn codec_name(codec: &str) -> String {
+    match codec {
+        "h264" | "hevc" | "av1" => display_codec_family(codec).to_string(),
+        other => other.to_uppercase(),
+    }
+}
+
 /// Whether the encoder name refers to a VAAPI hardware encoder.
 pub fn is_vaapi_encoder(name: &str) -> bool {
     name.ends_with("_vaapi")
@@ -3373,7 +3381,7 @@ async fn encode_single_file(
         EncodeDecision::Copy => {
             mode_desc = format!(
                 "  Already {} at {:.2}Mbps (at/below target) - copying video",
-                display_codec_family(file_codec_family),
+                codec_name(&item_video_codec),
                 item_video_bitrate_mbps
             );
         }

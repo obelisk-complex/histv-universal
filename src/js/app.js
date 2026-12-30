@@ -2621,9 +2621,9 @@
       // while already trapped (e.g. the ffmpeg-missing retry path).
       if (modalEl._trapHandler) modalEl.removeEventListener('keydown', modalEl._trapHandler);
       previouslyFocusedElement = document.activeElement;
-      const focusables = modalEl.querySelectorAll(
+      const focusables = [...modalEl.querySelectorAll(
         'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
-      );
+      )].filter(el => el.style.display !== 'none');
       if (focusables.length > 0) focusables[0].focus();
 
       modalEl._trapHandler = (e) => {

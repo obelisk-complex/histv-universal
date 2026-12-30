@@ -34,7 +34,7 @@ function element(id, doc) {
     appendChild() {},
     append(...c) { el.children.push(...c); },
     replaceChildren(...c) { el.children = c; el.textContent = c.map(x => x.textContent).join(''); },
-    focus() { if (!el.disabled) doc.activeElement = el; },
+    focus() { if (!el.disabled && el.style.display !== 'none') doc.activeElement = el; },
     // The dialog the element sits in, if that dialog is closed.
     closest: () => null,
     setAttribute() {},
@@ -185,6 +185,13 @@ describe('Delete source after encode', () => {
     await app.click('#dc-yes');
     assert.equal(app.startCalls().length, 1);
     assert.equal(app.startCalls()[0].args.settings.deleteSource, true);
+  });
+
+  it('puts keyboard focus in the pre-flight dialog when no tool is missing', async () => {
+    const warnings = () => [{ fileName: 'holiday.mkv', missingTool: null }];
+    const app = loadApp({ replies: { preflight_check: warnings } });
+    await app.click('#btn-start');
+    assert.equal(app.doc.activeElement, app.$('#pf-continue'));
   });
 
   it('starts straight away when the box is not ticked', async () => {
