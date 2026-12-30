@@ -174,6 +174,8 @@ pub struct Tags {
     /// Whether a cover picture comes with it.
     pub cover: bool,
     pub chapters: Vec<Chapter>,
+    /// Whether the picture starts after time zero.
+    pub late_picture: bool,
 }
 
 impl Tags {
@@ -282,7 +284,14 @@ fn parse(json: &[u8]) -> Tags {
             title: tag(c, "title"),
         })
         .collect();
+    let late_picture = found["streams"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+        .is_some_and(|s| seconds(&s["start_time"]) > 0.05);
     Tags {
+        late_picture,
         mp4,
         file,
         tracks,
@@ -297,7 +306,7 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
     probe
         .args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
-            "format=format_name,start_time:format_tags:stream=codec_type,codec_name:stream_tags\
+            "format=format_name,start_time:format_tags:stream=codec_type,codec_name,start_time:stream_tags\
              :stream_disposition:chapter=start_time,end_time:chapter_tags",
         )
         .args(crate::late_tracks::input_args(path))

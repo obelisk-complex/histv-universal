@@ -214,10 +214,13 @@ pub async fn verify(
     }
     sink.check_progress("Checking the subtitles", 0.0);
     let (from, to): (Vec<usize>, Vec<usize>) = converted.into_iter().unzip();
-    let had = crate::subtitles::extract(check.source, &from, control).await?;
-    let has = crate::subtitles::extract(check.output, &to, control).await?;
+    let film = |scan: &Scan| scan.film_start() - scan.start_time;
+    let had = crate::subtitles::extract_on_film_clock(check.source, &from, film(&source), control)
+        .await?;
+    let has =
+        crate::subtitles::extract_on_film_clock(check.output, &to, film(&output), control).await?;
     for (had, has) in had.iter().zip(&has) {
-        crate::subtitles::every_line_shown(had, has)?;
+        crate::subtitles::every_line_shown_on_film_clock(had, has)?;
     }
     Ok(())
 }
@@ -439,6 +442,15 @@ impl Scan {
         ["video", "audio", "subtitle"]
             .into_iter()
             .flat_map(|k| self.kind(k))
+    }
+
+    /// Where the sound starts, or the picture of a silent film. An encode may
+    /// fill the picture out back to the file's start, never the sound.
+    fn film_start(&self) -> f64 {
+        let first = |kind| self.kind(kind).filter_map(|s| s.first).reduce(f64::min);
+        first("audio")
+            .or_else(|| first("video"))
+            .unwrap_or(self.start_time)
     }
 
     /// The subtitle tracks in the order ffmpeg numbers them.
@@ -1052,7 +1064,7 @@ pub(crate) const BITMAP_SUBTITLES: [&str; 4] =
     ["hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub"];
 
 /// The source's text subtitle tracks that the output holds in another format,
-/// each as its number among the subtitle tracks of the source and the output.
+/// or in MP4's timed text, which is always written anew, each as its number among the subtitle tracks of the source and the output.
 fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<(usize, usize)> {
     let bitmap = |s: &Stream| BITMAP_SUBTITLES.contains(&s.codec.as_str());
     // Picture subtitles left out of the output take no place there.
@@ -1063,7 +1075,7 @@ fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<(usize, usize)>
         .enumerate()
         .filter(|(_, a)| !(left_out && bitmap(a)))
         .zip(output.subtitles().into_iter().enumerate())
-        .filter(|((_, a), (_, b))| a.codec != b.codec && !bitmap(a))
+        .filter(|((_, a), (_, b))| (a.codec != b.codec || b.codec == "mov_text") && !bitmap(a))
         .map(|((n, _), (m, _))| (n, m))
         .collect()
 }

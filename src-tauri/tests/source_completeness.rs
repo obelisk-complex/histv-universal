@@ -1996,32 +1996,6 @@ fn late_start(path: &Path, offset: &str, cues: &str) {
     std::fs::remove_file(srt).unwrap();
 }
 
-/// ffmpeg writes such a cue at a negative time and stretches the lines after
-/// it.
-#[test]
-fn a_cue_before_a_late_starting_mp4_film_keeps_the_original() {
-    if !setup() {
-        return;
-    }
-    let later = "2\n00:00:05,000 --> 00:00:06,000\nINFILM\n\n";
-    for (offset, first) in [
-        ("10", "1\n00:00:03,000 --> 00:00:04,000\nEARLY\n\n"),
-        ("2", "1\n00:00:00,200 --> 00:00:01,200\nEARLY\n\n"),
-        ("2", "1\n00:00:01,000 --> 00:00:04,000\nSTRADDLE\n\n"),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("l.mp4");
-        let cues = if offset == "10" {
-            format!("{first}2\n00:00:12,000 --> 00:00:13,000\nINFILM\n\n")
-        } else {
-            format!("{first}{later}")
-        };
-        late_start(&src, offset, &cues);
-        let s = settings("replace", dir.path(), ENCODE);
-        assert_original_kept(&src, &s, "Original kept: ");
-    }
-}
-
 #[test]
 fn a_late_starting_film_whose_cues_survive_is_still_replaced() {
     if !setup() {
@@ -2418,4 +2392,70 @@ fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
     let why = rt.block_on(histv_lib::completeness::verify(&check, &control, &sink));
     let why = why.unwrap_err();
     assert!(why.contains("does not decode"), "{why}");
+}
+
+/// Each subtitle line of `path` as seconds from the film's start to where it
+/// appears and leaves.
+fn lines_on_film(path: &Path) -> Vec<(f64, f64)> {
+    let entries = |select: &str, entries: &str| {
+        let out = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", select, "-of", "csv=p=0"])
+            .args(["-show_entries", entries])
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // The last packet of a track may have no length.
+    let number = |v: &str| v.trim().parse::<f64>().ok();
+    let film = entries("a:0", "stream=start_time");
+    let film = film.lines().next().unwrap().trim_end_matches(',');
+    let film = number(film).unwrap();
+    entries("s:0", "packet=pts_time,duration_time,size")
+        .lines()
+        .filter_map(|l| {
+            let mut fields = l.split(',');
+            let (at, length) = (number(fields.next()?)?, number(fields.next()?)?);
+            // Two bytes is MP4's empty sample.
+            (number(fields.next()?)? > 2.0).then_some((at - film, at - film + length))
+        })
+        .collect()
+}
+
+#[test]
+fn timed_text_keeps_its_time_where_the_first_line_is_before_the_film() {
+    if !setup() {
+        return;
+    }
+    let (early, straddle) = ("00:00:02,400", "00:00:04,000");
+    for (offset, first, until) in [
+        ("2", "00:00:00,200", "00:00:01,200"),
+        ("2", "00:00:01,000", straddle),
+        ("2", "00:00:01,600", early),
+        ("2", "00:00:01,900", early),
+        ("10", "00:00:03,000", "00:00:04,000"),
+    ] {
+        let later = if offset == "10" { 12 } else { 5 };
+        let cues = format!(
+            "1\n{first} --> {until}\nEARLY\n\n\
+             2\n00:00:{later:02},000 --> 00:00:{:02},000\nINFILM\n\n",
+            later + 1
+        );
+        for threshold in [ENCODE, COPY] {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("l.mp4");
+            late_start(&src, offset, &cues);
+            let before = lines_on_film(&src);
+            let bytes = std::fs::read(&src).unwrap();
+            let s = settings("replace", dir.path(), threshold);
+            let (_, log) = run(&src, &s, false);
+            assert!(std::fs::read(&src).unwrap() != bytes, "{first}: {log}");
+            let after = lines_on_film(&src);
+            assert_eq!(after.len(), before.len(), "{first}: {after:?}");
+            for (a, b) in before.iter().zip(&after) {
+                let off = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+                assert!(off < 0.1, "{first}: {before:?} became {after:?}");
+            }
+        }
+    }
 }
