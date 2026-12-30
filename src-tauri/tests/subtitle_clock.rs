@@ -21,9 +21,7 @@ fn ffmpeg(args: &[&str], out: &Path) {
     );
 }
 
-/// Replaces `src` with a file in `container` and returns it with the log.
-fn convert(home: &Path, src: &Path, flags: &[&str], container: &str) -> (PathBuf, String) {
-    let before = std::fs::read(src).unwrap();
+fn run(home: &Path, src: &Path, flags: &[&str], container: &str) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_histv-cli"))
         .args(["--overwrite", "yes", "--fallback", "yes"])
         .args(["--save-log", "false", "--output-mode", "replace"])
@@ -35,11 +33,17 @@ fn convert(home: &Path, src: &Path, flags: &[&str], container: &str) -> (PathBuf
         .current_dir(home)
         .output()
         .unwrap();
-    let log = format!(
+    format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
-    );
+    )
+}
+
+/// Replaces `src` with a file in `container` and returns it with the log.
+fn convert(home: &Path, src: &Path, flags: &[&str], container: &str) -> (PathBuf, String) {
+    let before = std::fs::read(src).unwrap();
+    let log = run(home, src, flags, container);
     let new = src.with_extension(container);
     let replaced = std::fs::read(&new).is_ok_and(|now| now != before);
     assert!(replaced && (new == src || !src.exists()), "{log}");
@@ -130,7 +134,10 @@ fn cut_with(dir: &Path, lead: f64, sound: bool, cues: &str) -> PathBuf {
     let subs = subs.to_str().unwrap();
     // Long enough to outlast the text track's length, which ffmpeg 8.1
     // overstates in a cut file.
-    let mut args = vec!["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:d=20"];
+    // The top half states the frame's number as two shades of grey.
+    let numbered = "testsrc=size=320x240:rate=25:d=20,format=yuv420p,geq=cb='cb(X,Y)':cr='cr(X,Y)'\
+        :lum='if(gt(Y,H/2),lum(X,Y),if(lt(X,W/2),16+mod(N,25)*8,16+floor(N/25)*8))'";
+    let mut args = vec!["-f", "lavfi", "-i", numbered];
     args.extend(["-f", "lavfi", "-i", "sine=d=20", "-i", subs]);
     args.extend(["-map", "0:v", "-map", "2:s", "-c:s", "mov_text"]);
     if sound {
@@ -149,6 +156,69 @@ fn cut_with(dir: &Path, lead: f64, sound: bool, cues: &str) -> PathBuf {
     std::fs::remove_file(whole).unwrap();
     assert!(packets(&src, "v:0").iter().any(|p| !p.3), "nothing hidden");
     src
+}
+
+/// The pictures a player shows: how many, the number of the first, and when it
+/// appears after the first sound.
+fn shown_pictures(path: &Path) -> (usize, usize, f64) {
+    let run = |args: &[&str]| {
+        Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "info", "-copyts", "-i"])
+            .arg(path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let start = |log: &[u8]| -> f64 {
+        let log = String::from_utf8_lossy(log);
+        let after = log.split_once("pts_time:").unwrap().1;
+        after.split_whitespace().next().unwrap().parse().unwrap()
+    };
+    let small = "format=yuv420p,crop=iw:ih/2:0:0,scale=4:2:flags=area,showinfo";
+    let pictures = |sync: &str| {
+        #[rustfmt::skip]
+        let out = run(&["-map", "0:v:0", sync, "passthrough", "-vf", small,
+            "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"]);
+        out
+    };
+    // ffmpeg 4.4 has no `-fps_mode`, and ffmpeg 9 no `-vsync`.
+    let mut video = pictures("-fps_mode");
+    if video.stdout.is_empty() {
+        video = pictures("-vsync");
+    }
+    let shade = |v: u8| (f64::from(v) - 16.0) / 8.0;
+    let first = shade(video.stdout[0]).round() + 25.0 * shade(video.stdout[3]).round();
+    let sounds = run(&["-map", "0:a:0?", "-af", "ashowinfo", "-f", "null", "-"]);
+    let sound = String::from_utf8_lossy(&sounds.stderr);
+    let sound = if sound.contains("pts_time:") {
+        start(&sounds.stderr)
+    } else {
+        0.0
+    };
+    // Twelve bytes a 4x2 picture.
+    let count = video.stdout.len() / 12;
+    (count, first as usize, start(&video.stderr) - sound)
+}
+
+/// Stream copy and encode to MP4 of a cut file show what the source shows.
+#[test]
+fn a_cut_file_stays_cut_in_mp4() {
+    for (lead, sound) in [(0.32, true), (0.92, true), (0.32, false)] {
+        for flags in [ENCODE, COPY] {
+            let Some((home, dir)) = case() else { return };
+            let src = cut(dir.path(), lead, sound);
+            let had = shown_pictures(&src);
+            let lines_had = lines(&src, false);
+            let flags = [flags, &["--audio-cap", "640"]].concat();
+            let (new, log) = convert(home.path(), &src, &flags, "mp4");
+            let has = shown_pictures(&new);
+            assert_eq!((had.0, had.1), (has.0, has.1), "{lead} {sound}: {log}");
+            assert!((had.2 - has.2).abs() < 0.05, "{had:?} {has:?}: {log}");
+            // ffmpeg 8.1 ends the last line with the film, so starts only.
+            let starts = |l: Vec<(f64, f64)>| l.iter().map(|l| (l.0, l.0)).collect::<Vec<_>>();
+            same_times(&starts(lines_had), &starts(lines(&new, false)), &log);
+        }
+    }
 }
 
 fn case() -> Option<(tempfile::TempDir, tempfile::TempDir)> {
@@ -186,16 +256,25 @@ fn a_cut_file_with_sound_is_converted_with_its_lines_in_place() {
 }
 
 #[test]
-fn a_cut_through_a_line_on_screen_leaves_every_line_at_its_time() {
+fn a_cut_through_a_line_on_screen_keeps_the_original_or_every_line_in_place() {
     let cues = "1\n00:00:05,200 --> 00:00:06,500\nONSCREEN\n\n\
                 2\n00:00:12,000 --> 00:00:12,800\nSECOND\n";
     let encode = [ENCODE, &["--audio-cap", "64"]].concat();
-    for (flags, container) in [(&encode[..], "mp4"), (&encode, "mkv"), (COPY, "mp4")] {
+    let Some((home, dir)) = case() else { return };
+    let src = cut_with(dir.path(), 1.1, true, cues);
+    let had = lines(&src, false);
+    let (new, log) = convert(home.path(), &src, &encode, "mkv");
+    same_times(&had, &lines(&new, true), &log);
+    // MP4 has no way to keep both the lines and the cut.
+    for flags in [&encode[..], COPY] {
         let Some((home, dir)) = case() else { return };
         let src = cut_with(dir.path(), 1.1, true, cues);
-        let had = lines(&src, flags == COPY);
-        let (new, log) = convert(home.path(), &src, flags, container);
-        same_times(&had, &lines(&new, true), &log);
+        let before = std::fs::read(&src).unwrap();
+        let log = run(home.path(), &src, flags, "mp4");
+        assert!(std::fs::read(&src).unwrap() == before, "{log}");
+        let why =
+            "Original kept: the output shows the subtitle line \"ONSCREEN\" at the wrong time";
+        assert!(log.contains(why), "{log}");
     }
 }
 

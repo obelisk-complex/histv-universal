@@ -5435,9 +5435,9 @@ async fn tag_args(source: &str, ext: &str) -> Vec<String> {
     let mut args = crate::tags::carry_args(&tags, mp4);
     if !mp4 {
         args.extend(timed_text_args(&tags));
-    } else if (tags.late_picture || tags.hidden_start) && writes_timed_text(&tags) {
+    } else if tags.late_picture && !tags.hidden_start && writes_timed_text(&tags) {
         // A line timed before the picture would otherwise move every line
-        // early.
+        // early. With hidden packets this would show them again.
         args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
         // With no sound, ffmpeg 4.4 and 6.1 repeat the first picture back to
         // the file's start. ffmpeg 9 refuses `-vsync`.
