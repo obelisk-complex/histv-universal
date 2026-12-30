@@ -16,6 +16,7 @@
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
 //! - copied AAC keeps its sample rates;
+//! - AAC that changes sample rate keeps all of its sound when encoded;
 //! - the output decodes.
 //!
 //! Anything that cannot be read or measured keeps the source. What a conversion
@@ -956,14 +957,21 @@ async fn same_picture_changes(
     Ok(())
 }
 
-/// Each sample rate audio track `n` of `path` decodes to.
+/// What an audio track decodes to: each sample rate, and the seconds of sound.
+#[derive(Debug, Default, Clone)]
+struct Sound {
+    rates: Vec<u32>,
+    secs: f64,
+}
+
+/// What audio track `n` of `path` decodes to.
 async fn sample_rates(
     check: &Check<'_>,
     path: &Path,
     n: usize,
     control: &dyn BatchControl,
     mut meter: Meter<'_>,
-) -> Result<Vec<u32>, String> {
+) -> Result<Sound, String> {
     let mut cmd = crate::ffmpeg::ffmpeg_command();
     cmd.args(["-v", "info", "-nostdin", "-nostats", "-progress", "pipe:1"]);
     if check.threads > 0 {
@@ -976,14 +984,21 @@ async fn sample_rates(
         .args(["-f", "null", "-"]);
     below_normal(&mut cmd, check.low_priority);
     // ffprobe gives no rate for a frame; this filter logs it.
-    let note = |found: &mut Vec<u32>, line: &str| {
-        let rate = line
-            .starts_with("[Parsed_ashowinfo")
-            .then(|| line.split_whitespace())
-            .and_then(|mut words| words.find_map(|w| w.strip_prefix("rate:")?.parse().ok()));
-        if let Some(rate) = rate.filter(|r| !found.contains(r)) {
-            found.push(rate);
+    let note = |found: &mut Sound, line: &str| {
+        if !line.starts_with("[Parsed_ashowinfo") {
+            return;
         }
+        let value = |key| {
+            let mut words = line.split_whitespace();
+            words.find_map(|w| w.strip_prefix(key)?.parse::<u32>().ok())
+        };
+        let Some(rate) = value("rate:").filter(|r| *r > 0) else {
+            return;
+        };
+        if !found.rates.contains(&rate) {
+            found.rates.push(rate);
+        }
+        found.secs += f64::from(value("nb_samples:").unwrap_or(0)) / f64::from(rate);
     };
     let each = |line: &str| meter.progress(line);
     let (status, found) =
@@ -1020,12 +1035,14 @@ pub(crate) async fn audio_rates(
     };
     let read =
         async { sample_rates(&check, path, n, control, Meter::new(&check, sink, step)).await };
-    once(path, format!("rates {n}"), control, read).await
+    let found = once(path, format!("rates {n}"), control, read).await?;
+    Ok(found.rates)
 }
 
-/// `Err` when a track of AAC changes sample rate partway and its copy does not.
-/// The copy keeps every packet but states one rate over them all, and between
-/// close rates such as 48 and 44.1 kHz it decodes without an error.
+/// `Err` when a track of AAC changes sample rate partway and its copy does not,
+/// or its encode holds less sound. The copy keeps every packet but states one
+/// rate over them all, and between close rates such as 48 and 44.1 kHz it
+/// decodes without an error.
 async fn same_sample_rates(
     check: &Check<'_>,
     source: &Scan,
@@ -1037,19 +1054,25 @@ async fn same_sample_rates(
     let tracks = source.sound().zip(output.sound());
     for ((n, a), (m, b)) in tracks {
         let copied = !check.encoded_audio.contains(&n);
-        if !(copied && a.codec.starts_with("aac") && a.codec == b.codec) {
+        if !a.codec.starts_with("aac") || copied && a.codec != b.codec {
             continue;
         }
         let meter = Meter::new(check, sink, "Checking the original's sample rate");
         let read = sample_rates(check, check.source, n, control, meter);
         let had = once(check.source, format!("rates {n}"), control, read).await?;
-        if had.len() < 2 {
+        if had.rates.len() < 2 {
             continue;
         }
         let meter = Meter::new(check, sink, "Checking the new file's sample rate");
         let has = sample_rates(check, check.output, m, control, meter).await?;
-        if had.iter().any(|r| !has.contains(r)) {
+        if copied && had.rates.iter().any(|r| !has.rates.contains(r)) {
             return Err("the original changes sample rate partway and the output does not".into());
+        }
+        if !copied && has.secs + TOLERANCE_SECS < had.secs {
+            return Err(format!(
+                "the new file holds {:.1}s of sound and the original {:.1}s",
+                has.secs, had.secs
+            ));
         }
     }
     Ok(())

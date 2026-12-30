@@ -2576,13 +2576,19 @@ const SOUND_ENCODED: [&str; 10] = [
 
 /// Four seconds of AAC at each of `rates`, in one transport stream.
 fn rate_change(path: &Path, rates: [&str; 2]) {
+    rate_change_late(path, rates, "0");
+}
+
+/// The same, with the sound `late` seconds behind the picture.
+fn rate_change_late(path: &Path, rates: [&str; 2], late: &str) {
     let mut whole = Vec::new();
     for (rate, offset) in rates.iter().zip(["0", "4"]) {
         let part = path.with_file_name("part.ts");
         let status = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg("testsrc2=s=640x360:r=25:d=4")
-            .args(["-f", "lavfi", "-i", "sine=d=4", "-c:v", "libx264"])
+            .args(["-itsoffset", late, "-f", "lavfi", "-i", "sine=d=4"])
+            .args(["-c:v", "libx264"])
             .args(["-c:a", "aac", "-ac", "2", "-ar", rate])
             .args(["-output_ts_offset", offset])
             .arg(&part)
@@ -2679,4 +2685,110 @@ fn uneven_and_restarting_picture_times_are_not_refused() {
             assert_eq!(checked(&src, &out), Ok(()), "{} {ext}", src.display());
         }
     }
+}
+
+/// Sound dropped from inside the track leaves it as long as before.
+#[test]
+fn sound_lost_from_aac_that_changes_sample_rate_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (src, out) = (dir.path().join("r.ts"), dir.path().join("o.mkv"));
+    rate_change(&src, ["48000", "44100"]);
+    let args = [
+        "-map",
+        "0:v",
+        "-map",
+        "0:a",
+        "-c:v",
+        "copy",
+        "-af",
+        "aselect='not(between(t,2,3.5))'",
+        "-c:a",
+        "aac",
+        "-ar",
+        "48000",
+    ];
+    converted(&src, &args, &out);
+    let refused = checked(&src, &out);
+    assert!(
+        refused.as_ref().is_err_and(|e| e.contains("of sound")),
+        "{refused:?}"
+    );
+}
+
+/// The picture keeps its times and the sound its speed, copied or encoded, in
+/// both directions of the change.
+#[test]
+fn a_change_of_sample_rate_leaves_the_picture_where_it_was() {
+    if !setup() {
+        return;
+    }
+    for (rates, ext, threshold, late) in [
+        (["24000", "48000"], "mkv", ENCODE, "0"),
+        (["24000", "48000"], "mkv", COPY, "0"),
+        (["24000", "48000"], "mp4", COPY, "0"),
+        (["22050", "44100"], "mp4", ENCODE, "0"),
+        (["48000", "24000"], "mkv", COPY, "0"),
+        (["24000", "48000"], "mkv", ENCODE, "0.4"),
+        (["24000", "48000"], "mp4", COPY, "-0.4"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("r.ts");
+        rate_change_late(&src, rates, late);
+        let had = picture_times(&src);
+        let were = first_time(&src, "a:0") - first_time(&src, "v:0");
+        let mut s = settings("replace", dir.path(), threshold);
+        s.output_container = ext.to_string();
+        let folder = assert_converted(&src, s);
+        for out in [folder.path(), dir.path()] {
+            let out = out.join("r").with_extension(ext);
+            let has = picture_times(&out);
+            let span = |t: &[f64]| t[t.len() - 1] - t[0];
+            let gap = |t: &[f64]| t.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+            let case = format!("{rates:?} {ext} {threshold} {late}");
+            assert!(
+                (span(&has) - span(&had)).abs() < 0.1,
+                "{case}: {}",
+                span(&has)
+            );
+            assert!(gap(&has) < 0.07, "{case}: {}", gap(&has));
+            let (length, tones) = tone(&out, &[(1.0, 3.0), (5.0, 7.0)]);
+            assert!((length - 8.0).abs() < 0.3, "{case}: {length}");
+            assert!(
+                tones.iter().all(|t| (t - 440.0).abs() < 5.0),
+                "{case}: {tones:?}"
+            );
+            // Sound and picture begin together, as in the original.
+            let apart = first_time(&out, "a:0") - first_time(&out, "v:0");
+            assert!((apart - were).abs() < 0.05, "{case}: {apart} {were}");
+        }
+    }
+}
+
+/// When each picture of `path` is shown, in order.
+fn picture_times(path: &Path) -> Vec<f64> {
+    let mut times = packet_times(path, "v:0");
+    times.sort_by(f64::total_cmp);
+    times
+}
+
+fn first_time(path: &Path, stream: &str) -> f64 {
+    packet_times(path, stream)
+        .into_iter()
+        .fold(f64::MAX, f64::min)
+}
+
+fn packet_times(path: &Path, stream: &str) -> Vec<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split(',').next()?.parse().ok())
+        .collect()
 }
