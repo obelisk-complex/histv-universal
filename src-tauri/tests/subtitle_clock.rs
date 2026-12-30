@@ -118,9 +118,13 @@ const COPY: &[&str] = &["-b", "100"];
 /// MP4 with timed text cut without re-encoding, `lead` seconds of picture and
 /// sound hidden before its start.
 fn cut(dir: &Path, lead: f64, sound: bool) -> PathBuf {
-    let subs = dir.join("s.srt");
     let cues = "1\n00:00:06,000 --> 00:00:07,000\nFIRST\n\n\
                 2\n00:00:08,000 --> 00:00:09,000\nSECOND\n";
+    cut_with(dir, lead, sound, cues)
+}
+
+fn cut_with(dir: &Path, lead: f64, sound: bool, cues: &str) -> PathBuf {
+    let subs = dir.join("s.srt");
     std::fs::write(&subs, cues).unwrap();
     let whole = dir.join("whole.mp4");
     let subs = subs.to_str().unwrap();
@@ -179,6 +183,20 @@ fn a_cut_file_with_sound_is_converted_with_its_lines_in_place() {
     }
 }
 
+#[test]
+fn a_cut_through_a_line_on_screen_leaves_every_line_at_its_time() {
+    let cues = "1\n00:00:05,200 --> 00:00:06,500\nONSCREEN\n\n\
+                2\n00:00:08,000 --> 00:00:09,000\nSECOND\n";
+    let encode = [ENCODE, &["--audio-cap", "64"]].concat();
+    for (flags, container) in [(&encode[..], "mp4"), (&encode, "mkv"), (COPY, "mp4")] {
+        let Some((home, dir)) = case() else { return };
+        let src = cut_with(dir.path(), 1.1, true, cues);
+        let had = lines(&src, flags == COPY);
+        let (new, log) = convert(home.path(), &src, flags, container);
+        same_times(&had, &lines(&new, true), &log);
+    }
+}
+
 /// MKV whose first line, at 0.2 s, comes before its picture and sound.
 fn line_before_the_film(dir: &Path, picture: &str, sound: Option<&str>) -> PathBuf {
     let subs = dir.join("s.srt");
@@ -219,5 +237,27 @@ fn a_line_before_the_film_keeps_its_time_from_matroska_into_mp4() {
         let had = lines(&src, true);
         let (new, log) = convert(home.path(), &src, flags, "mp4");
         same_times(&had, &lines(&new, true), &log);
+    }
+}
+
+/// Good files must not be taken for ones whose lines come up early.
+#[test]
+fn lines_that_overlap_repeat_or_touch_do_not_keep_the_original() {
+    let cues = "1\n00:00:00,500 --> 00:00:02,000\nUNDER\n\n\
+                2\n00:00:01,000 --> 00:00:01,500\nOVER\n\n\
+                3\n00:00:02,000 --> 00:00:02,500\nAGAIN\n\n\
+                4\n00:00:02,500 --> 00:00:03,000\nAGAIN\n\n\
+                5\n00:00:03,500 --> 00:00:04,000\nAGAIN\n\n\
+                6\n00:00:03,700 --> 00:00:04,500\nAGAIN\n";
+    for flags in [ENCODE, COPY] {
+        let Some((home, dir)) = case() else { return };
+        let subs = dir.path().join("s.srt");
+        std::fs::write(&subs, cues).unwrap();
+        let src = dir.path().join("film.mkv");
+        let mut args = vec!["-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:d=5"];
+        args.extend(["-i", subs.to_str().unwrap(), "-map", "0:v", "-map", "1:s"]);
+        args.extend(["-c:s", "srt", "-c:v", "libx264", "-crf", "4"]);
+        ffmpeg(&args, &src);
+        convert(home.path(), &src, flags, "mp4");
     }
 }

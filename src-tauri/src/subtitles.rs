@@ -103,7 +103,8 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Every line of `source` is on screen in `output` for all of its own time.
+/// Every line of `source` is on screen in `output` for all of its own time, and
+/// no line comes up before its time.
 pub fn every_line_shown(source: &[Cue], output: &[Cue]) -> Result<(), String> {
     shown_from(0, 0.0, source, output)
 }
@@ -122,12 +123,29 @@ pub(crate) fn shown_from(
     let secs = |ms: u64| (ms as f64 - zero as f64) / 1000.0;
     let mut output: Vec<(&Cue, Vec<String>)> = output.iter().map(|c| (c, words(&c.text))).collect();
     output.sort_by_key(|(c, _)| c.from);
-    for cue in source {
-        for line in words(&cue.text) {
+    let said: Vec<(&Cue, Vec<String>)> = source.iter().map(|c| (c, words(&c.text))).collect();
+    // Each showing of a line starts while the source has those words up.
+    for (other, lines) in &output {
+        for line in lines {
+            let mut held = said.iter().filter(|(_, had)| had.contains(line)).peekable();
+            let explained = held.peek().is_none()
+                || held.any(|(cue, _)| {
+                    other.from + TOLERANCE_MS >= moved(cue.from)
+                        && other.from <= moved(cue.to) + TOLERANCE_MS
+                });
+            if !explained {
+                return Err(format!(
+                    "the output shows the subtitle line \"{line}\" at the wrong time"
+                ));
+            }
+        }
+    }
+    for (cue, had) in &said {
+        for line in had {
             let (from, to) = (moved(cue.from), moved(cue.to));
             let mut shown_to = from;
             for (other, lines) in &output {
-                if other.from <= shown_to + TOLERANCE_MS && lines.contains(&line) {
+                if other.from <= shown_to + TOLERANCE_MS && lines.contains(line) {
                     shown_to = shown_to.max(other.to);
                 }
             }
@@ -766,6 +784,35 @@ mod tests {
         assert!(!overlap(&merged));
         assert_eq!(every_line_shown(&source, &merged), Ok(()));
         assert_eq!(merged[1], cue(2000, 3000, "one\n<i>two</i>"));
+    }
+
+    #[test]
+    fn a_line_that_comes_up_early_keeps_the_original() {
+        let source = [cue(5000, 6000, "one"), cue(8000, 9000, "two")];
+        let early = [cue(3900, 6000, "one"), cue(8000, 9000, "two")];
+        assert!(every_line_shown(&source, &early).is_err());
+        let moved = [cue(3900, 4900, "one"), cue(8000, 9000, "two")];
+        assert!(every_line_shown(&source, &moved).is_err());
+        // Said again later, and early there.
+        let again = [cue(1000, 2000, "one"), cue(5000, 6000, "one")];
+        let soon = [cue(1000, 2000, "one"), cue(3900, 6000, "one")];
+        assert!(every_line_shown(&again, &soon).is_err());
+    }
+
+    #[test]
+    fn lines_that_overlap_repeat_or_touch_are_not_refused() {
+        for source in [
+            vec![cue(1000, 5000, "one"), cue(2000, 6000, "two")],
+            vec![cue(1000, 2000, "yes"), cue(3000, 4000, "yes")],
+            vec![cue(1000, 2000, "yes"), cue(2000, 3000, "yes")],
+            vec![cue(1000, 2000, "one"), cue(2000, 3000, "two")],
+            vec![cue(1000, 9000, "one"), cue(2000, 3000, "one")],
+            vec![cue(1000, 5000, "one\ntwo"), cue(2000, 3000, "one")],
+        ] {
+            assert_eq!(every_line_shown(&source, &source), Ok(()), "{source:?}");
+            let merged = merge(&source);
+            assert_eq!(every_line_shown(&source, &merged), Ok(()), "{source:?}");
+        }
     }
 
     #[test]

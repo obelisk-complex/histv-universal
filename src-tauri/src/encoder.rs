@@ -5435,7 +5435,7 @@ async fn tag_args(source: &str, ext: &str) -> Vec<String> {
     let mut args = crate::tags::carry_args(&tags, mp4);
     if !mp4 {
         args.extend(timed_text_args(&tags));
-    } else if tags.late_picture && writes_timed_text(&tags) {
+    } else if (tags.late_picture || tags.hidden_start) && writes_timed_text(&tags) {
         // A line timed before the picture would otherwise move every line
         // early.
         args.extend(["-avoid_negative_ts".into(), "make_zero".into()]);

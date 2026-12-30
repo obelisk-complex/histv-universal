@@ -176,6 +176,9 @@ pub struct Tags {
     pub chapters: Vec<Chapter>,
     /// Whether the picture starts after time zero.
     pub late_picture: bool,
+    /// Whether the file opens with picture or subtitle packets marked not to
+    /// be shown, as a cut MP4 does. Sound's priming packets are marked too.
+    pub hidden_start: bool,
 }
 
 impl Tags {
@@ -290,7 +293,14 @@ fn parse(json: &[u8]) -> Tags {
         .flatten()
         .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
         .is_some_and(|s| seconds(&s["start_time"]) > 0.05);
+    let hidden_start = found["packets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| p["codec_type"] != "audio")
+        .any(|p| p["flags"].as_str().is_some_and(|f| f.contains('D')));
     Tags {
+        hidden_start,
         late_picture,
         mp4,
         file,
@@ -307,8 +317,11 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
         .args(["-v", "error", "-of", "json", "-show_entries"])
         .arg(
             "format=format_name,start_time:format_tags:stream=codec_type,codec_name,start_time:stream_tags\
-             :stream_disposition:chapter=start_time,end_time:chapter_tags",
+             :stream_disposition:chapter=start_time,end_time:chapter_tags\
+             :packet=codec_type,flags",
         )
+        // Hidden packets are timed before zero, so they are among the first.
+        .args(["-read_intervals", "%+#200"])
         .args(crate::late_tracks::input_args(path))
         .arg(path)
         .stdout(std::process::Stdio::piped())
