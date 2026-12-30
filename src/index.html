@@ -454,6 +454,23 @@
       </div>
     </div>
 
+    <!-- ═══ Modal: Start-up notice ═══ -->
+    <div class="modal-overlay" id="modal-start-notice" role="dialog" aria-modal="true" aria-labelledby="modal-start-title" aria-describedby="start-notice-body">
+      <div class="modal-box">
+        <div class="modal-title" id="modal-start-title">Before converting</div>
+        <div class="modal-body">
+          <p id="start-notice-body">Converting a file discards some of its data. Convert one test file and check it before converting the rest. Replace source and Delete source permanently remove the original.</p>
+          <div class="checkbox-row">
+            <input type="checkbox" id="sn-dont-show" />
+            <label for="sn-dont-show">Don't show again</label>
+          </div>
+        </div>
+        <div class="modal-buttons">
+          <button class="btn btn-primary" id="sn-ok">OK</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ═══ Modal: Post-batch countdown ═══ -->
     <div class="modal-overlay" id="modal-countdown" role="dialog" aria-modal="true" aria-labelledby="modal-countdown-title">
       <div class="modal-box">

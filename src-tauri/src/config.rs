@@ -19,6 +19,8 @@ pub struct AppConfig {
     pub delete_source: bool,
     /// "Don't ask again" on the Replace source confirmation.
     pub skip_replace_confirm: bool,
+    /// "Don't show again" on the start-up notice.
+    pub start_notice_dismissed: bool,
     pub save_log: bool,
     pub show_toast: bool,
     pub post_action: String,
@@ -71,6 +73,7 @@ impl Default for AppConfig {
             overwrite: false,
             delete_source: false,
             skip_replace_confirm: false,
+            start_notice_dismissed: false,
             save_log: false,
             show_toast: false,
             post_action: "None".to_string(),
@@ -270,6 +273,16 @@ mod tests {
     }
 
     /// An older config, or one without the key, asks before replacing.
+    #[test]
+    fn the_start_notice_shows_until_dismissed() {
+        let old: AppConfig = serde_json::from_str(r#"{"outputMode":"replace"}"#).unwrap();
+        assert!(!old.start_notice_dismissed);
+        let told: AppConfig = serde_json::from_str(r#"{"startNoticeDismissed":true}"#).unwrap();
+        assert!(serde_json::to_string(&told)
+            .unwrap()
+            .contains(r#""startNoticeDismissed":true"#));
+    }
+
     #[test]
     fn replacing_asks_until_told_not_to() {
         let old: AppConfig = serde_json::from_str(r#"{"outputMode":"replace"}"#).unwrap();

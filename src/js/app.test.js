@@ -50,6 +50,8 @@ const DIALOG_BUTTONS = {
   'modal-replace-confirm': ['#rc-yes', '#rc-no'],
   'modal-preflight': ['#pf-download', '#pf-continue', '#pf-cancel'],
   'modal-unknown-codec': ['#uc-continue', '#uc-cancel'],
+  'modal-start-notice': ['#sn-ok'],
+  'modal-ffmpeg-missing': ['#ffmpeg-dl-yes', '#ffmpeg-dl-no'],
 };
 
 // `replies` overrides what a backend command answers.
@@ -549,6 +551,97 @@ describe('Start-up', () => {
     heard();
     await app.settle();
     assert.equal(app.commands().includes('attach_log_listener'), true);
+  });
+});
+
+describe('The notice before converting', () => {
+  const open = app => app.$('#modal-start-notice').classList.contains('visible');
+  const dismissed = app => app.calls.filter(c => c.command === 'save_config')
+    .map(c => c.args.config.startNoticeDismissed);
+  const started = async (saved = {}, replies = {}) => {
+    const app = loadApp({ replies: { get_config: () => Promise.resolve(saved), ...replies } });
+    await app.run('loadConfig()');
+    return app;
+  };
+  const detected = async (saved) => {
+    const app = await started(saved);
+    await app.emit('encoder-detection-done');
+    return app;
+  };
+  // The page's own start-up, without the parts that need a real page.
+  const boot = async (replies) => {
+    const app = loadApp({ replies });
+    app.run(`loadThemes = setupSplitter = setupQueueButtons = setupSettingsListeners =
+      setupProfiles = setupBottomPanel = setupLogFilters = setupContextMenu = setupDragAndDrop =
+      setupClipboardPaste = setupKeyboardShortcuts = setupDragReorder = setupColumnResize =
+      setupTooltips = setupModalButtons = setupBottomButtons = listenTauriEvents = () => {};`);
+    app.doc.dispatch('DOMContentLoaded');
+    await app.settle();
+    return app;
+  };
+
+  it('is shown at start-up, with OK focused', async () => {
+    const app = await detected({});
+    assert.equal(open(app), true);
+    assert.equal(app.doc.activeElement, app.$('#sn-ok'));
+  });
+
+  it('is shown when the encoders were detected before the page was ready', async () => {
+    const app = await boot({ get_encoder_detection_status: () => Promise.resolve(true) });
+    assert.equal(open(app), true);
+  });
+
+  it('is not shown once dismissed for good', async () => {
+    assert.equal(open(await detected({ startNoticeDismissed: true })), false);
+  });
+
+  it('is dismissed for good, at once, by OK with the box ticked', async () => {
+    const app = await detected({});
+    app.$('#sn-dont-show').checked = true;
+    await app.click('#sn-ok');
+    assert.equal(open(app), false);
+    assert.deepEqual(dismissed(app), [true]);
+  });
+
+  it('comes back next time after OK with the box clear', async () => {
+    const app = await detected({});
+    await app.click('#sn-ok');
+    assert.equal(open(app), false);
+    assert.equal(dismissed(app).includes(true), false);
+  });
+
+  it('comes back next time after Escape, ticked or not', async () => {
+    const app = await detected({});
+    app.$('#sn-dont-show').checked = true;
+    await app.escape();
+    assert.equal(open(app), false);
+    assert.equal(dismissed(app).includes(true), false);
+  });
+
+  it('is shown once per run', async () => {
+    const app = await detected({});
+    await app.click('#sn-ok');
+    await app.emit('encoder-detection-done');
+    assert.equal(open(app), false);
+  });
+
+  it('waits for the missing ffmpeg dialog to close', async () => {
+    const app = await boot({
+      get_encoder_detection_status: () => Promise.resolve(false),
+      get_ffmpeg_missing_status: () => Promise.resolve(true),
+    });
+    assert.equal(app.$('#modal-ffmpeg-missing').classList.contains('visible'), true);
+    assert.equal(open(app), false);
+    app.$('#ffmpeg-dl-no').onclick();
+    assert.equal(open(app), true);
+  });
+
+  it('waits for it too when ffmpeg is found missing later', async () => {
+    const app = await started();
+    await app.emit('ffmpeg-missing');
+    assert.equal(open(app), false);
+    app.$('#ffmpeg-dl-no').onclick();
+    assert.equal(open(app), true);
   });
 });
 

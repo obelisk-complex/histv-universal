@@ -177,6 +177,7 @@
         } catch (e) {
           console.warn('Encoder fetch error:', e);
         }
+        showStartNotice();
       } else {
         // In case ffmpeg-missing fired before listeners were ready
         const ffmpegMissing = await invoke('get_ffmpeg_missing_status');
@@ -204,6 +205,7 @@
             releaseFocusTrap(modal);
             modal.classList.remove('visible');
             encoderSummary.textContent = 'ffmpeg not found - install ffmpeg and restart';
+            showStartNotice();
           };
         }
       }
@@ -236,6 +238,7 @@
         chkOverwrite.checked = cfg.overwrite || false;
         chkDeleteSource.checked = cfg.deleteSource || false;
         skipReplaceConfirm = cfg.skipReplaceConfirm === true;
+        startNoticeDismissed = cfg.startNoticeDismissed === true;
         chkSaveLog.checked = cfg.saveLog || false;
         chkToast.checked = cfg.showToast || false;
         chkAutoClear.checked = cfg.autoClearCompleted || false;
@@ -261,45 +264,48 @@
     // ── Persist config (debounced) ─────────────────────────────────
     function scheduleConfigSave() {
       if (saveDebounce) clearTimeout(saveDebounce);
-      saveDebounce = setTimeout(async () => {
-        try {
-          await invoke('save_config', {
-            config: {
-              theme: selTheme.value || 'Default Dark',
-              outputFolder: txtOutputFolder.value,
-              outputMode: getOutputMode(),
-              outputContainer: 'auto',
-              overwrite: chkOverwrite.checked,
-              deleteSource: chkDeleteSource.checked,
-              skipReplaceConfirm,
-              saveLog: chkSaveLog.checked,
-              showToast: chkToast.checked,
-              autoClearCompleted: chkAutoClear.checked,
-              forceLocal: chkForceLocal.checked,
-              postAction: selPostAction.value,
-              postCountdown: parseInt(numCountdown.value, 10) || 0,
-              postCommand: txtCustomCmd.value,
-              targetBitrate: parseInt(numBitrate.value, 10) || 4,
-              peakMultiplier: getCurrentPeakMultiplier(),
-              qpI: parseInt(numQpI.value, 10) || 20,
-              qpP: parseInt(numQpP.value, 10) || 22,
-              crf: parseInt(numCrf.value, 10) || 20,
-              rateControlMode: getCurrentRcMode(),
-              hdr: chkHdr.checked,
-              precisionMode: chkPrecision.checked,
+      saveDebounce = setTimeout(saveConfig, 600);
+    }
+
+    async function saveConfig() {
+      try {
+        await invoke('save_config', {
+          config: {
+            theme: selTheme.value || 'Default Dark',
+            outputFolder: txtOutputFolder.value,
+            outputMode: getOutputMode(),
+            outputContainer: 'auto',
+            overwrite: chkOverwrite.checked,
+            deleteSource: chkDeleteSource.checked,
+            skipReplaceConfirm,
+            startNoticeDismissed,
+            saveLog: chkSaveLog.checked,
+            showToast: chkToast.checked,
+            autoClearCompleted: chkAutoClear.checked,
+            forceLocal: chkForceLocal.checked,
+            postAction: selPostAction.value,
+            postCountdown: parseInt(numCountdown.value, 10) || 0,
+            postCommand: txtCustomCmd.value,
+            targetBitrate: parseInt(numBitrate.value, 10) || 4,
+            peakMultiplier: getCurrentPeakMultiplier(),
+            qpI: parseInt(numQpI.value, 10) || 20,
+            qpP: parseInt(numQpP.value, 10) || 22,
+            crf: parseInt(numCrf.value, 10) || 20,
+            rateControlMode: getCurrentRcMode(),
+            hdr: chkHdr.checked,
+            precisionMode: chkPrecision.checked,
 			  compatibilityMode: chkCompat.checked,
-              preserveAv1: chkPreserveAv1.checked,
-              fullColour: selFullColour.value,
-              interlaced: selInterlaced.value,
-              threads: parseInt(numThreads.value, 10) || 0,
-              lowPriority: chkLowPriority.checked,
-              logDrawerOpen: bottomPanelBody.classList.contains('open'),
-            }
-          });
-        } catch (e) {
-          console.warn('Config save failed:', e);
-        }
-      }, 600);
+            preserveAv1: chkPreserveAv1.checked,
+            fullColour: selFullColour.value,
+            interlaced: selInterlaced.value,
+            threads: parseInt(numThreads.value, 10) || 0,
+            lowPriority: chkLowPriority.checked,
+            logDrawerOpen: bottomPanelBody.classList.contains('open'),
+          }
+        });
+      } catch (e) {
+        console.warn('Config save failed:', e);
+      }
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -2699,6 +2705,17 @@
         $('#modal-countdown').classList.remove('visible');
       });
 
+      // Escape closes this one by the default case, which saves nothing.
+      $('#sn-ok').addEventListener('click', () => {
+        const modal = $('#modal-start-notice');
+        releaseFocusTrap(modal);
+        modal.classList.remove('visible');
+        if ($('#sn-dont-show').checked) {
+          startNoticeDismissed = true;
+          saveConfig();
+        }
+      });
+
       // Global Escape key handler for modals and context menu
       document.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape') return;
@@ -2750,6 +2767,20 @@
             modal.classList.remove('visible');
         }
       });
+    }
+
+    // ── Start-up notice ──
+    let startNoticeDismissed = false;
+    let startNoticeShown = false;
+
+    // Once per run, and only where no ffmpeg dialog is open.
+    function showStartNotice() {
+      if (startNoticeDismissed || startNoticeShown) return;
+      startNoticeShown = true;
+      const modal = $('#modal-start-notice');
+      modal.classList.add('visible');
+      trapFocusInModal(modal);
+      $('#sn-ok').focus();
     }
 
     // ── Replace-source confirmation (returns promise) ──
@@ -2963,6 +2994,7 @@
         if (chkPrecision.checked) applyPrecisionMode();
         updateRcModeVisibility();
         updateBatchButtons();
+        showStartNotice();
       });
 
       // ffmpeg not found - prompt to download
@@ -2991,6 +3023,7 @@
           releaseFocusTrap(modal);
           modal.classList.remove('visible');
           encoderSummary.textContent = 'ffmpeg not found - install ffmpeg and restart';
+          showStartNotice();
         };
       });
 
