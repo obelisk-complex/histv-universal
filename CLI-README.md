@@ -71,7 +71,7 @@ The target codec is resolved per-file from the source:
 | Anything else (MPEG-2, VP9, etc.) | HEVC |
 | With `--compat` | H.264 (all sources) |
 
-`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video. With replace or delete source, HDR, styling, positions, fonts, colour detail and depth count as lost data: `--data-loss` decides, and its default `keep` keeps the original. With `--container mp4` alone, a file with attached fonts, ASS/SSA subtitles, or SRT or WebVTT lines that set a position, colour or font keeps its original.
+`--compat` writes subtitles into the MP4 as plain timed text: ASS/SSA styling, positioning and attached fonts are not carried, and lines that overlap are merged so each stays up for its full time. It also writes 8-bit 4:2:0 video, and standard range from HDR. None of this keeps the original. With `--container mp4` alone, lines that overlap are not merged, so a file whose lines would be cut short keeps its original.
 
 Then the encoding decision:
 
@@ -95,12 +95,16 @@ When `--hdr` is active (the default for HDR sources), the CLI automatically pres
 | DV without MP4Box | None | Falls back to HDR10 base layer. Warning logged. |
 | HDR10 / HLG | None | Preserved as-is. |
 
-A re-encode that does not keep all of a file's Dolby Vision or HDR10+ metadata never removes the original. This covers a failed or incomplete step, a missing tool, HDR10+ on a Dolby Vision file or with H.264 or AV1 output, HDR10+ with VAAPI and ffmpeg older than 7, and conversion to SDR. A step also fails if its output changes the timing or lacks an audio or subtitle track; Dolby Vision is currently kept only for files with a single AAC track (or no sound) and no subtitles. A Dolby Vision profile 5 stream copy into MP4 is treated the same way, because its MP4 sample entry is not kept.
+A re-encode that cannot keep the Dolby Vision of a file with no usable base picture (profile 5, or a base layer not labelled as HDR or standard range) never removes the original. A Dolby Vision profile 5 stream copy into MP4 is treated the same way, because its MP4 sample entry is not kept, as is a file that cannot be read through to look for HDR10+.
+
+Dynamic metadata that cannot be kept is otherwise left out. A step fails if its output changes the timing or lacks an audio or subtitle track; Dolby Vision is currently kept only for files with a single AAC track (or no sound) and no subtitles.
 
 - `--output-mode replace`: nothing is replaced, no output is left, the file is shown as `Not converted` and counts as failed.
 - `--output-mode folder` or `beside`: the output is written with a warning and the file is shown as `Metadata lost`. `--delete-source` and `--disk-limit` do not delete its source.
 
-Before `--output-mode replace` or `--delete-source` removes an original, the whole original is decoded and compared with the output. On a read error, a short output, a missing track or a lost forced subtitle flag, the original is kept, the file is shown as `Original kept`, and it counts as failed.
+Converting a file discards some of its data. `--output-mode replace` and `--delete-source` remove the original even though the new file may not keep tags, chapters, captions, cover art, attachments, data tracks, subtitle styling, transparency, 3D layout, audio channels and sample rate, colour detail, bit depth, HDR, HDR10+, and Dolby Vision where an HDR10, HLG or standard-range picture remains without it. Convert one test file and check it before converting the rest.
+
+Before removing an original, the CLI decodes the original and the new file and compares them. The original is kept, the file is shown as `Original kept`, and it counts as failed, if the original has read errors or ends before its declared length; the output does not decode, is shorter, lacks a video or audio track, a text subtitle track or a subtitle line (picture subtitles cannot go into MP4), loses a forced subtitle flag, plays sound at the wrong speed, changes the picture's size or shape, or loses interlacing or its field order; the output is not rotated or mirrored as the original is; or a check could not run or was cancelled.
 
 The dry-run table shows each file's source size, estimated output size, resolution, HDR type (DV8, HDR10+, HDR10, HLG, SDR), source bitrate, and target bitrate. Warnings are logged before encoding starts if any files won't get their best-possible treatment.
 
@@ -134,9 +138,8 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | `--no-hdr` | | Convert HDR to SDR with proper tonemapping |
 | `--compat` | | Force H.264/MP4/AC3 for maximum device compatibility. Conflicts with `--preserve-av1`. |
 | `--preserve-av1` | | Keep AV1 sources as AV1 instead of converting to HEVC. Conflicts with `--compat`. |
-| `--full-colour` | `preserve` | Source with more colour detail than 4:2:0 (4:2:2, 4:4:4, RGB) and a GPU encoder chosen. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. `fast` encodes on the GPU: fast, loses half to 75% of the colour data. |
+| `--full-colour` | `fast` | Source with more colour detail than 4:2:0 (4:2:2, 4:4:4, RGB) and a GPU encoder chosen. `fast` encodes on the GPU: fast, loses half to 75% of the colour data. `preserve` encodes on the CPU: preserves all colour data, takes longer than the GPU. |
 | `--interlaced` | `h264` | Interlaced source headed for HEVC or AV1, which drop the interlaced label. `h264`: stays interlaced, larger file. `keep-codec`: smaller file, but moving edges can show comb-shaped lines. `skip`: the file is not converted. |
-| `--data-loss` | `keep` | With replace or delete source, a file that would lose extra data (HDR converted to SDR by `--no-hdr` or `--compat`, the HDR brightness limits where the encoder cannot write them, Dolby Atmos or DTS:X on a re-encoded track, sound above 48 kHz on a track whose new format cannot hold it, colour detail, captions, transparency, subtitle styling, positions, colours and forced marks, a field order that changes partway, picture subtitles in MP4, track names and tags, Dolby Vision, HDR10+, 3D layout, data tracks, attached files). `keep`: writes a new file and keeps the original. `convert`: goes ahead and loses it. `skip`: the file is not converted. |
 
 </details>
 
@@ -156,10 +159,10 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-o, --output <DIR>` | `./output` | Where to save encoded files |
-| `--output-mode <MODE>` | `folder` | `folder` (use --output), `beside` (subfolder next to each input), `replace` (swap the original) |
+| `--output-mode <MODE>` | `folder` | `folder` (use --output), `beside` (subfolder next to each input), `replace` (swap the original once the new file passes [its checks](#dolby-vision-and-hdr10)) |
 | `--container <FMT>` | `auto` | `auto` (preserve source: MKV/MP4/MOV kept, others become MKV), `mkv`, `mp4` |
 | `--overwrite <POLICY>` | `ask` | What to do when output already exists: `ask`, `yes`, `skip` |
-| `--delete-source` | | Delete the original after a successful encode, except where [Dolby Vision or HDR10+ metadata was lost](#dolby-vision-and-hdr10) |
+| `--delete-source` | | Delete the original once the new file passes [its checks](#dolby-vision-and-hdr10) |
 
 </details>
 
