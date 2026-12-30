@@ -616,8 +616,17 @@ pub(crate) async fn decoded_size(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// A decoded picture: width, height, pixel aspect, for an interlaced one its
-/// field order, and the transfer it states, empty for none.
-type Picture = (u32, u32, (u32, u32), crate::fidelity::Fields, String);
+/// field order, and the transfer, primaries and matrix it states, each empty
+/// for none.
+type Picture = (
+    u32,
+    u32,
+    (u32, u32),
+    crate::fidelity::Fields,
+    String,
+    String,
+    String,
+);
 
 /// A frame on a line of ffprobe's `-of compact` output. An aspect that is not
 /// given is square.
@@ -635,9 +644,26 @@ fn picture(line: &str) -> Option<Picture> {
             "bff"
         }
     });
-    let transfer = field(line, "color_transfer").filter(|t| *t != "unknown");
-    let transfer = transfer.unwrap_or_default().to_string();
-    Some((width, height, aspect.unwrap_or((1, 1)), order, transfer))
+    let stated = |key| {
+        let value = field(line, key).filter(|v| !matches!(*v, "unknown" | "reserved"));
+        value.unwrap_or_default()
+    };
+    let transfer = stated("color_transfer").to_string();
+    // SMPTE 170M and 240M name one set of primaries, and BT.470BG and SMPTE
+    // 170M one matrix.
+    let primaries = match stated("color_primaries") {
+        "smpte240m" => "smpte170m",
+        other => other,
+    };
+    // `gbr` is RGB, or ProRes colour code 0: no matrix for YUV.
+    let matrix = match stated("color_space") {
+        "bt470bg" => "smpte170m",
+        "gbr" => "",
+        other => other,
+    };
+    let aspect = aspect.unwrap_or((1, 1));
+    let (primaries, matrix) = (primaries.into(), matrix.into());
+    Some((width, height, aspect, order, transfer, primaries, matrix))
 }
 
 /// Each field order among the interlaced pictures of `pictures`.
@@ -690,7 +716,7 @@ async fn pictures(
         .args([
             "-show_entries",
             "frame=width,height,sample_aspect_ratio,best_effort_timestamp_time,\
-             interlaced_frame,top_field_first,color_transfer",
+             interlaced_frame,top_field_first,color_transfer,color_primaries,color_space",
         ])
         .args(["-of", "compact"])
         // ffprobe 4.4 crashes reading the frames of a track that starts after
@@ -747,6 +773,15 @@ fn curves(pictures: &[Picture]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// Each set of primaries and each matrix `pictures` state.
+fn gamuts(pictures: &[Picture]) -> [BTreeSet<&str>; 2] {
+    let stated = |of: fn(&Picture) -> &str| {
+        let all = pictures.iter().map(of);
+        all.filter(|name| !name.is_empty()).collect()
+    };
+    [stated(|p| &p.5), stated(|p| &p.6)]
+}
+
 /// Each shape the bitstream of the picture states at a keyframe. ffprobe gives
 /// an MP4's or MKV's own pixel aspect for every frame, so the track is read as
 /// a transport stream, which has none. HEVC does not show a change this way:
@@ -799,8 +834,8 @@ async fn coded_shapes(
     Ok(found)
 }
 
-/// `Err` when the source's picture changes shape or HDR curve partway and
-/// the output's does not: ffmpeg fits the later pictures to the first and exits
+/// `Err` when the source's picture changes shape, HDR curve, gamut or matrix
+/// partway and the output's does not: ffmpeg fits the later pictures to the first and exits
 /// 0. A new size in the same shape on screen is only resized.
 async fn same_picture_changes(
     check: &Check<'_>,
@@ -814,7 +849,9 @@ async fn same_picture_changes(
     let had = pictures(check, check.source, control, meter).await?;
     let (had_shapes, had_orders) = (shapes(&had), orders(&had));
     let had_curves = curves(&had);
-    if had_shapes.len() > 1 || !had_orders.is_empty() || had_curves.len() > 1 {
+    let had_gamuts = gamuts(&had);
+    let regraded = had_gamuts.iter().any(|g| g.len() > 1);
+    if had_shapes.len() > 1 || !had_orders.is_empty() || had_curves.len() > 1 || regraded {
         let meter = Meter::new(check, sink, "Checking the new file's picture");
         let has = pictures(check, check.output, control, meter).await?;
         let has_orders = orders(&has);
@@ -829,6 +866,14 @@ async fn same_picture_changes(
         }
         if had_curves.len() > 1 && curves(&has) != had_curves {
             return Err("the original changes HDR curve partway and the output does not".into());
+        }
+        // After a tonemap the output states BT.709 throughout, which says
+        // nothing of how each part was read.
+        if regraded && (check.tonemapped || gamuts(&has) != had_gamuts) {
+            return Err(
+                "the original changes colour gamut or matrix partway and the output does not"
+                    .into(),
+            );
         }
         let has_shapes = shapes(&has);
         let alike = |has: &[f64]| covers(&had_shapes, has) && covers(has, &had_shapes);

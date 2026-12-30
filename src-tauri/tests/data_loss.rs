@@ -1055,3 +1055,52 @@ fn a_scrambled_sound_track_keeps_the_original() {
         assert!(out.contains("audio 1 has no data"), "{out}");
     }
 }
+
+/// A recording that joins SD, HD and wide gamut programmes.
+#[test]
+fn a_picture_that_changes_gamut_or_matrix_partway_is_not_converted_under_one() {
+    let bt709 = ["bt709", "bt709", "bt709"];
+    let sd = ["smpte170m", "smpte170m", "smpte170m"];
+    let wide = ["bt2020", "bt2020-10", "bt2020nc"];
+    let matrix = ["bt709", "bt709", "smpte170m"];
+    let gamut = ["bt2020", "bt709", "bt709"];
+    for other in [sd, wide, matrix, gamut] {
+        for (first, second) in [(bt709, other), (other, bt709)] {
+            let Some((home, dir)) = case() else { return };
+            let src = label_change(dir.path(), first, second);
+            let before = std::fs::read(&src).unwrap();
+            let out = replace(home.path(), &src, ENCODE);
+            let what = format!("{first:?} {second:?}: {out}");
+            assert_eq!(std::fs::read(&src).unwrap(), before, "{what}");
+            assert!(out.contains("gamut or matrix partway"), "{what}");
+
+            // A copy keeps both.
+            std::fs::remove_file(dir.path().join("film.unverified.mkv")).unwrap();
+            let out = replace(home.path(), &src, COPY);
+            assert!(!src.exists(), "{first:?} {second:?}: {out}");
+        }
+    }
+}
+
+/// An unlabelled stretch is shown as its neighbours are, and two names for one
+/// set of values are no change.
+#[test]
+fn an_unlabelled_stretch_or_another_name_for_a_matrix_does_not_keep_the_original() {
+    let bt709 = ["bt709", "bt709", "bt709"];
+    let unsaid = ["unknown", "unknown", "unknown"];
+    let pal = ["bt470bg", "bt709", "bt470bg"];
+    let same_matrix = ["bt470bg", "bt709", "smpte170m"];
+    let ntsc = ["smpte170m", "bt709", "smpte170m"];
+    let same_gamut = ["smpte240m", "bt709", "smpte170m"];
+    for (first, second) in [
+        (bt709, unsaid),
+        (unsaid, bt709),
+        (pal, same_matrix),
+        (ntsc, same_gamut),
+    ] {
+        let Some((home, dir)) = case() else { return };
+        let src = label_change(dir.path(), first, second);
+        let out = replace(home.path(), &src, ENCODE);
+        assert!(!src.exists(), "{first:?} {second:?}: {out}");
+    }
+}
