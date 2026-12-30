@@ -199,6 +199,7 @@ fn source(path: &Path) -> QueueItem {
             video_bitrate_bps: 40_000_000.0,
             video_bitrate_mbps: 40.0,
             is_hdr: false,
+            container_label: None,
             color_transfer: "bt709".into(),
             audio_streams: vec![AudioStreamInfo {
                 index: 0,

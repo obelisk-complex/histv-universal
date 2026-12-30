@@ -289,6 +289,7 @@ pub fn synthetic_probe(
         video_bitrate_bps: bitrate_mbps * 1_000_000.0,
         video_bitrate_mbps: bitrate_mbps,
         is_hdr: hdr,
+        container_label: None,
         color_transfer: if hdr {
             "smpte2084".to_string()
         } else {

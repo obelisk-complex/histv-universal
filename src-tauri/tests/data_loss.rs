@@ -429,3 +429,63 @@ fn a_track_that_starts_partway_is_carried_over() {
         assert_eq!(audio_tracks(&src.with_extension("mkv")), 2, "{ext}: {out}");
     }
 }
+
+/// HDR10 whose label only the container holds, as a label added to a finished
+/// file is.
+fn container_only_pq(dir: &Path, ext: &str) -> PathBuf {
+    let labelled = dir.join("labelled.mkv");
+    ffmpeg(
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=320x240:rate=25:duration=1",
+            "-vf",
+            "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+            "-c:v",
+            "libx265",
+            "-pix_fmt",
+            "yuv420p10le",
+        ],
+        &labelled,
+    );
+    let src = dir.join(format!("film.{ext}"));
+    let unsaid = "hevc_metadata=colour_primaries=2:transfer_characteristics=2\
+                  :matrix_coefficients=2";
+    let from = labelled.to_str().unwrap().to_string();
+    ffmpeg(&["-i", &from, "-c", "copy", "-bsf:v", unsaid], &src);
+    std::fs::remove_file(labelled).unwrap();
+    src
+}
+
+/// The transfer a player reads `path` by.
+fn transfer(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn a_label_only_the_container_holds_is_honoured() {
+    let cases: [(&[&str], &str); 3] = [
+        (&["-e", "libx265", "-b", "0.05"], "smpte2084"),
+        (&["-b", "100"], "smpte2084"),
+        (&["-e", "libx265", "-b", "50", "--no-hdr"], "bt709"),
+    ];
+    for ext in ["mkv", "mp4"] {
+        for (flags, wanted) in cases {
+            let Some((home, dir)) = case() else { return };
+            let src = container_only_pq(dir.path(), ext);
+            assert_eq!(transfer(&src), "unknown", "{ext}");
+            let before = std::fs::read(&src).unwrap();
+            let out = replace(home.path(), &src, flags);
+            let new = std::fs::read(&src).unwrap();
+            assert!(new != before, "{ext} {flags:?}: {out}");
+            assert_eq!(transfer(&src), wanted, "{ext} {flags:?}: {out}");
+        }
+    }
+}

@@ -92,6 +92,61 @@ fn size_of(entry: &serde_json::Value) -> Option<(u32, u32)> {
     Some((side("width")?, side("height")?))
 }
 
+/// A PQ or HLG label held by the container, over a bitstream that says nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerLabel {
+    pub primaries: String,
+    pub transfer: String,
+    pub matrix: String,
+}
+
+impl ContainerLabel {
+    /// The filter that puts the label on decoded pictures, for the encoder and
+    /// the tonemap to read.
+    pub fn filter(&self) -> String {
+        format!(
+            "setparams=color_primaries={}:color_trc={}:colorspace={}",
+            self.primaries, self.transfer, self.matrix
+        )
+    }
+
+    /// The bitstream filter that writes the label into a copied stream.
+    pub fn bitstream_filter(&self, codec: &str) -> Option<String> {
+        let name = match codec {
+            "hevc" => "hevc_metadata",
+            "h264" => "h264_metadata",
+            _ => return None,
+        };
+        let primaries = if self.primaries == "bt709" { 1 } else { 9 };
+        let transfer = if self.transfer == "arib-std-b67" {
+            18
+        } else {
+            16
+        };
+        let matrix = if self.matrix == "bt709" { 1 } else { 9 };
+        Some(format!(
+            "{name}=colour_primaries={primaries}:transfer_characteristics={transfer}:matrix_coefficients={matrix}"
+        ))
+    }
+}
+
+/// The HDR label of `path`'s container. Reading a stream replaces it with the
+/// decoder's answer, even when that is "unknown", so only the header is read.
+pub(crate) async fn container_hdr_label(path: &std::path::Path) -> Option<ContainerLabel> {
+    let header = ["-nofind_stream_info", "-show_streams"];
+    let stream = first_video_entry(path, &header, "streams").await?;
+    let said = |key: &str, default: &str| match stream[key].as_str() {
+        Some(value) if value != "unknown" => value.to_string(),
+        _ => default.to_string(),
+    };
+    let transfer = said("color_transfer", "");
+    crate::completeness::is_hdr_transfer(&transfer).then(|| ContainerLabel {
+        primaries: said("color_primaries", "bt2020"),
+        transfer,
+        matrix: said("color_space", "bt2020nc"),
+    })
+}
+
 /// The layout `path`'s header declares.
 pub async fn read_layout(path: &std::path::Path) -> Option<VideoLayout> {
     let stream = first_video_entry(path, &["-show_streams"], "streams").await?;
@@ -197,6 +252,9 @@ pub struct ProbeResult {
     pub video_bitrate_mbps: f64,
     pub is_hdr: bool,
     pub color_transfer: String,
+    /// The HDR label of a stream that states none itself.
+    #[serde(skip)]
+    pub container_label: Option<ContainerLabel>,
     pub audio_streams: Vec<AudioStreamInfo>,
     pub duration_secs: f64,
     pub dovi_profile: Option<u8>,
@@ -371,6 +429,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
                 video_bitrate_mbps: bitrate_bps / 1_000_000.0,
                 is_hdr: false,
                 color_transfer: String::new(),
+                container_label: None,
                 audio_streams: Vec::new(),
                 duration_secs: duration,
                 dovi_profile: None,
@@ -647,6 +706,23 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         return Err("No video stream found".to_string());
     }
 
+    let mut container_label = None;
+    if !is_hdr && matches!(video_codec.as_str(), "hevc" | "h264" | "av1" | "vp9") {
+        let path = std::path::Path::new(file_path);
+        let unstated = streams
+            .into_iter()
+            .flatten()
+            .find(|s| s["codec_type"] == "video")
+            .is_some_and(|s| matches!(s["color_transfer"].as_str(), None | Some("unknown")));
+        if unstated {
+            container_label = container_hdr_label(path).await;
+        }
+        if let Some(label) = &container_label {
+            is_hdr = true;
+            color_transfer = label.transfer.clone();
+        }
+    }
+
     // HDR10+ is per-frame side data, which -show_streams never reports.
     // Read the first frame of PQ HEVC sources to find it.
     if !has_hdr10plus && video_codec == "hevc" && color_transfer == "smpte2084" {
@@ -707,6 +783,7 @@ pub async fn probe_file(file_path: &str, sink: &dyn EventSink) -> Result<ProbeRe
         video_bitrate_mbps,
         is_hdr,
         color_transfer,
+        container_label,
         audio_streams,
         duration_secs,
         dovi_profile,

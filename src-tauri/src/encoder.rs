@@ -1707,6 +1707,32 @@ fn refuse_copy(
     sink.queue_item_updated(idx, "NotConverted");
 }
 
+/// A copy loses a label held only by the container, so it is written into the
+/// stream.
+fn label_copy_args(probe: &crate::probe::ProbeResult) -> Vec<String> {
+    let label = probe.container_label.as_ref();
+    match label.and_then(|l| l.bitstream_filter(&probe.video_codec)) {
+        Some(filter) => vec!["-bsf:v".into(), filter],
+        None => Vec::new(),
+    }
+}
+
+/// Decoded pictures carry no label their stream does not state, so a
+/// container's is put on them ahead of every other filter.
+fn label_pictures(args: &mut Vec<String>, probe: &crate::probe::ProbeResult) {
+    let Some(label) = &probe.container_label else {
+        return;
+    };
+    match args.iter().position(|a| a == "-vf") {
+        Some(at) => args[at + 1] = format!("{},{}", label.filter(), args[at + 1]),
+        // Ahead of the output, which is last.
+        None => {
+            let at = args.len() - 1;
+            args.splice(at..at, ["-vf".to_string(), label.filter()]);
+        }
+    }
+}
+
 /// Matroska refuses the `dvh1` and `dvhe` tags a Dolby Vision stream copied
 /// from MP4 brings with it, and stores no tag itself.
 fn mkv_dovi_tag_args(ext: &str, dovi_hevc_copy: bool) -> Vec<String> {
@@ -2077,6 +2103,7 @@ async fn handle_post_encode(
                 // movenc drops the DV record and the 3D boxes otherwise.
                 remux_args.extend(["-strict".into(), "unofficial".into()]);
             }
+            remux_args.extend(label_copy_args(&queue[idx].probe));
             remux_args.extend(mkv_dovi_tag_args(
                 ext,
                 queue[idx].probe.dovi_profile.is_some() && queue[idx].probe.video_codec == "hevc",
@@ -3320,6 +3347,7 @@ async fn encode_single_file(
             ext,
             item_dovi_profile.is_some() && item_video_codec == "hevc",
         ));
+        copy_args.extend(label_copy_args(&queue[idx].probe));
         copy_args
     } else {
         vec!["-c:v".into(), file_encoder.to_string()]
@@ -3744,6 +3772,9 @@ async fn encode_single_file(
             software_decode,
             render_node: render_node.as_deref(),
         });
+        if !is_copy {
+            label_pictures(&mut ffmpeg_args, &queue[idx].probe);
+        }
         if vaapi_hevc && ext == "mp4" {
             let tag = vaapi_hevc_tag(ffmpeg_major().await);
             if let Some(hvc1) = ffmpeg_args.iter_mut().find(|a| *a == "hvc1") {
@@ -4022,6 +4053,7 @@ async fn encode_single_file(
                     software_decode: false,
                     render_node: None,
                 });
+                label_pictures(&mut sw_args, &queue[idx].probe);
                 crate::subtitles::leave_out(&mut sw_args, &picture_subtitles);
                 if item_video_codec == "mjpeg" {
                     crate::fidelity::pad_even(&mut sw_args);

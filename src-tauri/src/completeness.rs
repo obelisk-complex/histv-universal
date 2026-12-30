@@ -187,6 +187,11 @@ pub async fn verify(
     let meter = Meter::new(check, sink, "Reading the new file");
     let output = scan(check.output, control, meter).await?;
     decode(check, &source, &output, control, sink).await?;
+    let mut source = source;
+    let mut output = output;
+    for (scan, path) in [(&mut source, check.source), (&mut output, check.output)] {
+        scan.take_container_label(path).await;
+    }
     compare(&source, &output)?;
     let all = crate::late_tracks::all_tracks(check.source, control).await;
     if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
@@ -390,6 +395,22 @@ impl Scan {
                 self.start_time = field("start_time").and_then(seconds).unwrap_or(0.0);
             }
             _ => {}
+        }
+    }
+
+    /// A player goes by the container's label where the picture states none.
+    async fn take_container_label(&mut self, path: &Path) {
+        let Some(at) = self
+            .streams
+            .iter()
+            .position(|s| s.kind == "video" && !s.cover_art)
+        else {
+            return;
+        };
+        if matches!(self.streams[at].transfer.as_str(), "" | "unknown") {
+            if let Some(label) = crate::probe::container_hdr_label(path).await {
+                self.streams[at].transfer = label.transfer;
+            }
         }
     }
 
