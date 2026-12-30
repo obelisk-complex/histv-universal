@@ -151,61 +151,7 @@ function encoderSummaryText(items, options, encoders) {
   return `Encoder: ${parts.join(', ')}`;
 }
 
-// The questions to ask before a batch: what a conversion would lose that the
-// user can choose about. `saved` holds 'ask' or a remembered choice.
-function choiceDialogs(found, saved, replacing) {
-  const dialogs = [];
-  const colour = found.colourFiles || 0;
-  if (colour > 0 && saved.fullColour === 'ask') {
-    dialogs.push({
-      key: 'fullColour',
-      title: colour === 1 ? '1 file has extra colour detail' : `${colour} files have extra colour detail`,
-      body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
-      options: [
-        { value: 'preserve', label: 'Preserve colour (CPU)',
-          why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
-        { value: 'fast', label: 'Encode fast (GPU)',
-          why: 'Fast encoding, loses half to 75% of colour data.' },
-      ],
-    });
-  }
-  const interlaced = found.interlacedFiles || 0;
-  if (interlaced > 0 && saved.interlaced === 'ask') {
-    const codec = found.interlacedCodec;
-    const one = interlaced === 1;
-    dialogs.push({
-      key: 'interlaced',
-      title: one ? '1 file is interlaced' : `${interlaced} files are interlaced`,
-      body: `Each frame combines two pictures from different moments. ${codec} on this computer drops the label that tells players to separate them.`,
-      options: [
-        { value: 'h264', label: 'Use H.264',
-          why: 'Stays interlaced, larger file. Motion unaffected.' },
-        { value: 'keep-codec', label: `Use ${codec} anyway`,
-          why: 'Smaller file, but moving edges can show comb-shaped lines.' },
-        { value: 'skip', label: one ? 'Skip this file' : 'Skip these files', why: '' },
-      ],
-    });
-  }
-  const lossy = found.losses || [];
-  if (lossy.length > 0 && saved.dataLoss === 'ask') {
-    dialogs.push({
-      key: 'dataLoss',
-      title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
-      files: lossy.map(f => ({ name: f.name, losses: f.losses.join('; ') })),
-      options: [
-        { value: 'convert', label: 'Convert anyway',
-          why: `Listed data is lost. Originals are ${replacing ? 'replaced' : 'deleted'}.` },
-        { value: 'keep', label: 'Keep originals',
-          why: 'Converts to new files. Originals stay.' },
-        { value: 'skip', label: 'Skip these files' },
-      ],
-    });
-  }
-  return dialogs;
-}
-
 module.exports = {
-  choiceDialogs,
   encoderSummaryText,
   statusLabel,
   formatBytes,

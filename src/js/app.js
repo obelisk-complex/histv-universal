@@ -89,7 +89,6 @@
     const chkPreserveAv1  = $('#chk-preserve-av1');
     const selFullColour   = $('#sel-full-colour');
     const selInterlaced   = $('#sel-interlaced');
-    const selDataLoss     = $('#sel-data-loss');
     const chkCompat       = $('#chk-compat');
     const progressBarContainer = $('#progress-bar-container');
     const batchProgressBarContainer = $('#batch-progress-bar-container');
@@ -223,9 +222,8 @@
         chkPrecision.checked = cfg.precisionMode || false;
 		chkPreserveAv1.checked = cfg.preserveAv1 || false;
         chkCompat.checked = cfg.compatibilityMode || false;
-        selFullColour.value = cfg.fullColour || 'ask';
-        selInterlaced.value = cfg.interlaced || 'ask';
-        selDataLoss.value = cfg.dataLoss || 'ask';
+        selFullColour.value = cfg.fullColour === 'preserve' ? 'preserve' : 'fast';
+        selInterlaced.value = ['keep-codec', 'skip'].includes(cfg.interlaced) ? cfg.interlaced : 'h264';
         // Enforce mutual exclusion on load (compat wins if both are saved)
         if (chkCompat.checked) {
           chkPreserveAv1.checked = false;
@@ -293,7 +291,6 @@
               preserveAv1: chkPreserveAv1.checked,
               fullColour: selFullColour.value,
               interlaced: selInterlaced.value,
-              dataLoss: selDataLoss.value,
               threads: parseInt(numThreads.value, 10) || 0,
               lowPriority: chkLowPriority.checked,
               logDrawerOpen: bottomPanelBody.classList.contains('open'),
@@ -527,7 +524,7 @@
       return onWhite >= onBlack ? '#ffffff' : '#000000';
     }
 
-    for (const el of [selFullColour, selInterlaced, selDataLoss]) {
+    for (const el of [selFullColour, selInterlaced]) {
       el.addEventListener('change', scheduleConfigSave);
     }
 
@@ -2342,7 +2339,6 @@
       btnCancelAll.addEventListener('click', () => {
         if (customCommandRunning) invoke('cancel_custom_command');
         if (batchRunning) { batchWasCancelled = true; invoke('cancel_all'); }
-        if (readingFiles) invoke('cancel_questions');
       });
       btnPause.addEventListener('click', togglePause);
 
@@ -2378,7 +2374,7 @@
 
       btnStart.disabled = !encoderDetectionDone || batchRunning || startPending || !hasPending;
       btnCancelCur.disabled = !batchRunning;
-      btnCancelAll.disabled = !batchRunning && !customCommandRunning && !readingFiles;
+      btnCancelAll.disabled = !batchRunning && !customCommandRunning;
       btnPause.disabled = !batchRunning;
 
       // Start button tooltip - explain why it's disabled
@@ -2417,189 +2413,6 @@
       queueSummary.textContent = `(${total} - ${parts.join(', ')})`;
     }
 
-    // Mirrors choiceDialogs in lib.js, which carries the unit tests.
-    // The questions to ask before a batch: what a conversion would lose that the
-    // user can choose about. `saved` holds 'ask' or a remembered choice.
-    function choiceDialogs(found, saved, replacing) {
-      const dialogs = [];
-      const colour = found.colourFiles || 0;
-      if (colour > 0 && saved.fullColour === 'ask') {
-        dialogs.push({
-          key: 'fullColour',
-          title: colour === 1 ? '1 file has extra colour detail' : `${colour} files have extra colour detail`,
-          body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
-          options: [
-            { value: 'preserve', label: 'Preserve colour (CPU)',
-              why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
-            { value: 'fast', label: 'Encode fast (GPU)',
-              why: 'Fast encoding, loses half to 75% of colour data.' },
-          ],
-        });
-      }
-      const interlaced = found.interlacedFiles || 0;
-      if (interlaced > 0 && saved.interlaced === 'ask') {
-        const codec = found.interlacedCodec;
-        const one = interlaced === 1;
-        dialogs.push({
-          key: 'interlaced',
-          title: one ? '1 file is interlaced' : `${interlaced} files are interlaced`,
-          body: `Each frame combines two pictures from different moments. ${codec} on this computer drops the label that tells players to separate them.`,
-          options: [
-            { value: 'h264', label: 'Use H.264',
-              why: 'Stays interlaced, larger file. Motion unaffected.' },
-            { value: 'keep-codec', label: `Use ${codec} anyway`,
-              why: 'Smaller file, but moving edges can show comb-shaped lines.' },
-            { value: 'skip', label: one ? 'Skip this file' : 'Skip these files', why: '' },
-          ],
-        });
-      }
-      const lossy = found.losses || [];
-      if (lossy.length > 0 && saved.dataLoss === 'ask') {
-        dialogs.push({
-          key: 'dataLoss',
-          title: lossy.length === 1 ? '1 file will lose data' : `${lossy.length} files will lose data`,
-          files: lossy.map(f => ({ name: f.name, losses: f.losses.join('; ') })),
-          options: [
-            { value: 'convert', label: 'Convert anyway',
-              why: `Listed data is lost. Originals are ${replacing ? 'replaced' : 'deleted'}.` },
-            { value: 'keep', label: 'Keep originals',
-              why: 'Converts to new files. Originals stay.' },
-            { value: 'skip', label: 'Skip these files' },
-          ],
-        });
-      }
-      return dialogs;
-    }
-
-    // What was chosen for this batch only.
-    let batchChoices = {};
-
-    function showChoiceDialog(dialog) {
-      return new Promise((resolve) => {
-        const modal = $('#modal-choice');
-        const remember = $('#choice-remember');
-        const close = (value) => {
-          releaseFocusTrap(modal);
-          modal.classList.remove('visible');
-          resolve(value && { value, remember: remember.checked });
-        };
-        $('#modal-choice-title').textContent = dialog.title;
-        const body = $('#choice-body');
-        if (dialog.files) {
-          body.replaceChildren(...dialog.files.map((file) => {
-            const item = document.createElement('div');
-            item.className = 'choice-file';
-            const name = document.createElement('strong');
-            name.textContent = file.name;
-            const lost = document.createElement('div');
-            lost.textContent = file.losses;
-            item.append(name, lost);
-            return item;
-          }));
-        } else {
-          body.textContent = dialog.body;
-        }
-        // A long list scrolls, so the keyboard has to reach it.
-        body.tabIndex = dialog.files ? 0 : -1;
-        remember.checked = false;
-        $('#choice-options').replaceChildren(...dialog.options.map((option, n) => {
-          const row = document.createElement('div');
-          row.className = 'choice-option';
-          const button = document.createElement('button');
-          button.className = n === 0 ? 'btn btn-primary' : 'btn';
-          button.textContent = option.label;
-          button.onclick = () => close(option.value);
-          row.append(button);
-          if (option.why) {
-            const why = document.createElement('p');
-            why.id = `choice-why-${n}`;
-            why.textContent = option.why;
-            button.setAttribute('aria-describedby', why.id);
-            row.append(why);
-          }
-          return row;
-        }));
-        $('#choice-cancel').onclick = () => close(null);
-        modal.classList.add('visible');
-        trapFocusInModal(modal);
-        // A repeated Enter from the Start button must not accept a loss.
-        if (dialog.key === 'dataLoss') $('#choice-cancel').focus();
-      });
-    }
-
-    // Set while the backend reads the files, which Cancel All can stop.
-    let readingFiles = false;
-
-    // What there is to ask about. The reading shows its progress in the bar.
-    async function encodeQuestions() {
-      const before = [jobStatus.textContent, progressBar.style.width, jobProgressText.textContent, document.title];
-      readingFiles = true;
-      // Not every part of the reading can report how far it has got.
-      setStatus('Reading files');
-      updateBatchButtons();
-      try {
-        return await invoke('encode_questions', { settings: batchSettings() }) || {};
-      } finally {
-        readingFiles = false;
-        const [status, width, percent, title] = before;
-        setStatus(status);
-        [progressBar.style.width, jobProgressText.textContent, document.title] = [width, percent, title];
-        updateBatchButtons();
-      }
-    }
-
-    // False when the user backs out of the batch.
-    async function askChoices() {
-      let found;
-      try {
-        found = await encodeQuestions();
-      } catch (e) {
-        // The backend keeps everything it can when nothing is chosen.
-        console.error('Encode questions error:', e);
-        return true;
-      }
-      if (found.cancelled) return false;
-      const selects = { fullColour: selFullColour, interlaced: selInterlaced, dataLoss: selDataLoss };
-      const saved = {
-        fullColour: selFullColour.value,
-        interlaced: selInterlaced.value,
-        dataLoss: selDataLoss.value,
-      };
-      const replacing = getOutputMode() === 'replace';
-      // What a file would lose depends on the other answers, so it comes last.
-      const dialogs = choiceDialogs(found, saved, replacing).filter(d => d.key !== 'dataLoss');
-      dialogs.push(null);
-      for (let n = 0; n < dialogs.length; n++) {
-        let dialog = dialogs[n];
-        if (!dialog) {
-          if (n > 0 && saved.dataLoss === 'ask') {
-            try {
-              found = await encodeQuestions();
-            } catch (e) {
-              console.error('Encode questions error:', e);
-              return true;
-            }
-            if (found.cancelled) return false;
-          }
-          dialog = choiceDialogs(found, saved, replacing).find(d => d.key === 'dataLoss');
-          if (!dialog) break;
-        }
-        const answer = await showChoiceDialog(dialog);
-        if (!answer) return false;
-        batchChoices[dialog.key] = answer.value;
-        // Unless remembered, "convert" covers the files listed here alone.
-        if (dialog.key === 'dataLoss' && !answer.remember) {
-          batchChoices.listedLosses =
-            Object.fromEntries(found.losses.map(f => [f.path, f.losses]));
-        }
-        if (answer.remember) {
-          selects[dialog.key].value = answer.value;
-          scheduleConfigSave();
-        }
-      }
-      return true;
-    }
-
     // The settings sent with `start_batch` and `preflight_check`.
     function batchSettings() {
       return {
@@ -2625,10 +2438,8 @@
         postAction: selPostAction.value,
         postCountdown: parseInt(numCountdown.value, 10) || 0,
         forceLocal: chkForceLocal.checked,
-        fullColour: batchChoices.fullColour || selFullColour.value,
-        interlaced: batchChoices.interlaced || selInterlaced.value,
-        dataLoss: batchChoices.dataLoss || selDataLoss.value,
-        listedLosses: batchChoices.listedLosses || null,
+        fullColour: selFullColour.value,
+        interlaced: selInterlaced.value,
       };
     }
 
@@ -2730,13 +2541,6 @@
         } catch (e) {
           console.error('Preflight check error:', e);
         }
-      }
-
-      // A batch carried on keeps the answers it started with: nobody may be
-      // at the screen to ask.
-      if (!continuing) {
-        batchChoices = {};
-        if (!await askChoices()) return false;
       }
 
       // Check for unknown/empty codecs in pending items
@@ -2937,9 +2741,6 @@
             break;
           case 'modal-ffmpeg-missing':
             $('#ffmpeg-dl-no').click();
-            break;
-          case 'modal-choice':
-            $('#choice-cancel').click();
             break;
           case 'modal-unknown-codec':
             $('#uc-cancel').click();

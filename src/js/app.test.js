@@ -581,138 +581,32 @@ describe('Settings at start-up', () => {
   });
 });
 
-describe('Choosing what a conversion keeps', () => {
-  const found = { colourFiles: 2, interlacedFiles: 0, interlacedCodec: '' };
-  const asking = (questions = found) => {
-    const app = loadApp({ replies: { encode_questions: () =>
-      Promise.resolve(typeof questions === 'function' ? questions() : questions) } });
-    app.$('#sel-full-colour').value = 'ask';
-    app.$('#sel-interlaced').value = 'ask';
-    let buttons = [];
-    app.$('#choice-options').replaceChildren = (...rows) => { buttons = rows.map(r => r.children[0]); };
-    app.$('#modal-choice').querySelectorAll = () => [buttons[0], app.$('#choice-cancel')];
-    app.doc.createElement = () => {
-      const el = app.$(`#made-${Math.random()}`);
-      el.append = (...c) => el.children.push(...c);
-      return el;
-    };
-    return { app, choose: async n => { buttons[n].onclick(); await app.settle(); } };
+describe('What a conversion drops', () => {
+  const sent = async (saved) => {
+    const app = loadApp({ replies: { get_config: () => Promise.resolve(saved) } });
+    await app.run('loadConfig()');
+    await app.click('#btn-start');
+    return { app, settings: app.startCalls()[0]?.args.settings };
   };
-  const open = app => app.$('#modal-choice').classList.contains('visible');
 
-  it('asks before starting and sends the answer with the batch', async () => {
-    const { app, choose } = asking();
-    await app.click('#btn-start');
-    assert.equal(open(app), true);
-    assert.equal(app.startCalls().length, 0);
-    await choose(1);
-    assert.equal(open(app), false);
-    assert.equal(app.startCalls()[0].args.settings.fullColour, 'fast');
-    assert.equal(app.$('#sel-full-colour').value, 'ask');
-  });
-
-  it('asks about files that would lose data and sends the answer', async () => {
-    const { app, choose } = asking({ losses: [{ name: 'a.mkv', losses: ['transparency'] }] });
-    app.$('#sel-data-loss').value = 'ask';
-    await app.click('#btn-start');
-    assert.equal(read(app.$('#choice-body')), 'a.mkv transparency');
-    await choose(1);
-    assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
-  });
-
-  const lossy = { losses: [{ name: 'a.mkv', path: '/v/a.mkv', losses: ['transparency'] }] };
-
-  it('starts the data-loss question on Cancel, and the others on their first answer', async () => {
-    const colour = asking();
-    await colour.app.click('#btn-start');
-    assert.notEqual(colour.app.doc.activeElement, colour.app.$('#choice-cancel'));
-    const { app } = asking(lossy);
-    app.$('#sel-data-loss').value = 'ask';
-    await app.click('#btn-start');
-    assert.equal(app.doc.activeElement, app.$('#choice-cancel'));
-  });
-
-  it('accepts a loss for the files it listed and no others', async () => {
-    const { app, choose } = asking(lossy);
-    app.$('#sel-data-loss').value = 'ask';
-    await app.click('#btn-start');
-    await choose(0);
-    const sent = app.startCalls()[0].args.settings;
-    assert.equal(sent.dataLoss, 'convert');
-    assert.equal(JSON.stringify(sent.listedLosses), '{"/v/a.mkv":["transparency"]}');
-  });
-
-  it('accepts a remembered choice for every file', async () => {
-    const { app, choose } = asking(lossy);
-    app.$('#sel-data-loss').value = 'ask';
-    await app.click('#btn-start');
-    app.$('#choice-remember').checked = true;
-    await choose(0);
-    assert.equal(app.startCalls()[0].args.settings.listedLosses, null);
-  });
-
-  it('lists losses for the answers already given', async () => {
-    const asked = [];
-    const { app, choose } = asking(() => {
-      asked.push(app.$('#sel-full-colour').value);
-      return { colourFiles: 1, losses: lossy.losses };
-    });
-    app.$('#sel-data-loss').value = 'ask';
-    await app.click('#btn-start');
-    await choose(1);
-    assert.equal(asked.length, 2);
-  });
-
-  it('asks about losses once the other answers are in', async () => {
-    let asked = 0;
-    const { app, choose } = asking(() => ++asked === 1
-      ? { colourFiles: 1, lossesPending: true }
-      : { colourFiles: 1, ...lossy });
-    app.$('#sel-data-loss').value = 'ask';
-    await app.click('#btn-start');
-    await choose(0);
-    assert.equal(read(app.$('#choice-body')), 'a.mkv transparency');
-    await choose(1);
-    assert.equal(app.startCalls()[0].args.settings.dataLoss, 'keep');
-  });
-
-  it('can be cancelled while the files are read', async () => {
-    let finish;
-    const { app } = asking(() => new Promise(resolve => { finish = resolve; }));
-    await app.click('#btn-start');
-    assert.equal(app.$('#btn-cancel-all').disabled, false);
-    assert.equal(app.$('#job-status').textContent, 'Reading files');
-    await app.click('#btn-cancel-all');
-    assert.equal(app.commands().includes('cancel_questions'), true);
-    finish({ cancelled: true });
-    await app.settle();
-    assert.equal(open(app), false);
-    assert.equal(app.startCalls().length, 0);
-    assert.equal(app.$('#btn-cancel-all').disabled, true);
-  });
-
-  it('remembers the choice when told not to show it again', async () => {
-    const { app, choose } = asking();
-    await app.click('#btn-start');
-    app.$('#choice-remember').checked = true;
-    await choose(0);
-    assert.equal(app.$('#sel-full-colour').value, 'preserve');
-  });
-
-  it('starts nothing when cancelled', async () => {
-    const { app } = asking();
-    await app.click('#btn-start');
-    app.$('#choice-cancel').onclick();
-    await app.settle();
-    assert.equal(open(app), false);
-    assert.equal(app.startCalls().length, 0);
-  });
-
-  it('never asks when a running batch is carried on', async () => {
-    const { app } = asking();
-    await app.run('startBatch(true, true)');
-    await app.settle();
-    assert.equal(open(app), false);
+  it('starts the batch without asking', async () => {
+    const { app, settings } = await sent({});
     assert.equal(app.startCalls().length, 1);
+    assert.equal(app.commands().includes('encode_questions'), false);
+    assert.equal(settings.fullColour, 'fast');
+    assert.equal(settings.interlaced, 'h264');
+    assert.equal('dataLoss' in settings, false);
+  });
+
+  it('reads a saved "ask" as the default', async () => {
+    const { settings } = await sent({ fullColour: 'ask', interlaced: 'ask', dataLoss: 'ask' });
+    assert.equal(settings.fullColour, 'fast');
+    assert.equal(settings.interlaced, 'h264');
+  });
+
+  it('keeps a saved choice', async () => {
+    const { settings } = await sent({ fullColour: 'preserve', interlaced: 'skip' });
+    assert.equal(settings.fullColour, 'preserve');
+    assert.equal(settings.interlaced, 'skip');
   });
 });

@@ -232,28 +232,16 @@
             <div class="form-row">
               <label for="sel-full-colour">Extra colour detail</label>
               <select id="sel-full-colour">
-                <option value="ask">Ask</option>
-                <option value="preserve">Preserve colour (CPU)</option>
                 <option value="fast">Encode fast (GPU)</option>
+                <option value="preserve">Preserve colour (CPU)</option>
               </select>
             </div>
 
             <div class="form-row">
               <label for="sel-interlaced">Interlaced files</label>
               <select id="sel-interlaced">
-                <option value="ask">Ask</option>
                 <option value="h264">Use H.264</option>
                 <option value="keep-codec">Use HEVC or AV1 anyway</option>
-                <option value="skip">Skip these files</option>
-              </select>
-            </div>
-
-            <div class="form-row">
-              <label for="sel-data-loss">Files that would lose data</label>
-              <select id="sel-data-loss">
-                <option value="ask">Ask</option>
-                <option value="convert">Convert anyway</option>
-                <option value="keep">Keep originals</option>
                 <option value="skip">Skip these files</option>
               </select>
             </div>
@@ -462,24 +450,6 @@
           <button class="btn btn-primary" id="pf-download">Download tools</button>
           <button class="btn" id="pf-continue">Encode anyway</button>
           <button class="btn" id="pf-cancel">Cancel</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- ═══ Modal: Choose what a conversion keeps ═══ -->
-    <div class="modal-overlay" id="modal-choice" role="dialog" aria-modal="true" aria-labelledby="modal-choice-title" aria-describedby="choice-body">
-      <div class="modal-box">
-        <div class="modal-title" id="modal-choice-title"></div>
-        <div class="modal-body">
-          <div id="choice-body"></div>
-          <div id="choice-options"></div>
-          <label class="inline-check" for="choice-remember">
-            <input type="checkbox" id="choice-remember" />
-            Don't ask again
-          </label>
-        </div>
-        <div class="modal-buttons">
-          <button class="btn" id="choice-cancel">Cancel</button>
         </div>
       </div>
     </div>

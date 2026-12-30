@@ -9,7 +9,6 @@ const {
   formatEstimatedSize,
   statusLabel,
   encoderSummaryText,
-  choiceDialogs,
 } = require('./lib.js');
 
 // ── formatBytes ────────────────────────────────────────────────
@@ -446,94 +445,5 @@ describe('post-batch custom command', () => {
     );
     await run('Custom Command');
     assert.deepEqual(calls, [['run_custom_command', { command: 'notify-send "$(date)"' }]]);
-  });
-});
-
-// ── choiceDialogs ──────────────────────────────────────────────
-
-describe('choiceDialogs', () => {
-  const saved = { fullColour: 'ask', interlaced: 'ask' };
-  const found = { colourFiles: 3, interlacedFiles: 2, interlacedCodec: 'HEVC' };
-
-  it('asks about both, in the agreed words', () => {
-    const [colour, interlaced] = choiceDialogs(found, saved);
-    assert.deepEqual(colour, {
-      key: 'fullColour',
-      title: '3 files have extra colour detail',
-      body: 'GPU encoding on this computer blurs coloured text and sharp coloured edges.',
-      options: [
-        { value: 'preserve', label: 'Preserve colour (CPU)',
-          why: 'Preserves colour data up to 10-bit. Takes longer than GPU.' },
-        { value: 'fast', label: 'Encode fast (GPU)',
-          why: 'Fast encoding, loses half to 75% of colour data.' },
-      ],
-    });
-    assert.deepEqual(interlaced, {
-      key: 'interlaced',
-      title: '2 files are interlaced',
-      body: 'Each frame combines two pictures from different moments. HEVC on this computer drops the label that tells players to separate them.',
-      options: [
-        { value: 'h264', label: 'Use H.264',
-          why: 'Stays interlaced, larger file. Motion unaffected.' },
-        { value: 'keep-codec', label: 'Use HEVC anyway',
-          why: 'Smaller file, but moving edges can show comb-shaped lines.' },
-        { value: 'skip', label: 'Skip these files', why: '' },
-      ],
-    });
-  });
-
-  it('writes one file in the singular', () => {
-    const [colour, interlaced] = choiceDialogs(
-      { ...found, colourFiles: 1, interlacedFiles: 1 }, saved);
-    assert.equal(colour.title, '1 file has extra colour detail');
-    assert.equal(interlaced.title, '1 file is interlaced');
-    assert.equal(interlaced.options[2].label, 'Skip this file');
-  });
-
-  it('names the codec in use', () => {
-    const [, interlaced] = choiceDialogs({ ...found, interlacedCodec: 'AV1' }, saved);
-    assert.equal(interlaced.options[1].label, 'Use AV1 anyway');
-    assert.match(interlaced.body, /AV1 on this computer/);
-  });
-
-  it('does not ask what is settled or not there', () => {
-    assert.deepEqual(choiceDialogs(found, { fullColour: 'fast', interlaced: 'skip' }), []);
-    assert.deepEqual(choiceDialogs({ colourFiles: 0, interlacedFiles: 0 }, saved), []);
-  });
-});
-
-describe('choiceDialogs for files that would lose data', () => {
-  const saved = { fullColour: 'ask', interlaced: 'ask', dataLoss: 'ask' };
-  const file = (name, ...losses) => ({ name, losses });
-
-  it('names each file and what it loses', () => {
-    const found = { losses: [file('a.mkv', 'subtitle styling'), file('b.mkv', 'Dolby Vision', 'HDR10+')] };
-    const [dialog] = choiceDialogs(found, saved);
-    assert.deepEqual(dialog, {
-      key: 'dataLoss',
-      title: '2 files will lose data',
-      files: [
-        { name: 'a.mkv', losses: 'subtitle styling' },
-        { name: 'b.mkv', losses: 'Dolby Vision; HDR10+' },
-      ],
-      options: [
-        { value: 'convert', label: 'Convert anyway',
-          why: 'Listed data is lost. Originals are deleted.' },
-        { value: 'keep', label: 'Keep originals',
-          why: 'Converts to new files. Originals stay.' },
-        { value: 'skip', label: 'Skip these files' },
-      ],
-    });
-  });
-
-  it('says originals are replaced when the new files take their place', () => {
-    const [dialog] = choiceDialogs({ losses: [file('a.mkv', 'transparency')] }, saved, true);
-    assert.equal(dialog.options[0].why, 'Listed data is lost. Originals are replaced.');
-  });
-
-  it('says one file in the singular, and nothing once a choice is saved', () => {
-    const found = { losses: [file('a.mkv', 'transparency')] };
-    assert.equal(choiceDialogs(found, saved)[0].title, '1 file will lose data');
-    assert.deepEqual(choiceDialogs(found, { ...saved, dataLoss: 'keep' }), []);
   });
 });

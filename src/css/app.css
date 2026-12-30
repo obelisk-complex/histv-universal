@@ -482,11 +482,6 @@ tr.status-encoding .status-badge::before { background: var(--accent); animation:
 /* A path goes on its own line, and wraps so that the file name stays in view. */
 #overwrite-body, #fallback-body { white-space: pre-line; }
 .modal-buttons { display: flex; gap: var(--s2); justify-content: flex-end; flex-wrap: wrap; }
-#choice-body { max-height: 40vh; overflow-y: auto; }
-.choice-file { padding: var(--s2) 0; border-bottom: 1px solid var(--glass-border); }
-.choice-file strong { color: var(--text); }
-.choice-option { margin: var(--s3) 0; }
-.choice-option p { margin-top: var(--s1); }
 .preflight-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: var(--s1); }
 .preflight-table thead tr { border-bottom: 1px solid var(--glass-border); }
 .preflight-table th, .preflight-table td { overflow-wrap: normal; }
