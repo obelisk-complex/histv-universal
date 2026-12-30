@@ -325,15 +325,13 @@ pub async fn read(path: &Path) -> Result<Tags, String> {
 /// `Err` names the first forced mark of `source` that `output` does not have.
 /// Other tags, names, languages and chapters may be left behind.
 pub fn survive(source: &Tags, output: &Tags) -> Result<(), String> {
-    for (kind, word) in [('v', "video"), ('a', "audio"), ('s', "subtitle")] {
-        let pairs = source.of(kind).zip(output.of(kind));
-        for (n, (had, has)) in pairs.enumerate() {
-            if had.flags.contains(&"forced") && !has.flags.contains(&"forced") {
-                return Err(format!(
-                    "the output loses the forced flag of {word} track {}",
-                    n + 1
-                ));
-            }
+    let pairs = source.of('s').zip(output.of('s'));
+    for (n, (had, has)) in pairs.enumerate() {
+        if had.flags.contains(&"forced") && !has.flags.contains(&"forced") {
+            return Err(format!(
+                "the output loses the forced flag of subtitle track {}",
+                n + 1
+            ));
         }
     }
     Ok(())
@@ -498,5 +496,22 @@ mod tests {
         assert_eq!(survive(&had, &Tags::default()), Ok(()));
         let bare = tags(r#"{"streams":[{"codec_type":"audio"}]}"#);
         assert_eq!(survive(&had, &bare), Ok(()));
+    }
+
+    /// MP4Box writes none on a video or sound track.
+    #[test]
+    fn a_forced_flag_counts_on_subtitle_tracks_only() {
+        let track = |kind: &str, forced: u8| {
+            tags(&format!(
+                r#"{{"streams":[{{"codec_type":"{kind}","disposition":{{"forced":{forced}}}}}]}}"#
+            ))
+        };
+        for kind in ["video", "audio"] {
+            assert_eq!(survive(&track(kind, 1), &track(kind, 0)), Ok(()), "{kind}");
+        }
+        assert_eq!(
+            survive(&track("subtitle", 1), &track("subtitle", 0)),
+            Err("the output loses the forced flag of subtitle track 1".into())
+        );
     }
 }
