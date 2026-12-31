@@ -1095,3 +1095,15 @@ describe('Rows while a batch is starting', () => {
     assert.deepEqual(edits(app), ['move_queue_item']);
   });
 });
+
+describe('Auto-clear of completed files', () => {
+  it('waits until the statuses are written back to the queue', async () => {
+    const app = loadApp();
+    app.$('#chk-auto-clear').checked = true;
+    await app.emit('batch-started');
+    await app.emit('batch-finished', {});
+    assert.ok(!app.commands().includes('clear_completed'));
+    await app.emit('queue-sync-complete');
+    assert.equal(app.commands().filter(c => c === 'clear_completed').length, 1);
+  });
+});

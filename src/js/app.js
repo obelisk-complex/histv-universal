@@ -3392,15 +3392,6 @@
         announceStatus('Batch finished');
         updateBatchButtons();
 
-        // Auto-clear completed items if enabled
-        if (chkAutoClear.checked) {
-          try {
-            await invoke('clear_completed');
-          } catch (e) {
-            console.warn('Auto-clear failed:', e);
-          }
-        }
-
         // Re-fetch queue (statuses may not be synced yet - queue-sync-complete
         // fires after the backend writes final statuses to the shared queue).
         selectedRows.clear();
@@ -3414,6 +3405,16 @@
       listen('queue-sync-complete', async () => {
         // The post-batch action arrives right behind this.
         held = batchWasCancelled ? null : [];
+        // Auto-clear completed items if enabled. Statuses are written back by
+        // row number, so the rows stay in place until then.
+        if (chkAutoClear.checked) {
+          try {
+            await invoke('clear_completed');
+            selectedRows.clear();
+          } catch (e) {
+            console.warn('Auto-clear failed:', e);
+          }
+        }
         await fetchQueue();
         renderQueue();
 
