@@ -2894,6 +2894,24 @@ fn pictures_lost_where_the_clock_jumps_keep_the_original() {
     }
 }
 
+/// ffmpeg leaves a hole in an FLV's clock as it is, so the new file has it too.
+#[test]
+fn a_hole_in_an_flv_does_not_keep_the_original() {
+    if !setup() {
+        return;
+    }
+    for threshold in [ENCODE, COPY] {
+        let dir = tempfile::tempdir().unwrap();
+        let whole = dir.path().join("whole.flv");
+        make(&whole, VIDEO, &["-c:v", "libx264", "-bf", "0", "-c:a", "aac"]);
+        let src = dir.path().join("h.flv");
+        let later = "setts=pts='if(lt(PTS*TB,3),PTS,PTS+60/TB)':dts='if(lt(DTS*TB,3),DTS,DTS+60/TB)'";
+        converted(&whole, &["-c", "copy", "-bsf:v", later, "-bsf:a", later], &src);
+        std::fs::remove_file(whole).unwrap();
+        assert_converted(&src, settings("replace", dir.path(), threshold));
+    }
+}
+
 /// A screen recording: two seconds at 60 pictures a second, then four a second,
 /// in a file whose H.264 states 30.
 fn variable_rate(path: &Path) {

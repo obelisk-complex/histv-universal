@@ -234,7 +234,7 @@ pub async fn verify(
     same_timings(&source, &output, check.encoded_video, check.encoded_audio)?;
     let has_pictures = output_decodes(check, control, sink).await?;
     let video = source.kind("video").next();
-    let jumps = video.map_or(0, |s| timing(&s.timed, source.clock_can_jump()).jumps);
+    let jumps = video.map_or(0, |s| timing(&s.timed, source.clock_jumps()).jumps);
     // The pictures of an animation are timed by its own delays.
     let moving = video.is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
     if check.encoded_video && !moving || jumps > 0 {
@@ -545,12 +545,16 @@ impl Scan {
         }
     }
 
-    /// MPEG transport and program streams and FLV can restart or skip their
-    /// clock, and ffmpeg closes such a jump up.
-    fn clock_can_jump(&self) -> bool {
-        ["mpegts", "mpeg", "flv"]
-            .iter()
-            .any(|f| self.format.split(',').any(|name| name == *f))
+    /// For a container whose clock can jump, which ffmpeg closes up: how far
+    /// the clock may run on between two pictures. MPEG transport and program
+    /// streams restart or skip it. In FLV ffmpeg leaves a skip ahead as it is,
+    /// so only a step back is a jump.
+    fn clock_jumps(&self) -> Option<f64> {
+        self.format.split(',').find_map(|name| match name {
+            "mpegts" | "mpeg" => Some(LONGEST_WAIT_SECS),
+            "flv" => Some(f64::INFINITY),
+            _ => None,
+        })
     }
 
     fn stream(&mut self, index: u64) -> &mut Stream {
@@ -1321,7 +1325,7 @@ fn compare(
     Ok(())
 }
 
-/// How far a clock may run on between two pictures. A longer wait may be a hole
+/// How far an MPEG clock may run on between two pictures. A longer wait may be a hole
 /// in the recording or a clock that skipped: ffmpeg closes it up.
 const LONGEST_WAIT_SECS: f64 = 10.0;
 
@@ -1371,9 +1375,10 @@ struct Timing {
     jumps: usize,
 }
 
-/// Whether the clock jumps between two packets.
-fn jumped(a: &Packet, b: &Packet) -> bool {
-    b.clock < a.clock || b.clock > a.clock + LONGEST_WAIT_SECS
+/// Whether the clock jumps between two packets, for a container whose clock
+/// may run on `longest` seconds.
+fn jumped(a: &Packet, b: &Packet, longest: Option<f64>) -> bool {
+    longest.is_some_and(|longest| b.clock < a.clock || b.clock > a.clock + longest)
 }
 
 /// Slots a picture may come ahead of its turn before ffmpeg drops one. A lone
@@ -1382,8 +1387,8 @@ const CROWDED_SLOTS: f64 = 1.05;
 
 /// Whether ffmpeg, placing pictures on a grid of `rate` slots a second, finds
 /// too many for the slots and drops some.
-fn crowded(packets: &[Packet], rate: f64, can_jump: bool) -> bool {
-    let mut stretches = packets.chunk_by(|a, b| !(can_jump && jumped(a, b)));
+fn crowded(packets: &[Packet], rate: f64, jumps: Option<f64>) -> bool {
+    let mut stretches = packets.chunk_by(|a, b| !jumped(a, b, jumps));
     stretches.any(|stretch| {
         let mut times: Vec<f64> = stretch.iter().map(|p| p.at).collect();
         times.sort_by(f64::total_cmp);
@@ -1430,16 +1435,15 @@ pub(crate) async fn pictures_crowd(
             .filter(|p| !p.hidden && !(video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
             .copied()
             .collect();
-        Ok(crowded(&shown, rate, source.clock_can_jump()))
+        Ok(crowded(&shown, rate, source.clock_jumps()))
     };
     once(path, format!("crowded {rate}"), control, read).await
 }
 
-fn timing(packets: &[Packet], can_jump: bool) -> Timing {
-    let jumped = |a: &Packet, b: &Packet| can_jump && jumped(a, b);
+fn timing(packets: &[Packet], jumps: Option<f64>) -> Timing {
     let mut timing = Timing::default();
     let mut before: Option<Packet> = None;
-    for stretch in packets.chunk_by(|a, b| !jumped(a, b)) {
+    for stretch in packets.chunk_by(|a, b| !jumped(a, b, jumps)) {
         if let Some(a) = before {
             let step = (stretch[0].clock - a.clock).max(-1.0);
             timing.least += step.min(a.length);
@@ -1464,7 +1468,7 @@ fn timing(packets: &[Packet], can_jump: bool) -> Timing {
 /// animation ffmpeg cannot read plays for.
 fn runs_no_longer(output: &Scan, secs: f64) -> Result<(), String> {
     for stream in output.kind("video") {
-        let span = timing(&stream.timed, false).most;
+        let span = timing(&stream.timed, None).most;
         if span > secs + SPAN_TOLERANCE_SECS {
             return Err(format!("video is {span:.1} s long (original {secs:.1} s)"));
         }
@@ -1521,8 +1525,8 @@ fn same_timing(
     // A recording that starts mid-picture loses what comes before its first
     // keyframe.
     let keyed = taken.iter().position(|p| p.keyframe).unwrap_or(0);
-    let all = timing(&taken, source.clock_can_jump());
-    let mut least = timing(&taken[keyed..], source.clock_can_jump());
+    let all = timing(&taken, source.clock_jumps());
+    let mut least = timing(&taken[keyed..], source.clock_jumps());
     // An encode of a not-coded picture has a gap where it was, and shows the
     // last picture at the very end.
     let mut longest = all.wait;
@@ -1531,11 +1535,11 @@ fn same_timing(
         let coded: Vec<Packet> = taken[keyed..].iter().filter(is_coded).copied().collect();
         let end = |packets: &[Packet]| packets.iter().map(|p| p.at).fold(f64::MIN, f64::max);
         let still = end(&taken) - end(&coded);
-        let coded = timing(&coded, source.clock_can_jump());
+        let coded = timing(&coded, source.clock_jumps());
         longest = longest.max(coded.wait).max(still);
         least.least = least.least.min(coded.least);
     }
-    let made = timing(&has.timed, false);
+    let made = timing(&has.timed, None);
     if made.most > all.most + all.last + filled + SPAN_TOLERANCE_SECS
         || made.most + SPAN_TOLERANCE_SECS < least.least
     {
@@ -1796,10 +1800,10 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(!crowded(&packets(&[0.0, 0.04, 0.08, 0.08, 0.12]), 25.0, false));
-        assert!(!crowded(&packets(&[0.0, 0.037, 0.083, 0.117, 0.163]), 25.0, false));
+        assert!(!crowded(&packets(&[0.0, 0.04, 0.08, 0.08, 0.12]), 25.0, None));
+        assert!(!crowded(&packets(&[0.0, 0.037, 0.083, 0.117, 0.163]), 25.0, None));
         let burst: Vec<f64> = (0..8).map(|n| f64::from(n) * 0.02).collect();
-        assert!(crowded(&packets(&burst), 25.0, false));
+        assert!(crowded(&packets(&burst), 25.0, None));
     }
 
     /// A track that starts further in than the encode reads.
@@ -2282,16 +2286,21 @@ mod tests {
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
             scan(&lines)
         };
-        let of = |film: &Scan, can_jump| {
-            let t = timing(&film.streams[0].timed, can_jump);
+        let of = |film: &Scan, jumps| {
+            let t = timing(&film.streams[0].timed, jumps);
             (t.least, t.most, t.wait, t.jumps)
         };
         // The clock starts again, then skips a minute.
         let restarted = film(&[0.0, 1.0, 2.0, 0.0, 1.0, 61.0, 62.0]);
-        assert_eq!(of(&restarted, true), (4.0, 65.0, 1.0, 2));
-        assert_eq!(of(&restarted, false), (62.0, 62.0, 59.0, 0));
+        let mpeg = Some(LONGEST_WAIT_SECS);
+        assert_eq!(of(&restarted, mpeg), (4.0, 65.0, 1.0, 2));
+        assert_eq!(of(&restarted, None), (62.0, 62.0, 59.0, 0));
+        // In FLV only the step back is a jump.
+        let flv = scan(&["format|format_name=flv"]).clock_jumps();
+        assert_eq!(of(&restarted, flv).2, 60.0);
+        assert_eq!(of(&restarted, flv).3, 1);
         // A hole of a few seconds is part of the recording.
-        assert_eq!(of(&film(&[0.0, 1.0, 9.0]), true), (9.0, 9.0, 8.0, 0));
+        assert_eq!(of(&film(&[0.0, 1.0, 9.0]), mpeg), (9.0, 9.0, 8.0, 0));
     }
 
     /// A recording joined from two parts, the second clock a second behind.
