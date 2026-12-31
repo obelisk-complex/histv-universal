@@ -268,7 +268,9 @@ fn pictures(video: &Path) -> Vec<Vec<u8>> {
 /// to the `n`th picture shown. `seconds` gives that picture's time.
 fn source_clip(path: &Path, meta: Meta, audio: &str, seconds: &dyn Fn(usize) -> f64) {
     let raw = path.with_extension("raw.h265");
-    let input = format!("testsrc2=s=320x240:r=30000/1001:d=2,trim=end_frame={FRAMES}");
+    // The stream states this rate, and the last picture lasts one turn of it.
+    let rate = 1.0 / (seconds(1) - seconds(0));
+    let input = format!("testsrc2=s=320x240:r={rate}:d=2,trim=end_frame={FRAMES}");
     ffmpeg(&[
         "-f",
         "lavfi",
@@ -572,6 +574,49 @@ fn variable(n: usize) -> f64 {
     constant(n + 2 * n.saturating_sub(FRAMES / 2))
 }
 
+/// 60 pictures a second with one 12 ms late and the next 3 ms early: close
+/// enough for ffmpeg's grid to drop one, and for the raw HEVC remux to even out.
+fn uneven(n: usize) -> f64 {
+    n as f64 / 60.0
+        + match n {
+            25 => 0.012,
+            26 => -0.003,
+            _ => 0.0,
+        }
+}
+
+/// Replaced by a file the metadata step rebuilt at an even rate, its pictures
+/// within what that step is allowed.
+fn replaces_an_uneven_clip(meta: Meta, ext: &str) {
+    let job = replace(meta, ext, &uneven);
+    let log = job.log();
+    assert!(log.contains("-enc_time_base"), "{log}");
+    assert_eq!(job.item.status, QueueItemStatus::Done, "{log}");
+    let preserved = match meta {
+        Meta::Dovi => "Dolby Vision preserved",
+        Meta::Hdr10Plus => "HDR10+ preserved",
+    };
+    assert!(log.contains(preserved), "{log}");
+    assert_ne!(
+        std::fs::read(&job.source).unwrap(),
+        std::fs::read(&job.original).unwrap()
+    );
+    let (want, got) = (times(&job.original), times(&job.source));
+    assert_eq!(got.len(), want.len(), "{log}");
+    let furthest = want.iter().zip(&got).map(|(w, g)| (w - g).abs());
+    let furthest = furthest.fold(0.0, f64::max);
+    assert!((0.008..0.02).contains(&furthest), "{furthest} s: {log}");
+    assert_eq!(stream_metadata(&job.source, meta).len(), FRAMES, "{log}");
+}
+
+#[test]
+fn hdr10plus_rebuilt_at_an_even_rate_replaces_an_uneven_original() {
+    if has_x265() {
+        replaces_an_uneven_clip(Meta::Hdr10Plus, "mp4");
+        replaces_an_uneven_clip(Meta::Hdr10Plus, "mkv");
+    }
+}
+
 /// HDR10+ is per-frame side data: the probe has to read a picture to find it.
 #[test]
 fn probe_finds_hdr10plus_in_a_real_clip() {
@@ -641,6 +686,13 @@ fn dolby_vision_plays_in_order_with_its_own_metadata() {
 fn dolby_vision_with_a_variable_frame_rate_is_converted_without_it() {
     if has_x265() && has_mp4box() {
         replace(Meta::Dovi, "mp4", &variable).assert_converted_without_it();
+    }
+}
+
+#[test]
+fn dolby_vision_rebuilt_at_an_even_rate_replaces_an_uneven_original() {
+    if has_x265() && has_mp4box() {
+        replaces_an_uneven_clip(Meta::Dovi, "mp4");
     }
 }
 

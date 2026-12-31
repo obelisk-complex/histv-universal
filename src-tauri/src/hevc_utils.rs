@@ -481,8 +481,9 @@ pub fn display_index(order: Option<&[usize]>, decode_index: usize) -> usize {
 // ── Remux check ──────────────────────────────────────────────────
 
 /// How far a picture may move against the encode, in seconds. Covers the
-/// millisecond rounding of Matroska timestamps.
-const TIMING_TOLERANCE: f64 = 0.02;
+/// millisecond rounding of Matroska timestamps. The completeness check allows
+/// a rebuilt file the same against the source.
+pub(crate) const TIMING_TOLERANCE: f64 = 0.02;
 
 /// How far the sound may move against the picture. Covers the AAC priming
 /// an ADTS file drops, and is below what a viewer notices.

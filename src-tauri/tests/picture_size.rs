@@ -123,6 +123,7 @@ async fn check(source: &Path, output: &Path) -> Result<(), String> {
         shows_hidden: false,
         encoded_video: false,
         keeps_times: false,
+        rebuilt: false,
         encoded_audio: &[],
         duration_secs: 0.0,
     };

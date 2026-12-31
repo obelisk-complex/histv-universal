@@ -65,6 +65,9 @@ pub struct Check<'a> {
     /// The encode was to keep the time of every picture, which ffmpeg's grid
     /// would not hold.
     pub keeps_times: bool,
+    /// The output was rebuilt from raw HEVC, at an even rate, to carry its
+    /// Dolby Vision or HDR10+.
+    pub rebuilt: bool,
     /// The audio tracks of the source that were encoded and not copied.
     pub encoded_audio: &'a [usize],
     /// The source's length as probed, for progress. Zero when not known.
@@ -247,7 +250,7 @@ pub async fn verify(
     if check.keeps_times {
         let shown = output.kind("video").next().map(|s| s.timed.as_slice());
         let has_times = shown.unwrap_or_default().iter().map(|p| p.at).collect();
-        same_times(had_times, has_times)?;
+        same_times(had_times, has_times, check.rebuilt)?;
     }
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
@@ -780,6 +783,7 @@ pub(crate) async fn field_orders(
         shows_hidden: false,
         encoded_video: false,
         keeps_times: false,
+        rebuilt: false,
         encoded_audio: &[],
         duration_secs,
     };
@@ -1090,6 +1094,7 @@ fn reading(path: &Path, threads: u32, low_priority: bool, duration_secs: f64) ->
         shows_hidden: false,
         encoded_video: false,
         keeps_times: false,
+        rebuilt: false,
         encoded_audio: &[],
         duration_secs,
     }
@@ -1645,8 +1650,14 @@ const TIME_TOLERANCE_SECS: f64 = 0.002;
 
 /// `Err` when a picture of the output is not shown when the source's is, each
 /// counted from the first. A length and a longest gap stay as they were when
-/// pictures move by less than a gap, or change places with their times.
-fn same_times(mut had: Vec<f64>, mut has: Vec<f64>) -> Result<(), String> {
+/// pictures move by less than a gap, or change places with their times. A
+/// `rebuilt` output is allowed what its rebuild was.
+fn same_times(mut had: Vec<f64>, mut has: Vec<f64>, rebuilt: bool) -> Result<(), String> {
+    let tolerance = if rebuilt {
+        crate::hevc_utils::TIMING_TOLERANCE
+    } else {
+        TIME_TOLERANCE_SECS
+    };
     if had.len() != has.len() {
         let (has, had) = (has.len(), had.len());
         return Err(format!("video has {has} pictures (original {had})"));
@@ -1660,7 +1671,7 @@ fn same_times(mut had: Vec<f64>, mut has: Vec<f64>) -> Result<(), String> {
     let pairs = pairs.map(|(had, has)| (had - from, has - made_from));
     let furthest = pairs.max_by(|a, b| (a.0 - a.1).abs().total_cmp(&(b.0 - b.1).abs()));
     match furthest {
-        Some((had, has)) if (had - has).abs() > TIME_TOLERANCE_SECS => Err(format!(
+        Some((had, has)) if (had - has).abs() > tolerance => Err(format!(
             "a picture is shown at {has:.3} s (original {had:.3} s)"
         )),
         _ => Ok(()),
@@ -1913,16 +1924,28 @@ mod tests {
     fn picture_times_match_from_the_first_picture() {
         let had = vec![5.0, 5.0167, 5.0333, 5.05];
         assert_eq!(
-            same_times(had.clone(), vec![0.0, 0.034, 0.017, 0.051]),
+            same_times(had.clone(), vec![0.0, 0.034, 0.017, 0.051], false),
             Ok(())
         );
         let moved = Err("a picture is shown at 0.033 s (original 0.017 s)".into());
         assert_eq!(
-            same_times(had.clone(), vec![0.0, 0.033, 0.033, 0.05]),
+            same_times(had.clone(), vec![0.0, 0.033, 0.033, 0.05], false),
             moved
         );
         let more = Err("video has 5 pictures (original 4)".into());
-        assert_eq!(same_times(had, vec![0.0, 0.017, 0.033, 0.05, 0.067]), more);
+        let has = vec![0.0, 0.017, 0.033, 0.05, 0.067];
+        assert_eq!(same_times(had, has, false), more);
+    }
+
+    #[test]
+    fn a_rebuilt_output_is_allowed_what_its_rebuild_was() {
+        let had = vec![0.0, 0.05, 0.1];
+        let off = |by: f64, rebuilt| same_times(had.clone(), vec![0.0, 0.05 + by, 0.1], rebuilt);
+        assert!(off(0.0015, false).is_ok());
+        assert!(off(0.012, false).is_err());
+        assert!(off(0.012, true).is_ok());
+        assert!(off(-0.019, true).is_ok());
+        assert!(off(0.021, true).is_err());
     }
 
     /// A track that starts further in than the encode reads.
@@ -2324,6 +2347,7 @@ mod tests {
             shows_hidden: false,
             encoded_video,
             keeps_times: false,
+            rebuilt: false,
             encoded_audio,
             duration_secs: 0.0,
         };

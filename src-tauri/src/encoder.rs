@@ -2069,6 +2069,9 @@ async fn handle_post_encode(
     // Whether the output is MP4Box's Dolby Vision package.
     #[cfg_attr(not(feature = "dovi"), allow(unused_mut))]
     let mut packaged = false;
+    // Whether the HDR10+ step's rebuilt file is the output.
+    #[cfg_attr(not(feature = "dovi"), allow(unused_mut))]
+    let mut injected = false;
     // ── Post-encode: DV RPU injection + MP4Box packaging (Tier 1) ──
     #[cfg(feature = "dovi")]
     if let Some(ref rpus) = extracted_rpus {
@@ -2135,11 +2138,14 @@ async fn handle_post_encode(
                     write_log(log_writer, &format!("  {}", result.message));
                     // Replace the encoded file with the injected version
                     if injected_output.exists() {
-                        if let Err(e) =
-                            crate::output_install::install(&injected_output, temp_output_file)
-                        {
-                            sink.log(&format!("  WARNING: Could not rename injected file: {e}"));
-                            let _ = std::fs::remove_file(&injected_output);
+                        match crate::output_install::install(&injected_output, temp_output_file) {
+                            Ok(()) => injected = true,
+                            Err(e) => {
+                                sink.log(&format!(
+                                    "  WARNING: Could not rename injected file: {e}"
+                                ));
+                                let _ = std::fs::remove_file(&injected_output);
+                            }
                         }
                     } else {
                         sink.log("  WARNING: HDR10+ injection produced no file");
@@ -2576,6 +2582,7 @@ async fn handle_post_encode(
                         shows_hidden: settings.shows_hidden(),
                         encoded_video: !copied,
                         keeps_times: keeps_times && !copied,
+                        rebuilt: (packaged || injected) && !copied,
                         encoded_audio: &encoded_audio,
                         duration_secs: item_duration_secs,
                         webp: webp
