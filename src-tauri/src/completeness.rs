@@ -1443,7 +1443,7 @@ pub(crate) async fn encode_pictures(
         let first = video.timed.iter().position(|p| p.keyframe).unwrap_or(0);
         let shown: Vec<Packet> = video.timed[first..]
             .iter()
-            .filter(|p| !p.hidden && !(video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
+            .filter(|p| !(p.hidden || video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
             .copied()
             .collect();
         Ok((shown.len() > 1).then(|| Pictures {
@@ -1814,8 +1814,16 @@ mod tests {
                 })
                 .collect()
         };
-        assert!(!crowded(&packets(&[0.0, 0.04, 0.08, 0.08, 0.12]), 25.0, None));
-        assert!(!crowded(&packets(&[0.0, 0.037, 0.083, 0.117, 0.163]), 25.0, None));
+        assert!(!crowded(
+            &packets(&[0.0, 0.04, 0.08, 0.08, 0.12]),
+            25.0,
+            None
+        ));
+        assert!(!crowded(
+            &packets(&[0.0, 0.037, 0.083, 0.117, 0.163]),
+            25.0,
+            None
+        ));
         let burst: Vec<f64> = (0..8).map(|n| f64::from(n) * 0.02).collect();
         assert!(crowded(&packets(&burst), 25.0, None));
     }

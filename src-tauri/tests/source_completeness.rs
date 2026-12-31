@@ -2824,7 +2824,11 @@ fn program_stream(ts: &Path, path: &Path) {
         for (i, part) in payload.chunks(2000).enumerate() {
             let header = if i == 0 { header } else { &[0x80, 0, 0] };
             out.extend([0, 0, 1, *id]);
-            out.extend(u16::try_from(header.len() + part.len()).unwrap().to_be_bytes());
+            out.extend(
+                u16::try_from(header.len() + part.len())
+                    .unwrap()
+                    .to_be_bytes(),
+            );
             out.extend(header);
             out.extend(part);
         }
@@ -2903,10 +2907,19 @@ fn a_hole_in_an_flv_does_not_keep_the_original() {
     for threshold in [ENCODE, COPY] {
         let dir = tempfile::tempdir().unwrap();
         let whole = dir.path().join("whole.flv");
-        make(&whole, VIDEO, &["-c:v", "libx264", "-bf", "0", "-c:a", "aac"]);
+        make(
+            &whole,
+            VIDEO,
+            &["-c:v", "libx264", "-bf", "0", "-c:a", "aac"],
+        );
         let src = dir.path().join("h.flv");
-        let later = "setts=pts='if(lt(PTS*TB,3),PTS,PTS+60/TB)':dts='if(lt(DTS*TB,3),DTS,DTS+60/TB)'";
-        converted(&whole, &["-c", "copy", "-bsf:v", later, "-bsf:a", later], &src);
+        // A minute later from 3 s on, in FLV's milliseconds. ffmpeg 4.4 splits at commas.
+        let later = "setts=ts=TS+60000*(1+(TS-2999.5)/abs(TS-2999.5))/2";
+        converted(
+            &whole,
+            &["-c", "copy", "-bsf:v", later, "-bsf:a", later],
+            &src,
+        );
         std::fs::remove_file(whole).unwrap();
         assert_converted(&src, settings("replace", dir.path(), threshold));
     }
@@ -2918,17 +2931,30 @@ fn variable_rate(path: &Path) {
     let raw = path.with_file_name("raw.h264");
     let video = "testsrc2=s=320x240:r=30:d=4.54";
     converted_from(video, &["-c:v", "libx264", "-bf", "0"], &raw);
-    let times = "setts=pts='if(lt(N,120),N/60,2+(N-120)/4)/TB':dts='if(lt(N,120),N/60,2+(N-120)/4)/TB'";
+    let cfr = path.with_file_name("cfr.mp4");
+    let timescale = ["-video_track_timescale", "90000"];
     let status = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-r", "30", "-i"])
         .arg(&raw)
-        .args(["-f", "lavfi", "-i", "sine=d=6", "-c:v", "copy", "-bsf:v", times])
-        .args(["-video_track_timescale", "90000", "-c:a", "aac"])
+        .args(["-c:v", "copy"])
+        .args(timescale)
+        .arg(&cfr)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // 1500 ticks a picture, 22500 from the 120th. No commas, for ffmpeg 4.4.
+    let times = "setts=ts=N*1500+(N-120+abs(N-120))*10500";
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-i"])
+        .arg(&cfr)
+        .args(["-c:v", "copy", "-bsf:v", times])
+        .args(timescale)
         .arg(path)
         .status()
         .unwrap();
     assert!(status.success());
     std::fs::remove_file(raw).unwrap();
+    std::fs::remove_file(cfr).unwrap();
 }
 
 /// When each picture of `path` is shown, from the first.
@@ -2998,7 +3024,14 @@ fn an_encode_that_drops_pictures_keeps_the_original() {
     let src = dir.path().join("p.mp4");
     plain(&src);
     let short = dir.path().join("o.mkv");
-    let args = ["-vf", "select='mod(n,4)'", "-vsync", "vfr", "-c:v", "libx264"];
+    let args = [
+        "-vf",
+        "select='mod(n,4)'",
+        "-vsync",
+        "vfr",
+        "-c:v",
+        "libx264",
+    ];
     converted(&src, &[&args[..], &["-c:a", "aac"]].concat(), &short);
     let refused = checked_encode(&src, &short);
     assert_eq!(refused, Err("video has 108 pictures (original 144)".into()));
