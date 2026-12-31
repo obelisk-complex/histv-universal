@@ -3059,7 +3059,7 @@ fn an_encode_that_moves_a_picture_keeps_the_original() {
     if !setup() {
         return;
     }
-    let moved = "setts=pts='PTS+if(eq(N,130),0.05/TB,0)':dts='DTS+if(eq(N,130),0.05/TB,0)'";
+    let moved = "settb=1/90000,setpts='PTS+if(eq(N,130),0.05/TB,0)'";
     for ext in ["mkv", "mp4"] {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("v.mp4");
@@ -3070,7 +3070,7 @@ fn an_encode_that_moves_a_picture_keeps_the_original() {
         converted(&src, &encode, &kept);
         assert_eq!(checked_times(&src, &kept), Ok(()), "{ext}");
         let off = dir.path().join("off").with_extension(ext);
-        converted(&src, &[&encode[..], &["-bsf:v", moved]].concat(), &off);
+        converted(&src, &[&encode[..], &["-vf", moved]].concat(), &off);
         assert_eq!(checked_encode(&src, &off), Ok(()), "{ext}");
         let refused = "a picture is shown at 4.550 s (original 4.500 s)";
         assert_eq!(checked_times(&src, &off), Err(refused.into()), "{ext}");
