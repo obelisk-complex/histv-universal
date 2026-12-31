@@ -784,7 +784,7 @@ pub(crate) async fn field_orders(
         duration_secs,
     };
     let read = async { pictures(&check, path, control, Meter::new(&check, sink, step)).await };
-    let found = once(path, "encode pictures".into(), control, read).await?;
+    let found = once(path, "pictures".into(), control, read).await?;
     Ok(orders(&found))
 }
 
@@ -1419,7 +1419,6 @@ fn crowded(packets: &[Packet], rate: f64, jumps: Option<f64>) -> bool {
 }
 
 /// The pictures an encode is given to time.
-#[derive(Clone)]
 pub(crate) struct Pictures {
     shown: Vec<Packet>,
     jumps: Option<f64>,
@@ -1444,25 +1443,22 @@ pub(crate) async fn encode_pictures(
     sink: &dyn EventSink,
 ) -> Result<Option<Pictures>, String> {
     let check = reading(path, threads, low_priority, duration_secs);
-    let read = async {
-        let source = scan(path, control, Meter::new(&check, sink, step)).await?;
-        let Some(video) = source.kind("video").next().filter(|v| !v.interlaced) else {
-            return Ok(None);
-        };
-        // What an encode gets no picture from: hidden packets, those before
-        // the first keyframe, and ones marked not coded.
-        let first = video.timed.iter().position(|p| p.keyframe).unwrap_or(0);
-        let shown: Vec<Packet> = video.timed[first..]
-            .iter()
-            .filter(|p| !(p.hidden || video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
-            .copied()
-            .collect();
-        Ok((shown.len() > 1).then(|| Pictures {
-            shown,
-            jumps: source.clock_jumps(),
-        }))
+    let source = scan(path, control, Meter::new(&check, sink, step)).await?;
+    let Some(video) = source.kind("video").next().filter(|v| !v.interlaced) else {
+        return Ok(None);
     };
-    once(path, "encode pictures".into(), control, read).await
+    // What an encode gets no picture from: hidden packets, those before
+    // the first keyframe, and ones marked not coded.
+    let first = video.timed.iter().position(|p| p.keyframe).unwrap_or(0);
+    let shown: Vec<Packet> = video.timed[first..]
+        .iter()
+        .filter(|p| !(p.hidden || video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
+        .copied()
+        .collect();
+    Ok((shown.len() > 1).then(|| Pictures {
+        shown,
+        jumps: source.clock_jumps(),
+    }))
 }
 
 fn timing(packets: &[Packet], jumps: Option<f64>) -> Timing {
@@ -2230,6 +2226,36 @@ mod tests {
             shape(720, 576, (16, 15)),
             shape(720, 576, (64, 45))
         ));
+    }
+
+    /// A file of the same size and time as the one read before is read again.
+    #[tokio::test]
+    async fn an_encodes_pictures_are_not_kept() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.mkv");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-nostdin", "-f", "lavfi", "-i"])
+            .args(["testsrc2=s=64x64:d=1", "-c:v", "mpeg4"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let control = crate::test_helpers::NoopBatchControl;
+        let sink = crate::test_helpers::NoopSink;
+        let read = || encode_pictures(&path, 1, false, 1.0, "Reading", &control, &sink);
+        assert!(read().await.unwrap().is_some());
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, vec![0; before.len() as usize]).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(before.modified().unwrap()).unwrap();
+        assert!(read().await.is_err());
     }
 
     #[tokio::test]
