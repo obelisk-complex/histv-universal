@@ -212,7 +212,7 @@ fn shows_as_source(
 }
 
 /// The major version of the ffmpeg in use.
-async fn ffmpeg_major() -> Option<u32> {
+pub(crate) async fn ffmpeg_major() -> Option<u32> {
     let version = ffbin::ffmpeg_command()
         .arg("-version")
         .stdin(std::process::Stdio::null())
@@ -2051,6 +2051,8 @@ async fn handle_post_encode(
     may_lose_fields: bool,
     // The encode converts HDR to standard range.
     tonemaps: bool,
+    // The encode was to keep every picture's time.
+    keeps_times: bool,
     batch_control: &dyn BatchControl,
     #[cfg(feature = "dovi")] extracted_rpus: &Option<dovi_pipeline::ExtractedRpus>,
     #[cfg(not(feature = "dovi"))] _extracted_rpus: &Option<()>,
@@ -2573,6 +2575,7 @@ async fn handle_post_encode(
                         may_lose_fields,
                         shows_hidden: settings.shows_hidden(),
                         encoded_video: !copied,
+                        keeps_times: keeps_times && !copied,
                         encoded_audio: &encoded_audio,
                         duration_secs: item_duration_secs,
                         webp: webp
@@ -4472,6 +4475,7 @@ async fn encode_single_file(
         webp,
         may_lose_fields,
         tonemap_filter.is_some(),
+        drops_pictures,
         batch_control,
         &extracted_rpus,
         &extracted_hdr10plus,

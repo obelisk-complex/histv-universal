@@ -699,6 +699,7 @@ fn an_output_with_a_subtitle_line_cut_short_is_refused() {
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs: 6.0,
     };
@@ -1353,6 +1354,7 @@ fn missing_hdr_brightness_limits_do_not_keep_the_original() {
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs: 6.0,
     };
@@ -2279,6 +2281,7 @@ fn a_copy_of_aac_that_changes_sample_rate_is_refused() {
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs: 12.0,
     };
@@ -2572,6 +2575,7 @@ fn a_new_file_whose_picture_does_not_decode_keeps_the_original() {
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs: 6.0,
     };
@@ -2701,15 +2705,25 @@ fn a_cut_file_with_a_long_hidden_lead_in_is_replaced() {
 /// What the check says of `output` as the conversion of `source`, its sound
 /// encoded and its picture copied.
 fn checked(source: &Path, output: &Path) -> Result<(), String> {
-    checked_as(source, output, false)
+    checked_as(source, output, false, false)
 }
 
 /// `checked`, of an output whose video was encoded.
 fn checked_encode(source: &Path, output: &Path) -> Result<(), String> {
-    checked_as(source, output, true)
+    checked_as(source, output, true, false)
 }
 
-fn checked_as(source: &Path, output: &Path, encoded_video: bool) -> Result<(), String> {
+/// `checked_encode`, of an encode that was to keep every picture's time.
+fn checked_times(source: &Path, output: &Path) -> Result<(), String> {
+    checked_as(source, output, true, true)
+}
+
+fn checked_as(
+    source: &Path,
+    output: &Path,
+    encoded_video: bool,
+    keeps_times: bool,
+) -> Result<(), String> {
     let sink = Sink::default();
     let control = Control(&sink);
     let check = histv_lib::completeness::Check {
@@ -2722,6 +2736,7 @@ fn checked_as(source: &Path, output: &Path, encoded_video: bool) -> Result<(), S
         tonemapped: false,
         may_lose_fields: false,
         encoded_video,
+        keeps_times,
         encoded_audio: &[0],
         duration_secs: 12.0,
     };
@@ -3035,6 +3050,31 @@ fn an_encode_that_drops_pictures_keeps_the_original() {
     converted(&src, &[&args[..], &["-c:a", "aac"]].concat(), &short);
     let refused = checked_encode(&src, &short);
     assert_eq!(refused, Err("video has 108 pictures (original 144)".into()));
+}
+
+/// A picture moved by 50 ms leaves the count, the length and the longest gap
+/// as they were.
+#[test]
+fn an_encode_that_moves_a_picture_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let moved = "setts=pts='PTS+if(eq(N,130),0.05/TB,0)':dts='DTS+if(eq(N,130),0.05/TB,0)'";
+    for ext in ["mkv", "mp4"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("v.mp4");
+        variable_rate(&src);
+        let encode = ["-vsync", "vfr", "-enc_time_base:v", "1/90000"];
+        let encode = [&encode[..], &["-c:v", "libx264", "-bf", "0", "-c:a", "aac"]].concat();
+        let kept = dir.path().join("kept").with_extension(ext);
+        converted(&src, &encode, &kept);
+        assert_eq!(checked_times(&src, &kept), Ok(()), "{ext}");
+        let off = dir.path().join("off").with_extension(ext);
+        converted(&src, &[&encode[..], &["-bsf:v", moved]].concat(), &off);
+        assert_eq!(checked_encode(&src, &off), Ok(()), "{ext}");
+        let refused = "a picture is shown at 4.550 s (original 4.500 s)";
+        assert_eq!(checked_times(&src, &off), Err(refused.into()), "{ext}");
+    }
 }
 
 /// Four seconds of MPEG-4 in AVI with three not-coded pictures together, twice,

@@ -14,6 +14,7 @@
 //! - each picture runs as long as the source's, with the same longest gap;
 //! - an encode, or any output where the source's clock jumps, has as many
 //!   pictures;
+//! - an encode that was to keep every picture's time has each at its time;
 //! - each text subtitle line is shown;
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
@@ -61,6 +62,9 @@ pub struct Check<'a> {
     pub shows_hidden: bool,
     /// The picture was encoded and not copied.
     pub encoded_video: bool,
+    /// The encode was to keep the time of every picture, which ffmpeg's grid
+    /// would not hold.
+    pub keeps_times: bool,
     /// The audio tracks of the source that were encoded and not copied.
     pub encoded_audio: &'a [usize],
     /// The source's length as probed, for progress. Zero when not known.
@@ -203,7 +207,7 @@ pub async fn verify(
     // Ahead of the decode, which fails on a track ffmpeg cannot read and would
     // not say which was lost.
     holds(&output, "audio", source.sound().count())?;
-    let had_pictures = decode(check, &source, &output, control, sink).await?;
+    let (had_pictures, had_times) = decode(check, &source, &output, control, sink).await?;
     compare(&source, &output, check.encoded_video, check.encoded_audio)?;
     let all = crate::late_tracks::all_tracks(check.source, control).await;
     if let Some(all) = all.map_err(|e| format!("the check could not run: {e}"))? {
@@ -239,6 +243,11 @@ pub async fn verify(
     let moving = video.is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
     if check.encoded_video && !moving || jumps > 0 {
         same_picture_count(jumps, had_pictures, has_pictures)?;
+    }
+    if check.keeps_times {
+        let shown = output.kind("video").next().map(|s| s.timed.as_slice());
+        let has_times = shown.unwrap_or_default().iter().map(|p| p.at).collect();
+        same_times(had_times, has_times)?;
     }
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
@@ -770,6 +779,7 @@ pub(crate) async fn field_orders(
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs,
     };
@@ -1079,6 +1089,7 @@ fn reading(path: &Path, threads: u32, low_priority: bool, duration_secs: f64) ->
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs,
     }
@@ -1632,16 +1643,60 @@ fn converted_text_subtitles(source: &Scan, output: &Scan) -> Vec<(usize, usize)>
         .collect()
 }
 
-/// Decode the whole source and throw the result away.
+/// Seconds a picture may be off in an encode that keeps every time: Matroska
+/// rounds to a millisecond, at the first picture and at this one.
+const TIME_TOLERANCE_SECS: f64 = 0.002;
+
+/// `Err` when a picture of the output is not shown when the source's is, each
+/// counted from the first. A length and a longest gap stay as they were when
+/// pictures move by less than a gap, or change places with their times.
+fn same_times(mut had: Vec<f64>, mut has: Vec<f64>) -> Result<(), String> {
+    if had.len() != has.len() {
+        let (has, had) = (has.len(), had.len());
+        return Err(format!("video has {has} pictures (original {had})"));
+    }
+    had.sort_by(f64::total_cmp);
+    has.sort_by(f64::total_cmp);
+    let (Some(&from), Some(&made_from)) = (had.first(), has.first()) else {
+        return Ok(());
+    };
+    let pairs = had.iter().zip(&has);
+    let pairs = pairs.map(|(had, has)| (had - from, has - made_from));
+    let furthest = pairs.max_by(|a, b| (a.0 - a.1).abs().total_cmp(&(b.0 - b.1).abs()));
+    match furthest {
+        Some((had, has)) if (had - has).abs() > TIME_TOLERANCE_SECS => Err(format!(
+            "a picture is shown at {has:.3} s (original {had:.3} s)"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The time of the picture on a line of ffmpeg's `framecrc` output, whose
+/// header gives the length of a tick.
+fn framecrc_time(line: &str, tick: &mut f64) -> Option<f64> {
+    if let Some((num, den)) = line.strip_prefix("#tb 0: ").and_then(|t| t.split_once('/')) {
+        *tick = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+        return None;
+    }
+    let ticks = line.strip_prefix("0,")?.split(',').nth(1)?;
+    Some(ticks.trim().parse::<f64>().ok()? * *tick)
+}
+
+/// Decode the whole source and throw the result away. Gives the number of its
+/// pictures and, for an encode that keeps their times, when ffmpeg shows each.
 async fn decode(
     check: &Check<'_>,
     source: &Scan,
     output: &Scan,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
-) -> Result<u64, String> {
+) -> Result<(u64, Vec<f64>), String> {
     let mut cmd = crate::ffmpeg::ffmpeg_command();
-    cmd.args(["-v", "error", "-nostdin", "-nostats", "-progress", "pipe:1"]);
+    cmd.args(["-v", "error", "-nostdin", "-nostats"]);
+    // The list of picture times has the pipe to itself.
+    if !check.keeps_times {
+        cmd.args(["-progress", "pipe:1"]);
+    }
     if check.threads > 0 {
         cmd.args(["-threads", &check.threads.to_string()]);
     }
@@ -1655,17 +1710,45 @@ async fn decode(
         cmd.args([format!("-c:s:{n}"), "ass".to_string()]);
     }
     cmd.args(["-f", "null", "-"]);
+    if check.keeps_times {
+        // ffmpeg before 5.1 has no `-fps_mode`.
+        let major = crate::encoder::ffmpeg_major().await;
+        let mode = if major.is_some_and(|m| m < 6) {
+            "-vsync"
+        } else {
+            "-fps_mode"
+        };
+        cmd.args(["-map", "0:V:0", mode, "passthrough", "-enc_time_base:v"]);
+        cmd.args([
+            "1/90000",
+            "-c:v",
+            "wrapped_avframe",
+            "-f",
+            "framecrc",
+            "pipe:1",
+        ]);
+    }
     below_normal(&mut cmd, check.low_priority);
     let mut meter = Meter::new(check, sink, "Checking the original");
     let mut pictures = 0;
+    let mut times = Vec::new();
+    let mut tick = 0.0;
     let error = run(cmd, check.low_priority, control, |line| {
-        pictures = count(line).unwrap_or(pictures);
-        meter.progress(line)
+        if !check.keeps_times {
+            pictures = count(line).unwrap_or(pictures);
+            meter.progress(line);
+        } else if let Some(at) = framecrc_time(line, &mut tick) {
+            times.push(at);
+            meter.at(at);
+        }
     })
     .await?;
+    if check.keeps_times {
+        pictures = times.len() as u64;
+    }
     match error {
         Some(error) => Err(format!("read errors in the original: {error}")),
-        None => Ok(pictures),
+        None => Ok((pictures, times)),
     }
 }
 
@@ -1826,6 +1909,24 @@ mod tests {
         ));
         let burst: Vec<f64> = (0..8).map(|n| f64::from(n) * 0.02).collect();
         assert!(crowded(&packets(&burst), 25.0, None));
+    }
+
+    /// Times are counted from the first picture and listed in any order;
+    /// Matroska's rounding is within the tolerance.
+    #[test]
+    fn picture_times_match_from_the_first_picture() {
+        let had = vec![5.0, 5.0167, 5.0333, 5.05];
+        assert_eq!(
+            same_times(had.clone(), vec![0.0, 0.034, 0.017, 0.051]),
+            Ok(())
+        );
+        let moved = Err("a picture is shown at 0.033 s (original 0.017 s)".into());
+        assert_eq!(
+            same_times(had.clone(), vec![0.0, 0.033, 0.033, 0.05]),
+            moved
+        );
+        let more = Err("video has 5 pictures (original 4)".into());
+        assert_eq!(same_times(had, vec![0.0, 0.017, 0.033, 0.05, 0.067]), more);
     }
 
     /// A track that starts further in than the encode reads.
@@ -2196,6 +2297,7 @@ mod tests {
             may_lose_fields: false,
             shows_hidden: false,
             encoded_video,
+            keeps_times: false,
             encoded_audio,
             duration_secs: 0.0,
         };

@@ -1097,6 +1097,7 @@ async fn verified(source: &Path, output: &Path) -> Result<(), String> {
         may_lose_fields: false,
         shows_hidden: false,
         encoded_video: false,
+        keeps_times: false,
         encoded_audio: &[],
         duration_secs: 0.0,
         webp: None,
