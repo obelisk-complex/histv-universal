@@ -227,13 +227,15 @@ Rotated and mirrored sources keep their orientation. A VAAPI encode of one decod
 
 ### Precision mode
 
-One checkbox for the best quality the app can produce. It picks the smartest encoding strategy based on how much RAM your system has:
+One checkbox for the best quality the app can produce. It uses the software encoder and, for H.264, looks further ahead where your system has the RAM:
 
-| Your RAM | What it does |
+| Your RAM | How far ahead the H.264 encoder looks |
 |----------|-------------|
-| 16GB or more | Looks 250 frames ahead to plan bitrate (single pass) |
-| 8-16GB | Looks 120 frames ahead to plan bitrate (single pass) |
-| Under 8GB | Scans the whole file first, then encodes (two passes) |
+| 16GB or more | 250 frames |
+| 8-16GB | 120 frames |
+| Under 8GB | x264's default |
+
+The H.265 and AV1 encoders use their default lookahead. Each file is encoded in one pass.
 
 Before starting the full encode, it tests a few short clips to make sure the result won't end up bigger than the original. If it would, the app switches to a safer mode automatically.
 

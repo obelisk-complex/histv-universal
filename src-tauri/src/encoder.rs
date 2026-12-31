@@ -2870,7 +2870,7 @@ fn own_source_test(replace_mode: bool) -> fn(&std::path::Path, &std::path::Path)
 
 /// Encode a single file from the queue. Handles field extraction, MKV tag
 /// repair, encode decision, DV/HDR10+ metadata extraction, FFmpeg arg
-/// assembly, precision mode CRF probe, two-pass or single-pass encode,
+/// assembly, precision mode CRF probe, encode,
 /// hardware fallback on failure, and post-encode processing.
 #[allow(clippy::too_many_arguments)]
 async fn encode_single_file(
@@ -3737,8 +3737,9 @@ async fn encode_single_file(
             Some(_) | None => {
                 // CRF is viable (or file was too short to probe) - enhance
                 // based on available system RAM (#3 - use cached value).
-                let use_lookahead = !precision_needs_two_pass_with_ram(cached_ram_gb);
-                let lookahead = if use_lookahead {
+                // ffmpeg passes rc-lookahead to libx264 and to neither libx265
+                // nor libsvtav1.
+                let lookahead = if file_encoder == "libx264" {
                     lookahead_for_ram_with_cache(cached_ram_gb)
                 } else {
                     0
@@ -3750,13 +3751,11 @@ async fn encode_single_file(
                         "  Precision mode: rc-lookahead {} ({}GB RAM)",
                         lookahead, cached_ram_gb
                     ));
-                } else if use_lookahead {
+                } else {
                     sink.log(&format!(
                         "  Precision mode: default lookahead ({}GB RAM)",
                         cached_ram_gb
                     ));
-                } else {
-                    sink.log(&format!("  Precision mode: two-pass ({}GB RAM - insufficient for extended lookahead)", cached_ram_gb));
                 }
 
                 // Cap with maxrate based on the user's target and peak multiplier
@@ -3779,8 +3778,6 @@ async fn encode_single_file(
 
                 let precision_note = if lookahead > 0 {
                     format!(" (precision: lookahead {})", lookahead)
-                } else if !use_lookahead {
-                    " (precision: 2-pass)".to_string()
                 } else {
                     " (precision)".to_string()
                 };
@@ -4092,169 +4089,38 @@ async fn encode_single_file(
             batch_control,
         };
 
-        // Spawn ffmpeg - optionally as a two-pass encode.
-        // Precision mode on low-RAM systems (<8GB) uses two-pass CRF instead
-        // of extended lookahead, since the lookahead would consume too much memory.
-        let precision_two_pass = settings.precision_mode
-            && is_sw
-            && is_crf_decision
-            && precision_needs_two_pass_with_ram(cached_ram_gb);
-        let use_two_pass = precision_two_pass;
-
-        if use_two_pass {
-            // ── Two-pass VBR (software encoders only) (#5) ──
-            // TempDir auto-cleans passlog files on drop (including break 'outer).
-            let passlog_dir = tempfile::Builder::new()
-                .prefix("histv_2pass_")
-                .tempdir()
-                .map_err(|e| format!("Could not create passlog temp dir: {e}"));
-            let passlog_prefix = match passlog_dir {
-                Ok(ref d) => d.path().join("passlog").to_string_lossy().to_string(),
-                Err(ref e) => {
-                    sink.log(&format!("  ERROR: {e}"));
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
+        match run_ffmpeg_with_progress(&ffmpeg_args, item_duration_secs, None, &ffmpeg_ctx).await {
+            Ok(r) if r.was_cancelled_all => {
+                sink.log("  Cancelled (batch cancel)");
+                write_log(log_writer, "  Cancelled (batch cancel)");
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
                 }
-            };
-
-            let fmt = if ext == "mp4" { "mp4" } else { "matroska" };
-
-            // Pass 1: analysis only - build args fresh from components
-            let pass1_args = build_two_pass_args(&ffmpeg_args, 1, &passlog_prefix, fmt);
-
-            let pass1_cmd = format!("ffmpeg {}", pass1_args.join(" "));
-            sink.batch_command(&pass1_cmd);
-            write_log(log_writer, &format!("  CMD (pass 1): {pass1_cmd}"));
-
-            match run_ffmpeg_with_progress(
-                &pass1_args,
-                item_duration_secs,
-                Some((1, 2)),
-                &ffmpeg_ctx,
-            )
-            .await
-            {
-                Ok(r) if r.was_cancelled_all => {
-                    sink.log("  Cancelled (batch cancel)");
-                    write_log(log_writer, "  Cancelled (batch cancel)");
-                    queue[idx].status = QueueItemStatus::Cancelled;
-                    sink.queue_item_updated(idx, "Cancelled");
-                    return EncodeFileResult::CancelledAll;
-                }
-                Ok(r) if r.was_cancelled_current => {
-                    sink.log("  Cancelled current file");
-                    write_log(log_writer, "  Cancelled");
-                    queue[idx].status = QueueItemStatus::Cancelled;
-                    sink.queue_item_updated(idx, "Cancelled");
-                    return EncodeFileResult::CancelledCurrent;
-                }
-                Ok(r) if r.exit_code != 0 => {
-                    sink.log(&format!(
-                        "  ERROR: Pass 1 failed (exit code {})",
-                        r.exit_code
-                    ));
-                    write_log(log_writer, "  ERROR: Pass 1 failed");
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
-                }
-                Err(e) => {
-                    sink.log(&format!("  ERROR: {e}"));
-                    write_log(log_writer, &format!("  ERROR: {e}"));
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
-                }
-                _ => {} // pass 1 OK
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                return EncodeFileResult::CancelledAll;
             }
-
-            // Pass 2: actual encode with stats from pass 1
-            let pass2_args = build_two_pass_args(&ffmpeg_args, 2, &passlog_prefix, fmt);
-
-            let pass2_cmd = format!("ffmpeg {}", pass2_args.join(" "));
-            sink.batch_command(&pass2_cmd);
-            write_log(log_writer, &format!("  CMD (pass 2): {pass2_cmd}"));
-
-            match run_ffmpeg_with_progress(
-                &pass2_args,
-                item_duration_secs,
-                Some((2, 2)),
-                &ffmpeg_ctx,
-            )
-            .await
-            {
-                Ok(r) if r.was_cancelled_all => {
-                    sink.log("  Cancelled (batch cancel)");
-                    write_log(log_writer, "  Cancelled (batch cancel)");
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                    }
-                    queue[idx].status = QueueItemStatus::Cancelled;
-                    sink.queue_item_updated(idx, "Cancelled");
-                    return EncodeFileResult::CancelledAll;
+            Ok(r) if r.was_cancelled_current => {
+                sink.log("  Cancelled current file");
+                write_log(log_writer, "  Cancelled");
+                if temp_output_file.exists() {
+                    let _ = std::fs::remove_file(&temp_output_file);
+                    sink.log("  Partial output removed");
                 }
-                Ok(r) if r.was_cancelled_current => {
-                    sink.log("  Cancelled current file");
-                    write_log(log_writer, "  Cancelled");
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                        sink.log("  Partial output removed");
-                    }
-                    queue[idx].status = QueueItemStatus::Cancelled;
-                    sink.queue_item_updated(idx, "Cancelled");
-                    return EncodeFileResult::CancelledCurrent;
-                }
-                Ok(r) => {
-                    exit_code = r.exit_code;
-                    final_frame_count = Some(r.frame_count);
-                }
-                Err(e) => {
-                    sink.log(&format!("  ERROR: {e}"));
-                    write_log(log_writer, &format!("  ERROR: {e}"));
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
-                }
+                queue[idx].status = QueueItemStatus::Cancelled;
+                sink.queue_item_updated(idx, "Cancelled");
+                return EncodeFileResult::CancelledCurrent;
             }
-            // passlog_dir dropped here — auto-cleans passlog files
-        } else {
-            // ── Single-pass encode ──
-            match run_ffmpeg_with_progress(&ffmpeg_args, item_duration_secs, None, &ffmpeg_ctx)
-                .await
-            {
-                Ok(r) if r.was_cancelled_all => {
-                    sink.log("  Cancelled (batch cancel)");
-                    write_log(log_writer, "  Cancelled (batch cancel)");
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                    }
-                    queue[idx].status = QueueItemStatus::Cancelled;
-                    sink.queue_item_updated(idx, "Cancelled");
-                    return EncodeFileResult::CancelledAll;
-                }
-                Ok(r) if r.was_cancelled_current => {
-                    sink.log("  Cancelled current file");
-                    write_log(log_writer, "  Cancelled");
-                    if temp_output_file.exists() {
-                        let _ = std::fs::remove_file(&temp_output_file);
-                        sink.log("  Partial output removed");
-                    }
-                    queue[idx].status = QueueItemStatus::Cancelled;
-                    sink.queue_item_updated(idx, "Cancelled");
-                    return EncodeFileResult::CancelledCurrent;
-                }
-                Ok(r) => {
-                    exit_code = r.exit_code;
-                    final_frame_count = Some(r.frame_count);
-                }
-                Err(e) => {
-                    sink.log(&format!("  ERROR: {e}"));
-                    write_log(log_writer, &format!("  ERROR: {e}"));
-                    queue[idx].status = QueueItemStatus::Failed;
-                    sink.queue_item_updated(idx, "Failed");
-                    return EncodeFileResult::Failed;
-                }
+            Ok(r) => {
+                exit_code = r.exit_code;
+                final_frame_count = Some(r.frame_count);
+            }
+            Err(e) => {
+                sink.log(&format!("  ERROR: {e}"));
+                write_log(log_writer, &format!("  ERROR: {e}"));
+                queue[idx].status = QueueItemStatus::Failed;
+                sink.queue_item_updated(idx, "Failed");
+                return EncodeFileResult::Failed;
             }
         }
 
@@ -5207,63 +5073,12 @@ async fn run_encode_loop_impl(
 
 // ── Shared helpers ──────────────────────────────────────────────
 
-/// Null device path for two-pass first-pass output.
-#[cfg(windows)]
-const NULL_DEVICE: &str = "NUL";
-#[cfg(not(windows))]
-const NULL_DEVICE: &str = "/dev/null";
-
 /// Result from running an ffmpeg child with progress tracking.
 struct FfmpegRunResult {
     exit_code: i32,
     was_cancelled_current: bool,
     was_cancelled_all: bool,
     frame_count: u64,
-}
-
-/// Build two-pass argument lists directly from components (#5).
-/// Instead of cloning the base args and inserting at arbitrary positions,
-/// this reconstructs the arg list with pass flags in the correct place.
-///
-/// For pass 1: strips the output path and replaces it with -f <fmt> NUL,
-/// adds -an -sn (no audio/subs for analysis pass), and inserts -pass 1.
-/// For pass 2: inserts -pass 2 and -passlogfile before the output path.
-fn build_two_pass_args(
-    base_args: &[String],
-    pass_num: u8,
-    passlog_prefix: &str,
-    container_fmt: &str,
-) -> Vec<String> {
-    // The output path is always the last element in the base args
-    let output_path = base_args.last().map(|s| s.as_str()).unwrap_or("");
-    let args_without_output = &base_args[..base_args.len().saturating_sub(1)];
-
-    let mut args: Vec<String> = Vec::with_capacity(base_args.len() + 8);
-    args.extend(args_without_output.iter().cloned());
-
-    // Insert pass flags before the output
-    args.extend([
-        "-pass".into(),
-        pass_num.to_string(),
-        "-passlogfile".into(),
-        passlog_prefix.to_string(),
-    ]);
-
-    if pass_num == 1 {
-        // Pass 1: analysis only - no audio/subs, output to null device
-        args.extend([
-            "-an".into(),
-            "-sn".into(),
-            "-f".into(),
-            container_fmt.into(),
-            NULL_DEVICE.into(),
-        ]);
-    } else {
-        // Pass 2: full encode to the real output path
-        args.push(output_path.to_string());
-    }
-
-    args
 }
 
 /// Context for a single `run_ffmpeg_with_progress` invocation, grouping
@@ -5286,8 +5101,7 @@ fn stall_limit() -> std::time::Duration {
 }
 
 /// Spawn ffmpeg with the given args, stream stderr for progress, handle
-/// pause/cancel, and return the result. Extracted to avoid duplicating the
-/// poll loop for two-pass encoding and software fallback.
+/// pause/cancel, and return the result. Shared with the software fallback and the CRF probe.
 ///
 /// `ctx.stderr_log` is an optional shared batch log file. When provided, all
 /// ffmpeg stderr output is appended there. `ctx.stderr_label` is written into
@@ -5433,9 +5247,15 @@ async fn run_ffmpeg_with_progress(
 /// Detect total system RAM in gigabytes (approximate, zero-dependency).
 /// Result is cached after the first call to avoid spawning subprocesses
 /// (macOS uses `sysctl`) on every invocation.
+/// `HISTV_RAM_GB` states another amount for tests.
 pub fn get_system_ram_gb() -> u64 {
     static CACHE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *CACHE.get_or_init(get_system_ram_gb_inner)
+    *CACHE.get_or_init(|| {
+        std::env::var("HISTV_RAM_GB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(get_system_ram_gb_inner)
+    })
 }
 
 fn get_system_ram_gb_inner() -> u64 {
@@ -5505,22 +5325,15 @@ fn get_system_ram_gb_inner() -> u64 {
 
 /// Determine the optimal rc-lookahead value based on available system RAM (#3).
 /// Accepts a pre-cached RAM value to avoid re-querying the OS.
-/// Returns 0 to leave ffmpeg's default, or a value up to 250.
-/// Only meaningful for single-pass CRF - two-pass already has full-file data.
+/// Returns 0 to leave the encoder's default, or a value up to 250.
 pub fn lookahead_for_ram_with_cache(ram_gb: u64) -> u32 {
     if ram_gb >= 16 {
         250
     } else if ram_gb >= 8 {
         120
     } else {
-        0 // low RAM - precision mode uses two-pass instead of lookahead
+        0
     }
-}
-
-/// Returns true if the system has insufficient RAM for extended lookahead (#3).
-/// Accepts a pre-cached RAM value.
-pub fn precision_needs_two_pass_with_ram(ram_gb: u64) -> bool {
-    ram_gb < 8
 }
 
 /// Configuration for a CRF viability probe.

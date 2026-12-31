@@ -219,13 +219,15 @@ The dry-run table shows each file's source size, estimated output size, resoluti
 
 ## Precision mode
 
-`--precision` gives you the best quality the encoder can produce. It picks its strategy based on your system's RAM:
+`--precision` gives you the best quality the encoder can produce. It uses the software encoder and, for H.264, looks further ahead where your system has the RAM:
 
-| Your RAM | What it does |
+| Your RAM | How far ahead the H.264 encoder looks |
 |----------|-------------|
-| 16GB or more | Looks 250 frames ahead to plan bitrate (single pass) |
-| 8-16GB | Looks 120 frames ahead to plan bitrate (single pass) |
-| Under 8GB | Scans the whole file first, then encodes (two passes) |
+| 16GB or more | 250 frames |
+| 8-16GB | 120 frames |
+| Under 8GB | x264's default |
+
+The H.265 and AV1 encoders use their default lookahead. Each file is encoded in one pass.
 
 Before starting the full encode, it tests three 10-second clips from different parts of the file. If the estimated output would be bigger than the original, it switches to a safer mode automatically. Files under 2 minutes skip this check.
 

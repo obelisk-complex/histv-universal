@@ -92,8 +92,8 @@ pub struct CliArgs {
     #[arg(long = "low-priority")]
     pub low_priority: bool,
 
-    /// Precision mode: probe CRF viability before encoding, use extended
-    /// lookahead scaled to system RAM, and cap with maxrate. Falls back
+    /// Precision mode: probe CRF viability before encoding, use a longer
+    /// libx264 lookahead where RAM allows, and cap with maxrate. Falls back
     /// to CQP if CRF would produce a larger file than source. Software
     /// CRF only.
     #[arg(long = "precision")]
