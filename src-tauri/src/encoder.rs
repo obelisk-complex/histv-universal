@@ -5734,7 +5734,9 @@ async fn picture_grid(source: &std::path::Path, control: &dyn BatchControl) -> O
 /// Has ffmpeg time the pictures as finely as they are, instead of dropping
 /// those that fall between two of its grid. The encoder still takes its frame
 /// rate, not this time base, for rate control. ffmpeg before 5.1 has no
-/// `-fps_mode`, and 6.0 still takes `-vsync`.
+/// `-fps_mode`, and 6.0 still takes `-vsync`. NVENC before ffmpeg 7.1 counts
+/// its B-frame delay in ticks of the time base (nvenc.c, fixed by 670ff6c7ce0c),
+/// which puts pictures out of order on this one, so it gets no B-frames there.
 fn keep_every_picture(args: &mut Vec<String>, major: Option<u32>) {
     if let Some(at) = args.iter().position(|a| a == "-vsync") {
         args.drain(at..at + 2);
@@ -5746,6 +5748,15 @@ fn keep_every_picture(args: &mut Vec<String>, major: Option<u32>) {
     };
     let timing = [mode, "vfr", "-enc_time_base:v", "1/90000"].map(String::from);
     insert_before_output(args, &timing);
+    let nvenc = args
+        .windows(2)
+        .any(|w| w[0] == "-c:v" && w[1].ends_with("_nvenc"));
+    if nvenc && major.is_none_or(|m| m < 8) {
+        match args.iter().position(|a| a == "-bf") {
+            Some(at) => args[at + 1] = "0".into(),
+            None => insert_before_output(args, &["-bf".into(), "0".into()]),
+        }
+    }
 }
 
 /// The arguments that carry the tags of `source` into an output of `ext`, and
@@ -9639,6 +9650,70 @@ esac
                 args.windows(2).any(|a| a == ["-color_trc", transfer]),
                 "{args:?}"
             );
+        }
+    }
+
+    /// NVENC before ffmpeg 7.1 puts B-frames out of order on the fine time
+    /// base, so it is given none there.
+    #[test]
+    fn keeping_every_picture_gives_old_nvenc_no_b_frames() {
+        let command = |encoder: &str, more: &[&str], major| {
+            let mut args: Vec<String> = ["-i", "in", "-vsync", "cfr", "-c:v", encoder]
+                .iter()
+                .chain(more)
+                .chain(&["out"])
+                .map(|a| a.to_string())
+                .collect();
+            keep_every_picture(&mut args, major);
+            args.join(" ")
+        };
+        let timed = "-fps_mode vfr -enc_time_base:v 1/90000";
+        for encoder in ["h264_nvenc", "hevc_nvenc", "av1_nvenc"] {
+            for major in [Some(6), Some(7), None] {
+                assert_eq!(
+                    command(encoder, &[], major),
+                    format!("-i in -c:v {encoder} {timed} -bf 0 out")
+                );
+                assert_eq!(
+                    command(encoder, &["-bf", "3"], major),
+                    format!("-i in -c:v {encoder} -bf 0 {timed} out")
+                );
+                assert_eq!(
+                    command(encoder, &["-bf", "0"], major),
+                    format!("-i in -c:v {encoder} -bf 0 {timed} out")
+                );
+            }
+            assert_eq!(
+                command(encoder, &[], Some(4)),
+                format!("-i in -c:v {encoder} -vsync vfr -enc_time_base:v 1/90000 -bf 0 out")
+            );
+            assert_eq!(
+                command(encoder, &["-bf", "3"], Some(8)),
+                format!("-i in -c:v {encoder} -bf 3 {timed} out")
+            );
+            assert_eq!(
+                command(encoder, &[], Some(8)),
+                format!("-i in -c:v {encoder} {timed} out")
+            );
+        }
+        for encoder in [
+            "libx264",
+            "libx265",
+            "libsvtav1",
+            "h264_vaapi",
+            "hevc_qsv",
+            "h264_amf",
+        ] {
+            for major in [Some(6), Some(8), None] {
+                assert_eq!(
+                    command(encoder, &[], major),
+                    format!("-i in -c:v {encoder} {timed} out")
+                );
+                assert_eq!(
+                    command(encoder, &["-bf", "3"], major),
+                    format!("-i in -c:v {encoder} -bf 3 {timed} out")
+                );
+            }
         }
     }
 }
