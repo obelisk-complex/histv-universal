@@ -557,14 +557,6 @@ fn transcoding_replaces_the_original_with_frames_in_order_and_the_cut_kept() {
         .collect();
     files.push((marked(dir), "mp4"));
     files.push((trimmed(dir, 75), "mkv"));
-    // Ten times as long, over which more of a program stream's pictures
-    // have no time.
-    let long = dir.join("long.mpg");
-    let pictures = numbered(20);
-    #[rustfmt::skip]
-    ffmpeg(&["-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i", "sine=d=20",
-        "-c:a", "ac3", "-c:v", "libx264", "-bf", "2", "-g", "25", "-f", "mpeg"], &long);
-    files.push((long, "mp4"));
     for (n, (src, container)) in files.into_iter().enumerate() {
         let source = shown(&src);
         let log = convert(
@@ -578,6 +570,31 @@ fn transcoding_replaces_the_original_with_frames_in_order_and_the_cut_kept() {
         assert!(!log.contains("-c:v copy"), "{log}");
         assert!(log.contains("(Fix by transcoding)"), "{log}");
         assert_shows_the_same(&source, &new, &log);
+    }
+}
+
+/// Over a long program stream of H.264 many pictures have no time, and ffmpeg
+/// gives two the same one, so an encode can drop pictures.
+#[test]
+fn a_transcode_that_drops_pictures_keeps_the_original() {
+    let Some((home, dir)) = case() else { return };
+    let long = dir.path().join("long.mpg");
+    let pictures = numbered(20);
+    #[rustfmt::skip]
+    ffmpeg(&["-f", "lavfi", "-i", &pictures, "-f", "lavfi", "-i", "sine=d=20",
+        "-c:a", "ac3", "-c:v", "libx264", "-bf", "2", "-g", "25", "-f", "mpeg"], &long);
+    let had = shown(&long).0.len();
+    let log = convert(
+        home.path(),
+        &long,
+        "mp4",
+        &["--unclean-copies", "transcode"],
+    );
+    if long.exists() {
+        assert!(log.contains("Original kept, video has "), "{log}");
+    } else {
+        let has = shown(&long.with_extension("mp4")).0.len();
+        assert!(has >= had, "{has} of {had} {log}");
     }
 }
 

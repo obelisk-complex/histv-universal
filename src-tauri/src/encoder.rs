@@ -3862,21 +3862,26 @@ async fn encode_single_file(
     let mut drops_pictures = false;
     if !is_copy && !is_image_source {
         let source = std::path::Path::new(&item_full_path);
-        if let Some(rate) = picture_grid(source, batch_control).await {
-            let step = format!("Reading {item_file_name}");
-            let read = crate::completeness::pictures_crowd(
-                source,
-                rate,
-                settings.threads,
-                settings.low_priority,
-                item_duration_secs,
-                &step,
+        let step = format!("Reading {item_file_name}");
+        let read = crate::completeness::encode_pictures(
+            source,
+            settings.threads,
+            settings.low_priority,
+            item_duration_secs,
+            &step,
+            batch_control,
+            sink,
+        );
+        // A read that fails leaves the command as it is: the check of the
+        // output counts its pictures.
+        if let Ok(Some(pictures)) = read.await {
+            let grid = crate::completeness::within_unpaused(
+                crate::completeness::FIRST_PICTURE_LIMIT,
                 batch_control,
-                sink,
+                picture_grid(source, batch_control),
             );
-            // A read that fails leaves the command as it is: the check of
-            // the output counts its pictures.
-            drops_pictures = read.await.unwrap_or(false);
+            let grid = grid.await.flatten();
+            drops_pictures = grid.is_some_and(|rate| pictures.crowd(rate));
         }
         if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
             queue[idx].status = QueueItemStatus::Cancelled;

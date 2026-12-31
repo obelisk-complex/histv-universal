@@ -656,7 +656,7 @@ impl Scan {
 }
 
 /// How long reading the first picture may take.
-const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
+pub(crate) const FIRST_PICTURE_LIMIT: Duration = Duration::from_secs(60);
 
 /// The ffprobe run that lists each picture's size and pixel aspect, `how`
 /// saying which pictures or how to decode them.
@@ -774,7 +774,7 @@ pub(crate) async fn field_orders(
         duration_secs,
     };
     let read = async { pictures(&check, path, control, Meter::new(&check, sink, step)).await };
-    let found = once(path, "pictures".into(), control, read).await?;
+    let found = once(path, "encode pictures".into(), control, read).await?;
     Ok(orders(&found))
 }
 
@@ -1407,25 +1407,36 @@ fn crowded(packets: &[Packet], rate: f64, jumps: Option<f64>) -> bool {
     })
 }
 
-/// Whether an encode of `path` on a grid of `rate` pictures a second would
-/// drop pictures. Interlaced video lists a packet for each field, and is not
-/// judged.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn pictures_crowd(
+/// The pictures an encode is given to time.
+#[derive(Clone)]
+pub(crate) struct Pictures {
+    shown: Vec<Packet>,
+    jumps: Option<f64>,
+}
+
+impl Pictures {
+    /// Whether an encode on a grid of `rate` pictures a second drops some.
+    pub(crate) fn crowd(&self, rate: f64) -> bool {
+        crowded(&self.shown, rate, self.jumps)
+    }
+}
+
+/// The pictures of `path`, read from its packets. `None` for interlaced video,
+/// which lists a packet for each field, and where there is nothing to crowd.
+pub(crate) async fn encode_pictures(
     path: &Path,
-    rate: f64,
     threads: u32,
     low_priority: bool,
     duration_secs: f64,
     step: &str,
     control: &dyn BatchControl,
     sink: &dyn EventSink,
-) -> Result<bool, String> {
+) -> Result<Option<Pictures>, String> {
     let check = reading(path, threads, low_priority, duration_secs);
     let read = async {
         let source = scan(path, control, Meter::new(&check, sink, step)).await?;
         let Some(video) = source.kind("video").next().filter(|v| !v.interlaced) else {
-            return Ok(false);
+            return Ok(None);
         };
         // What an encode gets no picture from: hidden packets, those before
         // the first keyframe, and ones marked not coded.
@@ -1435,9 +1446,12 @@ pub(crate) async fn pictures_crowd(
             .filter(|p| !p.hidden && !(video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
             .copied()
             .collect();
-        Ok(crowded(&shown, rate, source.clock_jumps()))
+        Ok((shown.len() > 1).then(|| Pictures {
+            shown,
+            jumps: source.clock_jumps(),
+        }))
     };
-    once(path, format!("crowded {rate}"), control, read).await
+    once(path, "encode pictures".into(), control, read).await
 }
 
 fn timing(packets: &[Packet], jumps: Option<f64>) -> Timing {
