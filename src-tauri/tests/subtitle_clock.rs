@@ -282,9 +282,13 @@ fn a_cut_through_a_line_on_screen_keeps_the_original_or_every_line_in_place() {
         let before = std::fs::read(&src).unwrap();
         let log = run(home.path(), &src, flags, "mp4");
         assert!(std::fs::read(&src).unwrap() == before, "{log}");
-        let why =
-            "Original kept, the output shows the subtitle line \"ONSCREEN\" at the wrong time";
-        assert!(log.contains(why), "{log}");
+        // ffmpeg 8.1.4 writes the first line of this cut 6.5 s early on some
+        // runs and at zero on others, and each is refused for what it is.
+        let why = [
+            "Original kept, the output shows the subtitle line \"ONSCREEN\" at the wrong time",
+            "Original kept, the output drops or cuts short the subtitle line at -1.3s-3.9s",
+        ];
+        assert!(why.iter().any(|why| log.contains(why)), "{log}");
     }
 }
 
