@@ -2813,6 +2813,7 @@ fn program_stream(ts: &Path, path: &Path) {
         }
     }
     let mut out = Vec::new();
+    let mut packs = Vec::new();
     for (n, (id, packet)) in pes.iter().enumerate() {
         let length = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
         let end = if length > 0 { 6 + length } else { packet.len() };
@@ -2833,6 +2834,7 @@ fn program_stream(ts: &Path, path: &Path) {
             | (t & 0x7fff) << 11
             | 1 << 10
             | 1;
+        packs.push(out.len());
         out.extend([0, 0, 1, 0xba]);
         out.extend(&scr.to_be_bytes()[2..]);
         out.extend([0x01, 0x89, 0xc3, 0xf8]);
@@ -2854,7 +2856,24 @@ fn program_stream(ts: &Path, path: &Path) {
         }
     }
     out.extend([0, 0, 1, 0xb9]);
+    start_tail_in_padding(&mut out, &packs);
     std::fs::write(path, out).unwrap();
+}
+
+/// ffprobe takes a program stream's length from the times in its last 250000
+/// bytes. A tail that starts inside AAC can read sound as a packet header and
+/// report hours, so padding is put where the tail of `out` starts.
+fn start_tail_in_padding(out: &mut Vec<u8>, packs: &[usize]) {
+    let Some(start) = out.len().checked_sub(250_000) else {
+        return;
+    };
+    let at = *packs.iter().find(|&&pack| pack > start).unwrap();
+    // The tail then starts 16 bytes into the filler.
+    let filler = u16::try_from(at - start + 16).unwrap();
+    let mut padding = vec![0, 0, 1, 0xbe];
+    padding.extend(filler.to_be_bytes());
+    padding.resize(6 + usize::from(filler), 0xff);
+    out.splice(at..at, padding);
 }
 
 /// A program stream, as .mpg and .vob are, holds AAC as a transport stream does.
@@ -2870,6 +2889,11 @@ fn a_program_stream_is_kept_only_where_its_aac_changes_sample_rate() {
             changing_aac(&ts, &[("2", rates[0]), ("2", rates[1])]);
             let src = dir.path().join("r").with_extension(ext);
             program_stream(&ts, &src);
+            let read = seconds(&src);
+            assert!(
+                (11.0..14.0).contains(&read),
+                "fixture {ext} {rates:?}: ffprobe reads {read} s for 12 s of film"
+            );
             std::fs::remove_file(ts).unwrap();
             let s = settings("replace", dir.path(), ENCODE);
             if changes {
