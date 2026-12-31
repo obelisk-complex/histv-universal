@@ -2701,6 +2701,15 @@ fn a_cut_file_with_a_long_hidden_lead_in_is_replaced() {
 /// What the check says of `output` as the conversion of `source`, its sound
 /// encoded and its picture copied.
 fn checked(source: &Path, output: &Path) -> Result<(), String> {
+    checked_as(source, output, false)
+}
+
+/// `checked`, of an output whose video was encoded.
+fn checked_encode(source: &Path, output: &Path) -> Result<(), String> {
+    checked_as(source, output, true)
+}
+
+fn checked_as(source: &Path, output: &Path, encoded_video: bool) -> Result<(), String> {
     let sink = Sink::default();
     let control = Control(&sink);
     let check = histv_lib::completeness::Check {
@@ -2712,7 +2721,7 @@ fn checked(source: &Path, output: &Path) -> Result<(), String> {
         webp: None,
         tonemapped: false,
         may_lose_fields: false,
-        encoded_video: false,
+        encoded_video,
         encoded_audio: &[0],
         duration_secs: 12.0,
     };
@@ -2883,6 +2892,98 @@ fn pictures_lost_where_the_clock_jumps_keep_the_original() {
             "{ext}: {refused:?}"
         );
     }
+}
+
+/// A screen recording: two seconds at 60 pictures a second, then four a second,
+/// in a file whose H.264 states 30.
+fn variable_rate(path: &Path) {
+    let raw = path.with_file_name("raw.h264");
+    let video = "testsrc2=s=320x240:r=30:d=4.54";
+    converted_from(video, &["-c:v", "libx264", "-bf", "0"], &raw);
+    let times = "setts=pts='if(lt(N,120),N/60,2+(N-120)/4)/TB':dts='if(lt(N,120),N/60,2+(N-120)/4)/TB'";
+    let status = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-r", "30", "-i"])
+        .arg(&raw)
+        .args(["-f", "lavfi", "-i", "sine=d=6", "-c:v", "copy", "-bsf:v", times])
+        .args(["-video_track_timescale", "90000", "-c:a", "aac"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::remove_file(raw).unwrap();
+}
+
+/// When each picture of `path` is shown, from the first.
+fn picture_times(path: &Path) -> Vec<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "packet=pts_time", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut times: Vec<f64> = text
+        .lines()
+        .filter_map(|l| l.trim_end_matches(',').parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    times.iter().map(|t| t - times[0]).collect()
+}
+
+/// ffmpeg places the pictures on a grid of one rate, and drops those of a
+/// variable rate that fall between.
+#[test]
+fn an_encode_keeps_every_picture_of_a_variable_rate_video() {
+    if !setup() {
+        return;
+    }
+    for ext in ["mkv", "mp4"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("v.mp4");
+        variable_rate(&src);
+        let had = picture_times(&src);
+        assert_eq!(had.len(), 137);
+        let mut s = settings("replace", dir.path(), ENCODE);
+        s.output_container = ext.to_string();
+        let folder = assert_converted(&src, s);
+        let made = picture_times(&folder.path().join("v").with_extension(ext));
+        assert_eq!(made.len(), had.len(), "{ext}");
+        let off = had.iter().zip(&made).map(|(a, b)| (a - b).abs());
+        assert!(off.fold(0.0, f64::max) < 0.005, "{ext}: {made:?}");
+    }
+}
+
+/// The command for a constant rate is the one it was.
+#[test]
+fn a_constant_rate_video_is_given_no_other_timing() {
+    if !setup() {
+        return;
+    }
+    for name in ["c.mp4", "c.mkv", "c.ts"] {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join(name);
+        plain(&src);
+        let (item, log) = run(&src, &settings("replace", dir.path(), ENCODE), false);
+        assert_eq!(item.status, QueueItemStatus::Done, "{log}");
+        assert!(!log.contains("-enc_time_base"), "{log}");
+    }
+}
+
+/// Pictures dropped here and there leave the length and the longest gap as they
+/// were.
+#[test]
+fn an_encode_that_drops_pictures_keeps_the_original() {
+    if !setup() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("p.mp4");
+    plain(&src);
+    let short = dir.path().join("o.mkv");
+    let args = ["-vf", "select='mod(n,4)'", "-vsync", "vfr", "-c:v", "libx264"];
+    converted(&src, &[&args[..], &["-c:a", "aac"]].concat(), &short);
+    let refused = checked_encode(&src, &short);
+    assert_eq!(refused, Err("video has 108 pictures (original 144)".into()));
 }
 
 /// Four seconds of MPEG-4 in AVI with three not-coded pictures together, twice,

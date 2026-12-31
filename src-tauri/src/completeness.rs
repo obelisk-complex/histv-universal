@@ -12,7 +12,8 @@
 //! - each forced subtitle track is forced in the output (`subtitles::keep_forced`);
 //! - each video and audio track of the output is as long as the source's;
 //! - each picture runs as long as the source's, with the same longest gap;
-//! - where the source's clock jumps, it has as many pictures;
+//! - an encode, or any output where the source's clock jumps, has as many
+//!   pictures;
 //! - each text subtitle line is shown;
 //! - the output states the source's HDR curve, gamut and matrix;
 //! - the picture keeps its size, shape, field order and changes of HDR curve;
@@ -232,11 +233,13 @@ pub async fn verify(
     // After the checks that name what else is wrong with such a picture.
     same_timings(&source, &output, check.encoded_video, check.encoded_audio)?;
     let has_pictures = output_decodes(check, control, sink).await?;
-    let jumps = source
-        .kind("video")
-        .next()
-        .map_or(0, |s| timing(&s.timed, source.clock_can_jump()).jumps);
-    same_picture_count(jumps, had_pictures, has_pictures)?;
+    let video = source.kind("video").next();
+    let jumps = video.map_or(0, |s| timing(&s.timed, source.clock_can_jump()).jumps);
+    // The pictures of an animation are timed by its own delays.
+    let moving = video.is_some_and(|s| matches!(s.codec.as_str(), "gif" | "apng" | "webp"));
+    if check.encoded_video && !moving || jumps > 0 {
+        same_picture_count(jumps, had_pictures, has_pictures)?;
+    }
     let converted = converted_text_subtitles(&source, &output);
     if converted.is_empty() {
         return Ok(());
@@ -418,6 +421,7 @@ struct Stream {
     kind: String,
     cover_art: bool,
     codec: String,
+    interlaced: bool,
     declared: Option<f64>,
     /// Where the header says the track starts.
     start_time: Option<f64>,
@@ -530,6 +534,7 @@ impl Scan {
                 stream.cover_art = cover_art;
                 stream.declared = declared;
                 stream.start_time = field("start_time").and_then(seconds);
+                stream.interlaced = matches!(field("field_order"), Some("tt" | "bb" | "tb" | "bt"));
             }
             "format" => {
                 self.format = field("format_name").unwrap_or_default().to_string();
@@ -1051,7 +1056,16 @@ pub(crate) async fn audio_rates(
     control: &dyn BatchControl,
     sink: &dyn EventSink,
 ) -> Result<Vec<u32>, String> {
-    let check = Check {
+    let check = reading(path, threads, low_priority, duration_secs);
+    let read =
+        async { sample_rates(&check, path, n, control, Meter::new(&check, sink, step)).await };
+    let found = once(path, format!("rates {n}"), control, read).await?;
+    Ok(found.rates)
+}
+
+/// A check of a file on its own, for what is read ahead of an encode.
+fn reading(path: &Path, threads: u32, low_priority: bool, duration_secs: f64) -> Check<'_> {
+    Check {
         source: path,
         output: path,
         threads,
@@ -1063,11 +1077,7 @@ pub(crate) async fn audio_rates(
         encoded_video: false,
         encoded_audio: &[],
         duration_secs,
-    };
-    let read =
-        async { sample_rates(&check, path, n, control, Meter::new(&check, sink, step)).await };
-    let found = once(path, format!("rates {n}"), control, read).await?;
-    Ok(found.rates)
+    }
 }
 
 /// `Err` when a track of AAC changes sample rate partway and its copy does not,
@@ -1324,10 +1334,10 @@ fn count(line: &str) -> Option<u64> {
     line.strip_prefix("frame=")?.trim().parse().ok()
 }
 
-/// `Err` when a source whose clock jumps decodes to more pictures than its
-/// output does. Its length and gaps are judged too loosely to show them lost.
+/// `Err` when the source decodes to more pictures than the output does: its
+/// length and gaps do not show a few lost here and there.
 fn same_picture_count(jumps: usize, had: u64, has: u64) -> Result<(), String> {
-    if jumps > 0 && has + jumps as u64 * PICTURES_PER_JUMP < had {
+    if has + jumps as u64 * PICTURES_PER_JUMP < had {
         return Err(format!("video has {has} pictures (original {had})"));
     }
     Ok(())
@@ -1361,10 +1371,72 @@ struct Timing {
     jumps: usize,
 }
 
-fn timing(packets: &[Packet], can_jump: bool) -> Timing {
-    let jumped = |a: &Packet, b: &Packet| {
-        can_jump && (b.clock < a.clock || b.clock > a.clock + LONGEST_WAIT_SECS)
+/// Whether the clock jumps between two packets.
+fn jumped(a: &Packet, b: &Packet) -> bool {
+    b.clock < a.clock || b.clock > a.clock + LONGEST_WAIT_SECS
+}
+
+/// Slots a picture may come ahead of its turn before ffmpeg drops one. A lone
+/// repeated timestamp is one slot.
+const CROWDED_SLOTS: f64 = 1.05;
+
+/// Whether ffmpeg, placing pictures on a grid of `rate` slots a second, finds
+/// too many for the slots and drops some.
+fn crowded(packets: &[Packet], rate: f64, can_jump: bool) -> bool {
+    let mut stretches = packets.chunk_by(|a, b| !(can_jump && jumped(a, b)));
+    stretches.any(|stretch| {
+        let mut times: Vec<f64> = stretch.iter().map(|p| p.at).collect();
+        times.sort_by(f64::total_cmp);
+        let mut turn = 0.0;
+        times.iter().any(|at| {
+            let slot = (at - times[0]) * rate;
+            if slot - turn <= -CROWDED_SLOTS {
+                return true;
+            }
+            if slot - turn > 0.6 {
+                turn = slot.round();
+            }
+            turn += 1.0;
+            false
+        })
+    })
+}
+
+/// Whether an encode of `path` on a grid of `rate` pictures a second would
+/// drop pictures. Interlaced video lists a packet for each field, and is not
+/// judged.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn pictures_crowd(
+    path: &Path,
+    rate: f64,
+    threads: u32,
+    low_priority: bool,
+    duration_secs: f64,
+    step: &str,
+    control: &dyn BatchControl,
+    sink: &dyn EventSink,
+) -> Result<bool, String> {
+    let check = reading(path, threads, low_priority, duration_secs);
+    let read = async {
+        let source = scan(path, control, Meter::new(&check, sink, step)).await?;
+        let Some(video) = source.kind("video").next().filter(|v| !v.interlaced) else {
+            return Ok(false);
+        };
+        // What an encode gets no picture from: hidden packets, those before
+        // the first keyframe, and ones marked not coded.
+        let first = video.timed.iter().position(|p| p.keyframe).unwrap_or(0);
+        let shown: Vec<Packet> = video.timed[first..]
+            .iter()
+            .filter(|p| !p.hidden && !(video.codec == "mpeg4" && p.size <= NOT_CODED_BYTES))
+            .copied()
+            .collect();
+        Ok(crowded(&shown, rate, source.clock_can_jump()))
     };
+    once(path, format!("crowded {rate}"), control, read).await
+}
+
+fn timing(packets: &[Packet], can_jump: bool) -> Timing {
+    let jumped = |a: &Packet, b: &Packet| can_jump && jumped(a, b);
     let mut timing = Timing::default();
     let mut before: Option<Packet> = None;
     for stretch in packets.chunk_by(|a, b| !jumped(a, b)) {
@@ -1496,7 +1568,7 @@ async fn scan(
     cmd.args(["-v", "error", "-of", "compact", "-show_entries"])
         .arg(
             "format=format_name,duration,start_time:stream=index,codec_name,codec_type,duration,start_time\
-             :stream_tags=DURATION:stream_disposition=attached_pic\
+             ,field_order:stream_tags=DURATION:stream_disposition=attached_pic\
              :packet=stream_index,pts_time,dts_time,duration_time,size,flags",
         )
         .args(crate::late_tracks::input_args(path))
@@ -1705,6 +1777,29 @@ mod tests {
         let mut scan = Scan::default();
         lines.iter().for_each(|l| scan.read(l));
         scan
+    }
+
+    /// A repeated timestamp or a little jitter costs no picture; a burst at
+    /// twice the grid's rate does.
+    #[test]
+    fn only_pictures_too_close_for_the_grid_count_as_crowded() {
+        let packets = |times: &[f64]| -> Vec<Packet> {
+            times
+                .iter()
+                .map(|&at| Packet {
+                    at,
+                    clock: at,
+                    length: 0.04,
+                    keyframe: true,
+                    hidden: false,
+                    size: 100,
+                })
+                .collect()
+        };
+        assert!(!crowded(&packets(&[0.0, 0.04, 0.08, 0.08, 0.12]), 25.0, false));
+        assert!(!crowded(&packets(&[0.0, 0.037, 0.083, 0.117, 0.163]), 25.0, false));
+        let burst: Vec<f64> = (0..8).map(|n| f64::from(n) * 0.02).collect();
+        assert!(crowded(&packets(&burst), 25.0, false));
     }
 
     /// A track that starts further in than the encode reads.

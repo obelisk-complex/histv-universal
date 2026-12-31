@@ -3857,6 +3857,38 @@ async fn encode_single_file(
         )
     };
 
+    // A variable rate can put pictures closer than the grid ffmpeg times an
+    // encode by.
+    let mut drops_pictures = false;
+    if !is_copy && !is_image_source {
+        let source = std::path::Path::new(&item_full_path);
+        if let Some(rate) = picture_grid(source, batch_control).await {
+            let step = format!("Reading {item_file_name}");
+            let read = crate::completeness::pictures_crowd(
+                source,
+                rate,
+                settings.threads,
+                settings.low_priority,
+                item_duration_secs,
+                &step,
+                batch_control,
+                sink,
+            );
+            // A read that fails leaves the command as it is: the check of
+            // the output counts its pictures.
+            drops_pictures = read.await.unwrap_or(false);
+        }
+        if batch_control.should_cancel_current() || batch_control.should_cancel_all() {
+            queue[idx].status = QueueItemStatus::Cancelled;
+            sink.queue_item_updated(idx, "Cancelled");
+            return if batch_control.should_cancel_all() {
+                EncodeFileResult::CancelledAll
+            } else {
+                EncodeFileResult::CancelledCurrent
+            };
+        }
+    }
+
     let exit_code: i32;
     let mut final_frame_count: Option<u64>;
     let mut webp: Option<Option<String>> = None;
@@ -4026,6 +4058,9 @@ async fn encode_single_file(
             no_dovi_record_args(&mut ffmpeg_args);
         }
         insert_before_output(&mut ffmpeg_args, &tag_args);
+        if drops_pictures {
+            keep_every_picture(&mut ffmpeg_args, ffmpeg_major().await);
+        }
 
         let cmd_line = format!("ffmpeg {}", ffmpeg_args.join(" "));
         sink.batch_command(&cmd_line);
@@ -4300,6 +4335,9 @@ async fn encode_single_file(
                     no_dovi_record_args(&mut sw_args);
                 }
                 insert_before_output(&mut sw_args, &tag_args);
+                if drops_pictures {
+                    keep_every_picture(&mut sw_args, ffmpeg_major().await);
+                }
 
                 let sw_cmd = format!("ffmpeg {}", sw_args.join(" "));
                 sink.batch_command(&sw_cmd);
@@ -5665,6 +5703,44 @@ pub(crate) fn marked_packed(path: &std::path::Path) -> bool {
         let mark = head[at..].iter().take_while(|b| b.is_ascii_alphanumeric());
         w == b"DivX" && mark.last() == Some(&b'p')
     })
+}
+
+/// The pictures a second ffmpeg times an encode of `source` by.
+async fn picture_grid(source: &std::path::Path, control: &dyn BatchControl) -> Option<f64> {
+    let mut cmd = ffbin::ffmpeg_command();
+    cmd.args(["-v", "error", "-nostdin"]);
+    cmd.args(crate::late_tracks::input_args(source));
+    cmd.arg("-i").arg(source);
+    cmd.args(["-map", "0:V:0", "-frames:v", "1", "-f", "framecrc", "-"]);
+    let mut grid = None;
+    let read = crate::completeness::run(cmd, false, control, |line| {
+        let tick = line.strip_prefix("#tb 0: ").and_then(|t| t.split_once('/'));
+        if let Some((num, den)) = tick {
+            let parts = (num.parse::<f64>(), den.parse::<f64>());
+            if let (Ok(num), Ok(den)) = parts {
+                grid = (num > 0.0).then(|| den / num);
+            }
+        }
+    });
+    read.await.ok()?;
+    grid
+}
+
+/// Has ffmpeg time the pictures as finely as they are, instead of dropping
+/// those that fall between two of its grid. The encoder still takes its frame
+/// rate, not this time base, for rate control. ffmpeg before 5.1 has no
+/// `-fps_mode`, and 6.0 still takes `-vsync`.
+fn keep_every_picture(args: &mut Vec<String>, major: Option<u32>) {
+    if let Some(at) = args.iter().position(|a| a == "-vsync") {
+        args.drain(at..at + 2);
+    }
+    let mode = if major.is_some_and(|m| m < 6) {
+        "-vsync"
+    } else {
+        "-fps_mode"
+    };
+    let timing = [mode, "vfr", "-enc_time_base:v", "1/90000"].map(String::from);
+    insert_before_output(args, &timing);
 }
 
 /// The arguments that carry the tags of `source` into an output of `ext`, and
