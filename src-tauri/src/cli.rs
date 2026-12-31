@@ -193,9 +193,11 @@ pub struct CliArgs {
 
     /// Files known not to copy cleanly, when --output-mode replace or
     /// --delete-source would remove the original: H.264 or packed B-frames
-    /// from AVI, VOB or MPG into MP4 play out of order, and a trimmed MP4 or
-    /// MOV copied into MKV shows what was cut from its start. "keep": converts
-    /// them and leaves the original. "copy": copies and removes the original.
+    /// from AVI, VOB or MPG into MP4 play out of order; MKV output from a
+    /// trimmed or edited MP4 or MOV shows the footage that was cut, and so
+    /// does MP4 output where the cut is in the middle or at the end. "keep":
+    /// converts them and leaves the original. "copy": copies and removes the
+    /// original.
     /// "transcode": re-encodes these files with your quality settings instead
     /// of copying them. "ask": asks at a terminal; without one, the same as
     /// "copy", and each fault is logged.
@@ -574,6 +576,16 @@ mod tests {
     /// clap-derived one) without ambiguity.
     fn parse<T: std::str::FromStr>(s: &str) -> Result<T, T::Err> {
         s.parse()
+    }
+
+    /// MP4 output also shows a cut in the middle or at the end.
+    #[test]
+    fn unclean_copies_help_counts_every_cut() {
+        use clap::CommandFactory;
+        let help = CliArgs::command().render_long_help().to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("MP4 output where the cut is in the middle or at the end"));
+        assert!(!help.contains("cut from its start"));
     }
 
     // ── Argument order ───────────────────────────────────────────
